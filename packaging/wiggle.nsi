@@ -16,7 +16,7 @@ SetCompressorDictSize 64
 
 !define APP_NAME        "wigglecode"
 !ifndef APP_VERSION
-  !define APP_VERSION   "1.1.0"
+  !define APP_VERSION   "1.0.0"
 !endif
 !define APP_PUBLISHER   "Tervixa Corporation"
 !define APP_EXE         "Wiggle.exe"
@@ -30,7 +30,7 @@ InstallDirRegKey HKCU "${UNINST_DATA}" "InstallDir"
 RequestExecutionLevel user
 BrandingText "${APP_NAME} - developed by ${APP_PUBLISHER}"
 
-VIProductVersion "1.1.0.0"
+VIProductVersion "1.0.0.0"
 VIAddVersionKey "ProductName"     "${APP_NAME}"
 VIAddVersionKey "CompanyName"     "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} installer"

@@ -29,10 +29,10 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete list of changes between `v1.0.
 
 ## Key Features
 
-- **Standalone & Isolated Engine (`engine_env.rs`)** — Bundles the OpenCode CLI engine cleanly under wigglecode's own runtime config and system prompts; works out of the box without needing a separate global OpenCode install.
+- **Standalone & Isolated Engine (`engine_env.rs`)** — Bundles the AI engine cleanly under wigglecode's own runtime config and system prompts; works out of the box without needing a separate global CLI install.
 - **Built-in MCP Server & Live Browser (`mcp_server.rs`, `ui_bridge.rs`)** — Embedded WebView2/WebKit browser pane right beside the chat with DOM/accessibility inspection and interactive actions wired directly to the AI agent.
 - **Autonomous Persistent Mode (`persistent.rs`)** — Select `Build`, `Plan`, or `Persistent` to let wigglecode analyze, invent, edit, build, and verify continuously across cycles (48+ hours) with pause/resume/stop controls and a journal/ledger.
-- **Real Per-Model Thinking Effort Levels** — Dynamically queries exact supported thinking efforts directly from OpenCode ACP (`low`, `medium`, `high`, `max`, `none`, `default`) per model. Hover any model row to pick its thinking effort and switch models in one click.
+- **Real Per-Model Thinking Effort Levels** — Dynamically queries exact supported thinking efforts directly from the bundled ACP engine (`low`, `medium`, `high`, `max`, `none`, `default`) per model. Hover any model row to pick its thinking effort and switch models in one click.
 - **Enforced Local Permissions** — Three wired ACP permission modes right in the chat box:
   - **Request Review**: Auto-approves strictly read-only operations and prompts before edits, writes, deletes, or shell commands.
   - **Auto**: Auto-approves normal workspace tasks while prompting on destructive commands.
@@ -82,7 +82,7 @@ packaging/             Windows NSIS installer script & app icon
 
 ## Keywords & Discovery
 
-`ai-coding-agent` · `ai-workstation` · `ai-ide` · `autonomous-coding-agent` · `local-first` · `rust-desktop-app` · `webview2` · `mcp-server` · `opencode` · `acp` · `developer-tools` · `code-assistant` · `windows` · `macos` · `linux` · `tervixa`
+`ai-coding-agent` · `ai-workstation` · `ai-ide` · `autonomous-coding-agent` · `local-first` · `rust-desktop-app` · `webview2` · `mcp-server` · `acp` · `developer-tools` · `code-assistant` · `windows` · `macos` · `linux` · `tervixa`
 
 ---
 

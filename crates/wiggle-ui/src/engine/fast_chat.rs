@@ -282,7 +282,7 @@ pub fn verified_kilo_free_models() -> Vec<KiloFreeModel> {
     ]
 }
 
-/// Strip an optional `"kilo/"` OpenCode provider prefix from a model ID.
+/// Strip an optional `"kilo/"` provider prefix from a model ID.
 pub fn normalize_kilo_model_id(model: &str) -> &str {
     let trimmed = model.trim();
     if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("kilo/") {

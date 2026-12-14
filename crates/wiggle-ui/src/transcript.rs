@@ -1,4 +1,4 @@
-//! Transcript and stream mapping: turns OpenCode ACP updates into the blocks the
+//! Transcript and stream mapping: turns ACP updates into the blocks the
 //! Slint list renders, and rebuilds that list from the current session state.
 //!
 //! These are pure view-model functions: they take `App` (or its blocks) and

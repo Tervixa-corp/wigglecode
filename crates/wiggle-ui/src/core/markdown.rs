@@ -1,5 +1,5 @@
 //! Structured Markdown, diff classification, and follow-up suggestion helpers
-//! for rendering OpenCode output inside Wiggle's transcript components.
+//! for rendering assistant output inside Wiggle's transcript components.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InlineSpan {

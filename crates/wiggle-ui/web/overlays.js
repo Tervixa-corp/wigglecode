@@ -203,7 +203,7 @@ function renderSettingsBody(s, sec) {
       </div>
       <div class="settings-card-row">
         <div style="display:flex;justify-content:space-between;font-size:var(--font-size-ui);margin-bottom:6px">
-          <span>OpenCode Daily Free Quota</span>
+          <span>Daily Free Quota</span>
           <strong style="font-variant-numeric:tabular-nums">${s.usageRemaining >= 0 ? s.usageRemaining + '%' : 'Unlimited'} (${s.usageUsed || 0} / ${s.usageLimit || 200})</strong>
         </div>
         <div class="quota-progress"><span style="width:${s.usageRemaining >= 0 ? s.usageRemaining : 100}%"></span></div>
@@ -244,7 +244,7 @@ function renderSettingsBody(s, sec) {
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
           <div class="settings-section-title">Included Free Allowance</div>
-          <div class="settings-section-description">OpenCode: ${s.usageUsed || 0} of ${s.usageLimit || 200} daily requests (${esc(s.usageTip)}) · Kilo AI Gateway: 200 req/hr per IP (resets hourly).</div>
+          <div class="settings-section-description">Built-in Engine: ${s.usageUsed || 0} of ${s.usageLimit || 200} daily requests (${esc(s.usageTip)}) · Kilo AI Gateway: 200 req/hr per IP (resets hourly).</div>
         </div>
         <strong>${isKiloActive ? '200 req/hr' : (s.usageRemaining >= 0 ? s.usageRemaining + '% left' : 'Unlimited')}</strong>
       </div>

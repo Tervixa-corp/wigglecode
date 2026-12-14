@@ -37,7 +37,7 @@ function renderSettingsBody(s, sec) {
         </div>
         <div style="display:flex;gap:8px;flex-shrink:0">
           <button type="button" class="btn" style="margin:0" data-action="open-in-explorer" data-path="${esc(s.workspaceFull)}">Open Explorer</button>
-          <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="pick-project">Switch Folder...</button>
+          <button type="button" class="btn primary" style="margin:0" data-action="pick-project">Switch Folder...</button>
         </div>
       </div>
       <div class="settings-card-row settings-card-split">
@@ -46,8 +46,8 @@ function renderSettingsBody(s, sec) {
           <div class="settings-section-description">Choose whether Wiggle asks before modifying files or auto-approves within your workspace.</div>
         </div>
         <div style="display:flex;gap:8px;flex-shrink:0">
-          <button type="button" class="btn" style="margin:0;${s.approvalMode === 'suggest' ? 'background:var(--primary-action);color:var(--primary-action-text)' : ''}" data-action="set-approval" data-mode="suggest">Ask (Suggest)</button>
-          <button type="button" class="btn" style="margin:0;${s.approvalMode === 'auto' ? 'background:var(--primary-action);color:var(--primary-action-text)' : ''}" data-action="set-approval" data-mode="auto">Auto (Mission)</button>
+          <button type="button" class="btn${s.approvalMode === 'suggest' ? ' primary' : ''}" style="margin:0" data-action="set-approval" data-mode="suggest">Ask (Suggest)</button>
+          <button type="button" class="btn${s.approvalMode === 'auto' ? ' primary' : ''}" style="margin:0" data-action="set-approval" data-mode="auto">Auto (Mission)</button>
         </div>
       </div>
     </div>
@@ -60,9 +60,19 @@ function renderSettingsBody(s, sec) {
           <div class="settings-section-description">Context window percentage that triggers automatic summarization.</div>
         </div>
         <div class="settings-threshold-pills">
-          ${[60, 70, 80, 90].map((pct) => `<button type="button" class="btn" style="margin:0;min-height:28px;padding:0 10px;${(s.autoCompactThreshold || 80) === pct ? 'background:var(--primary-action);color:var(--primary-action-text)' : ''}" data-action="set-auto-compact-threshold" data-val="${pct}">${pct}%</button>`).join('')}
+          ${[60, 70, 80, 90].map((pct) => `<button type="button" class="btn${(s.autoCompactThreshold || 80) === pct ? ' primary' : ''}" style="margin:0;min-height:28px;padding:0 10px" data-action="set-auto-compact-threshold" data-val="${pct}">${pct}%</button>`).join('')}
         </div>
       </div>
+      <div class="settings-card-row settings-card-split">
+        <div class="settings-card-copy">
+          <div class="settings-section-title">Persistent Mode horizon</div>
+          <div class="settings-section-description">Maximum autonomous runtime per Persistent run before automatic handoff.</div>
+        </div>
+        <div class="settings-threshold-pills">
+          ${[[12, '12h'], [24, '24h'], [48, '48h'], [72, '72h'], [0, 'Unlimited']].map(([hrs, lbl]) => `<button type="button" class="btn${(s.persistentMaxHours ?? 48) === hrs ? ' primary' : ''}" style="margin:0;min-height:28px;padding:0 10px" data-action="set-persistent-max-hours" data-val="${hrs}">${lbl}</button>`).join('')}
+        </div>
+      </div>
+      ${switchRow('Keep PC awake in Persistent Mode', 'Prevent system sleep while 48h+ autonomous invention cycles are running.', s.persistentKeepAwake !== false, 'toggle-persistent-keep-awake')}
       ${switchRow('Compact density', 'Tighten sidebar and tree row heights for high information density.', s.isCompact, 'toggle-compact-density')}
       ${switchRow('Strong border contrast', 'Crisper panel dividers and edge contrast.', s.isHighContrast, 'toggle-high-contrast')}
     </div>
@@ -232,7 +242,7 @@ function renderSettingsBody(s, sec) {
           <div class="settings-section-title">Connected BYOK / OAuth Providers</div>
           <div class="settings-section-description">${storedCount} saved credential(s) · Active: ${esc(s.activeProvider || 'Built-in')} ${s.usageCostLabel ? '· Last turn: ' + esc(s.usageCostLabel) : ''}</div>
         </div>
-        <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="select-settings-section" data-sec="6">Configure Keys</button>
+        <button type="button" class="btn primary" style="margin:0" data-action="select-settings-section" data-sec="6">Configure Keys</button>
       </div>
     </div>`;
   }
@@ -246,9 +256,9 @@ function renderSettingsBody(s, sec) {
       <div class="settings-card-row">
         <div class="settings-section-title" style="margin-bottom:8px">Add or Update API Key</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input id="api-provider-input" class="control-input" value="${esc(s.apiProviderId)}" placeholder="openai / anthropic / google" style="width:180px;border:1px solid var(--border);background:var(--bg);padding:6px 10px" />
-          <input id="api-key-input" type="password" class="control-input" value="${esc(s.apiKeyValue)}" placeholder="Paste provider API key (sk-...)" style="flex:1;min-width:220px;border:1px solid var(--border);background:var(--bg);padding:6px 10px" />
-          <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="save-api-key">Save Key</button>
+          <input id="api-provider-input" class="control-input" value="${esc(s.apiProviderId)}" placeholder="openai / anthropic / google" style="width:180px;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 10px" />
+          <input id="api-key-input" type="password" class="control-input" value="${esc(s.apiKeyValue)}" placeholder="Paste provider API key (sk-...)" style="flex:1;min-width:220px;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 10px" />
+          <button type="button" class="btn primary" style="margin:0" data-action="save-api-key">Save Key</button>
         </div>
         ${s.settingsFeedback ? `<div class="byok-feedback">${esc(s.settingsFeedback)}</div>` : ''}
       </div>
@@ -278,13 +288,13 @@ function renderSettingsBody(s, sec) {
     <div class="settings-card" style="margin-bottom:16px">
       <div class="settings-card-row">
         <div class="mcp-servers-actions" style="margin:0">
-          <input id="mcp-name-input" class="control-input" value="${esc(s.newMcpName)}" placeholder="Server name" style="width:150px;border:1px solid var(--border);background:var(--bg);padding:6px 10px" />
-          <select id="mcp-transport-select" class="control-input" style="width:110px;border:1px solid var(--border);background:var(--bg);padding:6px 8px">
+          <input id="mcp-name-input" class="control-input" value="${esc(s.newMcpName)}" placeholder="Server name" style="width:150px;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 10px" />
+          <select id="mcp-transport-select" class="control-input" style="width:110px;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 8px">
             <option value="remote" ${s.newMcpTransport !== 'local' ? 'selected' : ''}>remote</option>
             <option value="local" ${s.newMcpTransport === 'local' ? 'selected' : ''}>local</option>
           </select>
-          <input id="mcp-url-input" class="control-input" value="${esc(s.newMcpUrl)}" placeholder="https://mcp.example.com/sse or npx command" style="flex:1;min-width:200px;border:1px solid var(--border);background:var(--bg);padding:6px 10px" />
-          <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="add-mcp-server">Add MCP</button>
+          <input id="mcp-url-input" class="control-input" value="${esc(s.newMcpUrl)}" placeholder="https://mcp.example.com/sse or npx command" style="flex:1;min-width:200px;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 10px" />
+          <button type="button" class="btn primary" style="margin:0" data-action="add-mcp-server">Add MCP</button>
           <button type="button" class="btn" style="margin:0" data-action="refresh-mcp">Refresh</button>
         </div>
         ${s.settingsFeedback ? `<div class="settings-status">${esc(s.settingsFeedback)}</div>` : ''}
@@ -320,8 +330,8 @@ function renderSettingsBody(s, sec) {
       </div>
       <div class="settings-card-row">
         <div style="display:flex;gap:8px">
-          <input id="settings-new-branch-input" class="control-input" placeholder="feature/new-branch-name" style="flex:1;border:1px solid var(--border);background:var(--bg);padding:6px 10px" />
-          <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="settings-checkout-new-branch">Create Branch</button>
+          <input id="settings-new-branch-input" class="control-input" placeholder="feature/new-branch-name" style="flex:1;min-width:0;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 10px" />
+          <button type="button" class="btn primary" style="margin:0" data-action="settings-checkout-new-branch">Create Branch</button>
         </div>
       </div>
     </div>
@@ -329,7 +339,7 @@ function renderSettingsBody(s, sec) {
     <div class="settings-card" style="margin-bottom:16px">
       <div class="settings-card-row">
         <div style="display:flex;gap:8px">
-          <input id="settings-new-worktree-input" class="control-input" placeholder="Optional worktree name (leave blank for auto)..." style="flex:1;border:1px solid var(--border);background:var(--bg);padding:6px 10px" />
+          <input id="settings-new-worktree-input" class="control-input" placeholder="Optional worktree name (leave blank for auto)..." style="flex:1;min-width:0;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 10px" />
           <button type="button" class="btn" style="margin:0" data-action="settings-create-worktree">New Worktree</button>
         </div>
       </div>
@@ -348,12 +358,12 @@ function renderSettingsBody(s, sec) {
     <div class="settings-card">
       <div class="settings-card-row">
         <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center">
-          <select id="repo-instructions-file" class="control-input" style="width:160px;border:1px solid var(--border);background:var(--bg);padding:6px 8px">
+          <select id="repo-instructions-file" class="control-input" style="width:160px;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 8px">
             <option value="WIGGLE.md" ${(s.repoInstructionsFile || 'WIGGLE.md') === 'WIGGLE.md' ? 'selected' : ''}>WIGGLE.md</option>
             <option value="AGENTS.md" ${s.repoInstructionsFile === 'AGENTS.md' ? 'selected' : ''}>AGENTS.md</option>
           </select>
           <span style="font-size:var(--font-size-label);color:var(--muted);flex:1">Project-wide guidance loaded into agent sessions.</span>
-          <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="save-repo-instructions">Save File</button>
+          <button type="button" class="btn primary" style="margin:0" data-action="save-repo-instructions">Save File</button>
         </div>
         <textarea id="repo-instructions-editor" class="settings-command-input control-input" placeholder="# Project guidelines, invariants, test commands..." style="min-height:130px;border:1px solid var(--border);background:var(--bg);padding:8px 10px;font-family:var(--font-mono)">${esc(s.repoInstructionsPreview || '')}</textarea>
         ${s.settingsFeedback ? `<div class="settings-status">${esc(s.settingsFeedback)}</div>` : ''}
@@ -366,11 +376,11 @@ function renderSettingsBody(s, sec) {
       <div class="settings-card-row">
         <div class="settings-section-title" style="margin-bottom:8px">Create Workspace Skill</div>
         <div style="display:grid;gap:8px">
-          <input id="skill-name-input" class="control-input" value="${esc(s.newSkillName)}" placeholder="skill-slug-name" style="border:1px solid var(--border);background:var(--bg);padding:6px 10px" />
-          <input id="skill-desc-input" class="control-input" value="${esc(s.newSkillDesc)}" placeholder="One-line description" style="border:1px solid var(--border);background:var(--bg);padding:6px 10px" />
+          <input id="skill-name-input" class="control-input" value="${esc(s.newSkillName)}" placeholder="skill-slug-name" style="width:100%;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 10px" />
+          <input id="skill-desc-input" class="control-input" value="${esc(s.newSkillDesc)}" placeholder="One-line description" style="width:100%;height:32px;border:1px solid var(--border);background:var(--bg);padding:0 10px" />
           <textarea id="skill-body-input" class="settings-command-input control-input" placeholder="# Skill Instructions..." style="border:1px solid var(--border);background:var(--bg);padding:8px 10px">${esc(s.newSkillBody)}</textarea>
           <div style="display:flex;justify-content:flex-end">
-            <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="create-skill">Create SKILL.md</button>
+            <button type="button" class="btn primary" style="margin:0" data-action="create-skill">Create SKILL.md</button>
           </div>
         </div>
         ${s.settingsFeedback ? `<div class="settings-status">${esc(s.settingsFeedback)}</div>` : ''}
@@ -536,10 +546,10 @@ export function renderModals(s) {
           </div>
         </div>
         <div class="modal-foot" style="display:flex;justify-content:space-between;align-items:center">
-          <span>Active: <code>${esc(s.workspaceFull)}</code></span>
+          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Active: <code>${esc(s.workspaceFull)}</code></span>
           <div class="modal-actions">
             <button type="button" class="btn" style="margin:0" data-action="close-modals">Cancel</button>
-            <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="pick-project">Browse Folder...</button>
+            <button type="button" class="btn primary" style="margin:0" data-action="pick-project">Browse Folder...</button>
           </div>
         </div>
       </div>
@@ -567,8 +577,9 @@ export function renderModals(s) {
           </div>
         </div>
         <div class="modal-foot">
+          <span style="color:var(--faint)">Press <kbd class="wiggle-kbd">Esc</kbd> anytime to close</span>
           <div class="modal-actions">
-            <button type="button" class="btn" style="margin:0;background:var(--primary-action);color:var(--primary-action-text)" data-action="close-modals">Done</button>
+            <button type="button" class="btn primary" style="margin:0" data-action="close-modals">Done</button>
           </div>
         </div>
       </div>

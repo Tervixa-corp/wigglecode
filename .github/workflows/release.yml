@@ -1,4 +1,5 @@
-name: Release Installer
+name: Release Multi-Platform
+
 on:
   push:
     tags: ['v*']
@@ -8,43 +9,182 @@ permissions:
   contents: write
 
 jobs:
-  windows-installer:
+  build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install NSIS
         run: choco install nsis --no-progress -y
-      - name: Build release binary and NSIS installer
+      - name: Build Windows x64 Installer & Portable ZIP
         shell: pwsh
         run: |
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "1.1.0" }
           $env:PATH = "C:\Program Files (x86)\NSIS;C:\Program Files\NSIS;$env:PATH"
           cargo build --release --manifest-path crates/wiggle-ui/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Path packaging/stage -Force | Out-Null
-          Copy-Item crates/wiggle-ui/target/release/wiggle-ui.exe "packaging/stage/Tervixa Wiggle.exe" -Force
+
+          New-Item -ItemType Directory -Path packaging/stage/engine -Force | Out-Null
+          Copy-Item crates/wiggle-ui/target/release/wiggle-ui.exe "packaging/stage/Wiggle.exe" -Force
+          $wvLoader = Get-ChildItem -Path crates/wiggle-ui/target/release/build -Filter "WebView2Loader.dll" -Recurse | Where-Object { $_.Directory.Name -eq "x64" } | Select-Object -First 1
+          if (-not $wvLoader) { throw "WebView2Loader.dll (x64) not found in release build outputs" }
+          Copy-Item $wvLoader.FullName "packaging/stage/WebView2Loader.dll" -Force
           Copy-Item packaging/icon.ico packaging/stage/icon.ico -Force
           Copy-Item LICENSE packaging/stage/LICENSE -Force
+          Copy-Item bundled-skills packaging/stage/bundled-skills -Recurse -Force
+
           $ocZip = "$env:TEMP\opencode-windows-x64.zip"
           $ocExtract = "$env:TEMP\opencode-extract"
           Invoke-WebRequest -Uri "https://github.com/anomalyco/opencode/releases/latest/download/opencode-windows-x64.zip" -OutFile $ocZip
           Expand-Archive -Path $ocZip -DestinationPath $ocExtract -Force
           $ocExe = Get-ChildItem -Path $ocExtract -Filter "opencode.exe" -Recurse | Select-Object -First 1
           if (-not $ocExe) { throw "opencode.exe not found inside opencode-windows-x64.zip" }
-          Copy-Item $ocExe.FullName "packaging/stage/opencode.exe" -Force
+          Copy-Item $ocExe.FullName "packaging/stage/engine/opencode.exe" -Force
+
           New-Item -ItemType Directory -Path releases -Force | Out-Null
-          makensis packaging/wiggle.nsi
+          makensis "/DAPP_VERSION=$ver" packaging/wiggle.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+
+          Compress-Archive -Path "packaging/stage/*" -DestinationPath "releases/Wiggle-$ver-Windows-x64-Portable.zip" -Force
+      - uses: actions/upload-artifact@v4
         with:
-          name: tervixa-wiggle-windows
-          path: releases/*.exe
+          name: wiggle-windows-x64
+          path: releases/*
           if-no-files-found: error
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            arch: arm64
+            oc_asset: opencode-darwin-arm64.zip
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x64
+            oc_asset: opencode-darwin-x64.zip
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build macOS (${{ matrix.arch }}) Bundle & DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF_NAME" == v* ]] || VER="1.1.0"
+
+          cargo build --release --target "${{ matrix.target }}" --manifest-path crates/wiggle-ui/Cargo.toml
+
+          APP_DIR="dist/Wiggle.app"
+          mkdir -p "$APP_DIR/Contents/MacOS/engine" "$APP_DIR/Contents/Resources" releases
+          cp "crates/wiggle-ui/target/${{ matrix.target }}/release/wiggle-ui" "$APP_DIR/Contents/MacOS/Wiggle"
+          chmod +x "$APP_DIR/Contents/MacOS/Wiggle"
+          cp -r bundled-skills "$APP_DIR/Contents/Resources/bundled-skills"
+          cp LICENSE "$APP_DIR/Contents/Resources/LICENSE"
+
+          curl -fsSL "https://github.com/anomalyco/opencode/releases/latest/download/${{ matrix.oc_asset }}" -o /tmp/opencode.zip
+          unzip -q /tmp/opencode.zip -d /tmp/opencode-mac
+          OC_BIN="$(find /tmp/opencode-mac -type f -name 'opencode' | head -n 1)"
+          if [ -n "$OC_BIN" ]; then
+            cp "$OC_BIN" "$APP_DIR/Contents/MacOS/engine/opencode"
+            chmod +x "$APP_DIR/Contents/MacOS/engine/opencode"
+          fi
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Wiggle</string>
+            <key>CFBundleDisplayName</key><string>Wiggle</string>
+            <key>CFBundleIdentifier</key><string>in.tervixa.wiggle</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleExecutable</key><string>Wiggle</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          EOF
+
+          tar -czf "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.tar.gz" -C dist Wiggle.app
+          hdiutil create -volname "Wiggle" -srcfolder "$APP_DIR" -ov -format UDZO "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.dmg" || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wiggle-macos-${{ matrix.arch }}
+          path: releases/*
+          if-no-files-found: warn
+
+  build-linux:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install WebKitGTK & GTK3 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libjavascriptcoregtk-4.1-dev \
+            pkg-config \
+            libssl-dev
+      - name: Build Linux x64 TAR.GZ
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF_NAME" == v* ]] || VER="1.1.0"
+
+          cargo build --release --manifest-path crates/wiggle-ui/Cargo.toml
+
+          STAGE="dist/Wiggle-${VER}-linux-x64"
+          mkdir -p "$STAGE/engine" releases
+          cp crates/wiggle-ui/target/release/wiggle-ui "$STAGE/Wiggle"
+          chmod +x "$STAGE/Wiggle"
+          cp -r bundled-skills "$STAGE/bundled-skills"
+          cp LICENSE "$STAGE/LICENSE"
+
+          curl -fsSL "https://github.com/anomalyco/opencode/releases/latest/download/opencode-linux-x64.tar.gz" -o /tmp/opencode.tar.gz
+          mkdir -p /tmp/opencode-linux
+          tar -xzf /tmp/opencode.tar.gz -C /tmp/opencode-linux
+          OC_BIN="$(find /tmp/opencode-linux -type f -name 'opencode' | head -n 1)"
+          if [ -n "$OC_BIN" ]; then
+            cp "$OC_BIN" "$STAGE/engine/opencode"
+            chmod +x "$STAGE/engine/opencode"
+          fi
+
+          tar -czf "releases/Wiggle-${VER}-Linux-x64.tar.gz" -C dist "Wiggle-${VER}-linux-x64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wiggle-linux-x64
+          path: releases/*
+          if-no-files-found: warn
+
+  publish-release:
+    needs: [build-windows, build-macos, build-linux]
+    if: always() && (needs.build-windows.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Tervixa Wiggle v1.0.0
-          files: releases/*.exe
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.1.0' }}
+          name: Wiggle ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.1.0' }}
+          body_path: CHANGELOG.md
+          files: artifacts/*
           make_latest: true
+          generate_release_notes: true

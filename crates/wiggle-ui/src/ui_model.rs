@@ -580,6 +580,7 @@ pub struct UiSnapshot {
     pub items: ModelRc<TranscriptItem>,
     pub models: ModelRc<OptionItem>,
     pub efforts: ModelRc<OptionItem>,
+    pub model_efforts_json: SharedString,
     pub modes: ModelRc<OptionItem>,
     pub slash_commands: ModelRc<OptionItem>,
     pub mention_files: ModelRc<OptionItem>,
@@ -633,6 +634,18 @@ pub struct UiSnapshot {
     pub approval_mode: SharedString,
     pub auto_compact: bool,
     pub auto_compact_threshold: i32,
+    pub persistent_max_hours: i32,
+    pub persistent_keep_awake: bool,
+    pub persistent_active: bool,
+    pub persistent_status: SharedString,
+    pub persistent_phase: SharedString,
+    pub persistent_cycle: i32,
+    pub persistent_elapsed_label: SharedString,
+    pub persistent_horizon_label: SharedString,
+    pub persistent_summary: SharedString,
+    pub persistent_next_focus: SharedString,
+    pub persistent_score: i32,
+    pub persistent_resume_available: bool,
     pub daily_hours_label: SharedString,
     pub session_timer_label: SharedString,
     pub session_paused: bool,
@@ -736,6 +749,7 @@ impl Default for UiSnapshot {
             items: ModelRc::default(),
             models: ModelRc::default(),
             efforts: ModelRc::default(),
+            model_efforts_json: "{}".into(),
             modes: ModelRc::default(),
             slash_commands: ModelRc::default(),
             mention_files: ModelRc::default(),
@@ -789,6 +803,18 @@ impl Default for UiSnapshot {
             approval_mode: "suggest".into(),
             auto_compact: true,
             auto_compact_threshold: 80,
+            persistent_max_hours: 48,
+            persistent_keep_awake: true,
+            persistent_active: false,
+            persistent_status: "idle".into(),
+            persistent_phase: "".into(),
+            persistent_cycle: 0,
+            persistent_elapsed_label: "".into(),
+            persistent_horizon_label: "48h".into(),
+            persistent_summary: "".into(),
+            persistent_next_focus: "".into(),
+            persistent_score: 0,
+            persistent_resume_available: false,
             daily_hours_label: "0:00".into(),
             session_timer_label: "Ready".into(),
             session_paused: false,
@@ -921,6 +947,12 @@ struct CallbackRegistry {
     set_approval_mode: CbStr,
     set_auto_compact: CbBool,
     set_auto_compact_threshold: CbI32,
+    set_persistent_max_hours: CbI32,
+    set_persistent_keep_awake: CbBool,
+    persistent_pause_toggle: Cb0,
+    persistent_stop: Cb0,
+    persistent_resume: Cb0,
+    persistent_open_ledger: Cb0,
     toggle_session_pause: Cb0,
     checkout_branch: CbStr,
     compact_context: Cb0,
@@ -1291,6 +1323,12 @@ impl AppWindow {
             "set_approval_mode" | "setApprovalMode" => self.invoke_set_approval_mode(str_arg(0)),
             "set_auto_compact" | "setAutoCompact" => self.invoke_set_auto_compact(bool_arg(0)),
             "set_auto_compact_threshold" | "setAutoCompactThreshold" => self.invoke_set_auto_compact_threshold(i32_arg(0)),
+            "set_persistent_max_hours" | "setPersistentMaxHours" => self.invoke_set_persistent_max_hours(i32_arg(0)),
+            "set_persistent_keep_awake" | "setPersistentKeepAwake" => self.invoke_set_persistent_keep_awake(bool_arg(0)),
+            "persistent_pause_toggle" | "persistentPauseToggle" => self.invoke_persistent_pause_toggle(),
+            "persistent_stop" | "persistentStop" => self.invoke_persistent_stop(),
+            "persistent_resume" | "persistentResume" => self.invoke_persistent_resume(),
+            "persistent_open_ledger" | "persistentOpenLedger" => self.invoke_persistent_open_ledger(),
             "toggle_session_pause" | "toggleSessionPause" => self.invoke_toggle_session_pause(),
             "checkout_branch" | "checkoutBranch" => self.invoke_checkout_branch(str_arg(0)),
             "compact_context" | "compactContext" => self.invoke_compact_context(),
@@ -1421,6 +1459,7 @@ impl AppWindow {
     prop_acc!(get_items, set_items, items, ModelRc<TranscriptItem>);
     prop_acc!(get_models, set_models, models, ModelRc<OptionItem>);
     prop_acc!(get_efforts, set_efforts, efforts, ModelRc<OptionItem>);
+    prop_acc!(get_model_efforts_json, set_model_efforts_json, model_efforts_json, SharedString);
     prop_acc!(get_modes, set_modes, modes, ModelRc<OptionItem>);
     prop_acc!(get_slash_commands, set_slash_commands, slash_commands, ModelRc<OptionItem>);
     prop_acc!(get_mention_files, set_mention_files, mention_files, ModelRc<OptionItem>);
@@ -1474,6 +1513,18 @@ impl AppWindow {
     prop_acc!(get_approval_mode, set_approval_mode, approval_mode, SharedString);
     prop_acc!(get_auto_compact, set_auto_compact, auto_compact, bool);
     prop_acc!(get_auto_compact_threshold, set_auto_compact_threshold, auto_compact_threshold, i32);
+    prop_acc!(get_persistent_max_hours, set_persistent_max_hours, persistent_max_hours, i32);
+    prop_acc!(get_persistent_keep_awake, set_persistent_keep_awake, persistent_keep_awake, bool);
+    prop_acc!(get_persistent_active, set_persistent_active, persistent_active, bool);
+    prop_acc!(get_persistent_status, set_persistent_status, persistent_status, SharedString);
+    prop_acc!(get_persistent_phase, set_persistent_phase, persistent_phase, SharedString);
+    prop_acc!(get_persistent_cycle, set_persistent_cycle, persistent_cycle, i32);
+    prop_acc!(get_persistent_elapsed_label, set_persistent_elapsed_label, persistent_elapsed_label, SharedString);
+    prop_acc!(get_persistent_horizon_label, set_persistent_horizon_label, persistent_horizon_label, SharedString);
+    prop_acc!(get_persistent_summary, set_persistent_summary, persistent_summary, SharedString);
+    prop_acc!(get_persistent_next_focus, set_persistent_next_focus, persistent_next_focus, SharedString);
+    prop_acc!(get_persistent_score, set_persistent_score, persistent_score, i32);
+    prop_acc!(get_persistent_resume_available, set_persistent_resume_available, persistent_resume_available, bool);
     prop_acc!(get_daily_hours_label, set_daily_hours_label, daily_hours_label, SharedString);
     prop_acc!(get_session_timer_label, set_session_timer_label, session_timer_label, SharedString);
     prop_acc!(get_session_paused, set_session_paused, session_paused, bool);
@@ -1592,6 +1643,12 @@ impl AppWindow {
     cb_1!(on_set_approval_mode, invoke_set_approval_mode, set_approval_mode, SharedString);
     cb_1!(on_set_auto_compact, invoke_set_auto_compact, set_auto_compact, bool);
     cb_1!(on_set_auto_compact_threshold, invoke_set_auto_compact_threshold, set_auto_compact_threshold, i32);
+    cb_1!(on_set_persistent_max_hours, invoke_set_persistent_max_hours, set_persistent_max_hours, i32);
+    cb_1!(on_set_persistent_keep_awake, invoke_set_persistent_keep_awake, set_persistent_keep_awake, bool);
+    cb_0!(on_persistent_pause_toggle, invoke_persistent_pause_toggle, persistent_pause_toggle);
+    cb_0!(on_persistent_stop, invoke_persistent_stop, persistent_stop);
+    cb_0!(on_persistent_resume, invoke_persistent_resume, persistent_resume);
+    cb_0!(on_persistent_open_ledger, invoke_persistent_open_ledger, persistent_open_ledger);
     cb_0!(on_toggle_session_pause, invoke_toggle_session_pause, toggle_session_pause);
     cb_1!(on_checkout_branch, invoke_checkout_branch, checkout_branch, SharedString);
     cb_0!(on_compact_context, invoke_compact_context, compact_context);

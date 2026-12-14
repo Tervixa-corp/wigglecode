@@ -65,21 +65,9 @@ pub fn daily_limit() -> u32 {
         .unwrap_or(DAILY_LIMIT)
 }
 
-/// Where OpenCode keeps its sessions and messages.
+/// Where Wiggle keeps its isolated engine sessions, usage metrics, and todos.
 pub fn database() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("WIGGLE_OPENCODE_DB") {
-        if !explicit.is_empty() {
-            return Some(PathBuf::from(explicit));
-        }
-    }
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    Some(
-        PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("opencode")
-            .join("opencode.db"),
-    )
+    Some(super::engine_env::engine_db_path())
 }
 
 fn day_start_ms() -> i64 {

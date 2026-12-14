@@ -9,7 +9,7 @@ function renderOverview(s) {
     ? `<span class="adds">+${s.totalAdds}</span> <span class="dels">-${s.totalDels}</span>`
     : '<span style="color:var(--ok)">Working tree clean</span>';
 
-  return `<div class="settings-content">
+  return `<div class="explorer-scroll">
     <div class="overview-stack">
       <div class="control-card overview-card">
         <div class="overview-card-head">
@@ -90,9 +90,9 @@ function renderFiles(s) {
       <button type="button" class="btn" style="min-height:28px;margin:0;padding:0 10px" data-action="submit-new-file">Create</button>
     </div>` : ''}
     ${preview}
-    <div style="padding:4px 10px;font-size:var(--font-size-label);color:var(--faint);border-bottom:1px solid var(--border);display:flex;justify-content:space-between">
-      <span>/${esc(s.currentRelDir || '')}</span>
-      <button type="button" style="border:0;background:none;color:var(--faint);cursor:pointer;font:inherit" data-action="open-in-explorer" data-path="${esc(s.workspaceFull)}">Explorer</button>
+    <div style="padding:4px 10px;font-size:var(--font-size-label);color:var(--faint);border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">/${esc(s.currentRelDir || '')}</span>
+      <button type="button" style="border:0;background:none;color:var(--faint);cursor:pointer;font:inherit;flex-shrink:0" data-action="open-in-explorer" data-path="${esc(s.workspaceFull)}">Explorer</button>
     </div>
     <div style="flex:1;overflow-y:auto;padding:6px">
       ${(s.files || []).map((f) => {
@@ -139,8 +139,8 @@ function renderTerminal(s) {
     </div>
     <div style="display:flex;align-items:center;gap:6px;padding:8px 10px;border-top:1px solid var(--border)">
       <span style="font-family:var(--font-mono);color:var(--brand)">PS&gt;</span>
-      <input id="terminal-cmd-input" class="control-input" placeholder="Run interactive command (Enter send, Ctrl+C interrupt)..." value="${esc(s.shellInput)}" style="flex:1;font-family:var(--font-mono);font-size:var(--font-size-ui)" />
-      <button type="button" class="btn" style="min-height:28px;margin:0;padding:0 11px;background:var(--primary-action);color:var(--primary-action-text)" data-action="pty-send">Send</button>
+      <input id="terminal-cmd-input" class="control-input" placeholder="Run interactive command (Enter send, Ctrl+C interrupt)..." value="${esc(s.shellInput)}" style="flex:1;height:28px;font-family:var(--font-mono);font-size:var(--font-size-ui)" />
+      <button type="button" class="btn primary" style="min-height:28px;margin:0;padding:0 12px" data-action="pty-send">Send</button>
     </div>
   </div>`;
 }
@@ -164,23 +164,23 @@ function renderChanges(s, recentToggleKey = '') {
         <span class="dels">-${s.totalDels}</span>
       </div>
       <div style="margin-left:auto;display:flex;align-items:center;gap:4px">
-        <button type="button" class="btn" style="min-height:24px;margin:0;padding:0 8px;font-size:var(--font-size-caption);${s.diffSplitView ? 'background:var(--primary-action);color:var(--primary-action-text)' : ''}" data-action="toggle-diff-split-view" title="Toggle Unified / Split diff">${s.diffSplitView ? 'Split' : 'Unified'}</button>
+        <button type="button" class="btn${s.diffSplitView ? ' primary' : ''}" style="min-height:24px;margin:0;padding:0 8px;font-size:var(--font-size-caption)" data-action="toggle-diff-split-view" title="Toggle Unified / Split diff">${s.diffSplitView ? 'Split' : 'Unified'}</button>
         <button type="button" class="icon-button" data-action="refresh-changes" title="Refresh git status">${icon('refreshCw')}</button>
       </div>
     </div>
     <div class="changes-filter">
-      <input id="changes-filter-input" class="control-input" placeholder="Filter Files" value="${esc(s.changesFilter)}" style="height:28px;padding:0 10px;border:1px solid var(--border);background:var(--surface-2);font-size:var(--font-size-ui)" />
+      <input id="changes-filter-input" class="control-input" placeholder="Filter Files" value="${esc(s.changesFilter)}" style="width:100%;height:28px;padding:0 10px;border:1px solid var(--border);background:var(--surface-2);font-size:var(--font-size-ui)" />
     </div>
     ${files.length ? `<div style="display:flex;gap:6px;padding:0 10px 6px">
-      <input id="git-commit-input" class="control-input" placeholder="Commit message (${stagedCount} staged)..." style="flex:1;height:28px;padding:0 8px;border:1px solid var(--border);background:var(--surface-2);font-size:var(--font-size-ui)" />
-      <button type="button" class="btn" style="min-height:28px;margin:0;padding:0 10px;font-size:var(--font-size-label);${stagedCount ? 'background:var(--primary-action);color:var(--primary-action-text)' : ''}" data-action="commit-staged" title="git commit -m ...">Commit</button>
+      <input id="git-commit-input" class="control-input" placeholder="Commit message (${stagedCount} staged)..." style="flex:1;min-width:0;height:28px;padding:0 8px;border:1px solid var(--border);background:var(--surface-2);font-size:var(--font-size-ui)" />
+      <button type="button" class="btn${stagedCount ? ' primary' : ''}" style="min-height:28px;margin:0;padding:0 10px;font-size:var(--font-size-label)" data-action="commit-staged" title="git commit -m ...">Commit</button>
     </div>` : ''}
     ${s.diffCommentTarget && !activeTargetShownInline ? `<div class="diff-comment-editor" style="margin:6px 10px;padding:8px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface-2)">
       <div style="font-family:var(--font-mono);font-size:var(--font-size-caption);color:var(--muted);margin-bottom:4px">${esc(s.diffCommentTarget)}</div>
       <textarea id="diff-comment-draft-input" class="control-input" placeholder="Write inline review comment..." style="width:100%;min-height:48px;border:1px solid var(--border);padding:6px 8px;font-size:var(--font-size-ui)">${esc(s.diffCommentDraft)}</textarea>
       <div class="diff-comment-actions" style="margin-top:6px;opacity:1">
         <button type="button" class="btn" style="min-height:24px;margin:0;padding:0 8px" data-action="cancel-diff-comment">Cancel</button>
-        <button type="button" class="btn" style="min-height:24px;margin:0;padding:0 10px;background:var(--primary-action);color:var(--primary-action-text)" data-action="save-diff-comment">Add Comment</button>
+        <button type="button" class="btn primary" style="min-height:24px;margin:0;padding:0 10px" data-action="save-diff-comment">Add Comment</button>
       </div>
     </div>` : ''}
     <div class="changes-list">
@@ -217,7 +217,7 @@ function renderChanges(s, recentToggleKey = '') {
 }
 
 function renderUsageTab(s) {
-  return `<div class="settings-content" style="padding:16px">
+  return `<div class="explorer-scroll">
     <div style="display:flex;flex-direction:column;gap:12px">
       <div class="kpi-grid">
         <div class="kpi-tile">
@@ -261,7 +261,7 @@ function renderUsageTab(s) {
 }
 
 function renderSkillsTab(s) {
-  return `<div class="settings-content" style="padding:16px">
+  return `<div class="explorer-scroll">
     <div style="display:flex;flex-direction:column;gap:14px">
       <div>
         <strong style="font-size:var(--font-size-ui);display:block;margin-bottom:8px">Slash Commands</strong>

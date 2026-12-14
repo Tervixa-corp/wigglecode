@@ -1,4 +1,4 @@
-//! OpenCode environment discovery: authenticated providers, MCP servers,
+//! Wiggle-owned engine environment discovery: authenticated providers, MCP servers,
 //! and Agent Skills (`SKILL.md`). Never exposes secrets or raw API keys.
 
 use std::collections::BTreeMap;
@@ -50,9 +50,16 @@ fn hidden_cmd(bin: &Path) -> Command {
     cmd
 }
 
-/// Query `opencode auth list` safely and return configured providers without secrets.
+fn engine_cmd(bin: &Path) -> Command {
+    let mut cmd = hidden_cmd(bin);
+    let s = super::settings::Settings::load();
+    super::engine_env::apply_engine_env(&mut cmd, s.auto_compact, s.auto_compact_threshold);
+    cmd
+}
+
+/// Query `auth list` under Wiggle's isolated engine environment without secrets.
 pub fn list_providers(engine_bin: &Path) -> Vec<ProviderInfo> {
-    let Ok(out) = hidden_cmd(engine_bin).args(["auth", "list"]).output() else {
+    let Ok(out) = engine_cmd(engine_bin).args(["auth", "list"]).output() else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -103,7 +110,7 @@ pub fn save_provider_api_key(engine_bin: &Path, provider_id: &str, api_key: &str
         }
     });
     let json_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    let mut cmd = hidden_cmd(engine_bin);
+    let mut cmd = engine_cmd(engine_bin);
     cmd.args(["auth", "import"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -123,12 +130,15 @@ pub fn save_provider_api_key(engine_bin: &Path, provider_id: &str, api_key: &str
     }
 }
 
-/// Launch interactive `opencode auth login` in a visible Windows console when OAuth browser login is needed.
+/// Launch interactive `auth login` in a visible Windows console using Wiggle's isolated config/data dirs.
 pub fn launch_auth_login_terminal(engine_bin: &Path) {
     #[cfg(windows)]
     {
         let bin = engine_bin.to_string_lossy().replace('\'', "''");
-        let _ = Command::new("cmd")
+        let mut cmd = Command::new("cmd");
+        let s = super::settings::Settings::load();
+        super::engine_env::apply_engine_env(&mut cmd, s.auto_compact, s.auto_compact_threshold);
+        let _ = cmd
             .args(["/c", "start", "", "powershell", "-NoExit", "-Command", &format!("& '{bin}' auth login")])
             .spawn();
     }
@@ -174,20 +184,18 @@ pub fn strip_jsonc_comments(input: &str) -> String {
 }
 
 fn opencode_config_path() -> Option<PathBuf> {
-    let dir = home_dir().join(".config").join("opencode");
-    for name in ["opencode.jsonc", "opencode.json"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
+    let p = super::engine_env::engine_config_path();
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
     }
-    None
 }
 
-/// Discover configured MCP servers from `~/.config/opencode/opencode.json(c)` + live `opencode mcp list`.
+/// Discover Wiggle built-in MCP server + servers configured in `~/.wiggle/engine/config/opencode.json`.
 pub fn list_mcp_servers(engine_bin: &Path) -> Vec<McpServerInfo> {
     let mut statuses: BTreeMap<String, String> = BTreeMap::new();
-    if let Ok(out) = hidden_cmd(engine_bin).args(["mcp", "list"]).output() {
+    if let Ok(out) = engine_cmd(engine_bin).args(["mcp", "list"]).output() {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let trimmed = line.trim().trim_start_matches(['○', '●', '✓', '✗', '-', '*']).trim();
             if trimmed.is_empty() {
@@ -200,7 +208,13 @@ pub fn list_mcp_servers(engine_bin: &Path) -> Vec<McpServerInfo> {
         }
     }
 
-    let mut result = Vec::new();
+    let mut result = vec![McpServerInfo {
+        name: "wiggle".to_string(),
+        transport: "built-in stdio".to_string(),
+        target: "In-app Browser, ConPTY Terminal, Memory, Skills & Workbench UI".to_string(),
+        status: "connected".to_string(),
+        enabled: true,
+    }];
     if let Some(cfg_path) = opencode_config_path() {
         if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
             let clean = strip_jsonc_comments(&raw);
@@ -328,9 +342,8 @@ fn edit_mcp_servers_json<F>(f: F) -> Result<(), String>
 where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
 {
-    let dir = home_dir().join(".config").join("opencode");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = opencode_config_path().unwrap_or_else(|| dir.join("opencode.json"));
+    super::engine_env::ensure_engine_layout()?;
+    let path = super::engine_env::engine_config_path();
     let mut root = std::fs::read_to_string(&path)
         .ok()
         .map(|s| strip_jsonc_comments(&s))
@@ -342,10 +355,10 @@ where
     std::fs::write(&path, body).map_err(|e| e.to_string())
 }
 
-/// Resolve OpenCode engine binary path and reported CLI version string cleanly.
+/// Resolve bundled engine binary path and reported CLI version cleanly.
 pub fn opencode_diagnostic_summary(engine_bin: &Path) -> (String, String) {
     let path_str = engine_bin.display().to_string();
-    let ver = hidden_cmd(engine_bin)
+    let ver = engine_cmd(engine_bin)
         .arg("--version")
         .output()
         .ok()
@@ -452,30 +465,11 @@ pub fn configure_ai_browser_mcp(kind: &str) -> Result<String, String> {
 }
 
 pub fn ensure_default_ai_browser_mcp() {
-    if !npx_available() {
-        return;
-    }
-    let path = match opencode_config_path() {
-        Some(p) => p,
-        None => home_dir().join(".config").join("opencode").join("opencode.json"),
-    };
-    let existing = std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| strip_jsonc_comments(&s))
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let has_browser_mcp = existing
-        .as_ref()
-        .and_then(|v| v.get("mcp").or_else(|| v.get("mcpServers")))
-        .and_then(|v| v.as_object())
-        .map(|obj| {
-            obj.contains_key("ai-browser")
-                || obj.contains_key("playwright")
-                || obj.contains_key("chrome-devtools")
-        })
-        .unwrap_or(false);
-    if !has_browser_mcp {
-        let _ = configure_ai_browser_mcp("playwright");
-    }
+    // Wiggle ships with its built-in `wiggle` MCP server (`wiggle_browser_*`,
+    // `wiggle_terminal_*`, `wiggle_memory_*`, `wiggle_skill*`, `wiggle_ui_open`),
+    // so we ensure Wiggle's isolated engine config layout here without writing
+    // external `@playwright/mcp` entries into `~/.config/opencode`.
+    let _ = super::engine_env::ensure_engine_layout();
 }
 
 fn parse_skill_md(path: &Path, scope: &str) -> Option<SkillInfo> {
@@ -523,16 +517,22 @@ fn parse_skill_md(path: &Path, scope: &str) -> Option<SkillInfo> {
     })
 }
 
-/// Discover Agent Skills across workspace, global OpenCode/Agents directories, and repo bundled skills.
+/// Discover Agent Skills strictly across Wiggle workspace, global `~/.wiggle/skills` / `~/.agents/skills`, and bundled skills.
 pub fn discover_skills(workspace: &Path) -> Vec<SkillInfo> {
     let home = home_dir();
-    let roots: Vec<(PathBuf, &str)> = vec![
-        (workspace.join(".opencode").join("skills"), "Workspace"),
+    let mut roots: Vec<(PathBuf, &str)> = vec![
+        (workspace.join(".wiggle").join("skills"), "Workspace"),
         (workspace.join(".agents").join("skills"), "Workspace"),
-        (home.join(".config").join("opencode").join("skills"), "Global"),
+        (workspace.join(".claude").join("skills"), "Workspace"),
+        (super::engine_env::user_skills_dir(), "Global"),
         (home.join(".agents").join("skills"), "Global"),
         (workspace.join("bundled-skills"), "Bundled"),
     ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push((dir.join("bundled-skills"), "Bundled"));
+        }
+    }
     let mut seen = BTreeMap::new();
     for (dir, scope) in roots {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -684,14 +684,12 @@ pub fn upsert_jsonc_compaction(raw: &str, auto: bool, buffer_pct: i64) -> String
 }
 
 /// Syncs early compaction settings (`compaction.auto` + `compaction.buffer` percent) to
-/// `~/.config/opencode/opencode.jsonc` (or existing `opencode.json`) so OpenCode compacts
-/// early (default 80% utilization -> 20% headroom buffer) instead of waiting until full.
+/// Wiggle's isolated engine config (`~/.wiggle/engine/config/opencode.json`), never touching `~/.config/opencode`.
 pub fn sync_opencode_compaction_config(auto: bool, threshold_pct: i64) -> Result<String, String> {
     let threshold = threshold_pct.clamp(50, 95);
     let buffer_pct = (100 - threshold).clamp(5, 50);
-    let dir = home_dir().join(".config").join("opencode");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = opencode_config_path().unwrap_or_else(|| dir.join("opencode.jsonc"));
+    super::engine_env::ensure_engine_layout()?;
+    let path = super::engine_env::engine_config_path();
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let updated = upsert_jsonc_compaction(&existing, auto, buffer_pct);
     if updated != existing {
@@ -700,7 +698,7 @@ pub fn sync_opencode_compaction_config(auto: bool, threshold_pct: i64) -> Result
     Ok(format!("compaction buffer={buffer_pct}% (threshold={threshold}%)"))
 }
 
-/// Create or update a workspace skill at `<workspace>/.opencode/skills/<slug>/SKILL.md`.
+/// Create or update a workspace skill at `<workspace>/.wiggle/skills/<slug>/SKILL.md`.
 pub fn create_workspace_skill(
     workspace: &Path,
     name: &str,
@@ -718,7 +716,7 @@ pub fn create_workspace_skill(
     if slug.is_empty() {
         return Err("Skill name must contain letters or digits".into());
     }
-    let dir = workspace.join(".opencode").join("skills").join(&slug);
+    let dir = workspace.join(".wiggle").join("skills").join(&slug);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("SKILL.md");
     let content = format!(

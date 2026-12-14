@@ -1,6 +1,6 @@
 ---
 name: rust-engineer
-description: Write idiomatic, safe Rust across async Tokio runtimes, serde models, and Tauri v2 IPC commands.
+description: Write idiomatic, safe Rust across async Tokio runtimes, serde models, and Wiggle tao/wry WebView2 desktop IPC handlers.
 ---
 
 # Rust Engineering Standards

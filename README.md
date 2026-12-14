@@ -1,116 +1,91 @@
-# Tervixa Wiggle (v1.0.0)
+# Wiggle — Local-First AI Coding Workstation & Autonomous Agent
 
-Local-first AI software engineering workbench developed by **Tervixa Corporation** (`tervixa.in`).
+[![Release](https://img.shields.io/github/v/release/Tervixa-corp/Wiggle?style=flat-square&color=6366f1)](https://github.com/Tervixa-corp/Wiggle/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-10b981?style=flat-square)](https://github.com/Tervixa-corp/Wiggle/releases/latest)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20WebView2%2FWebKit-f97316?style=flat-square)](https://www.rust-lang.org/)
 
-The app is a native desktop window: a Rust binary hosting an Edge WebView2 shell (`tao` + `wry` custom
-protocol `wiggle://` / `http://wiggle.localhost`) in `crates/wiggle-ui`. There is **no local HTTP listener**
-— UI events go over WebView2 IPC (`window.ipc.postMessage`), and the backend drives the OpenCode engine
-over `stdio` JSON-RPC (ACP) and interactive shells over Windows ConPTY (`CreatePseudoConsole`), so
-nothing is exposed on a network port and model traffic goes straight from your machine to the provider you
-configure with your own key.
+**Wiggle** is a fast, local-first **AI coding workstation** and **autonomous software engineering agent** built by **Tervixa Corporation** ([tervixa.in](https://tervixa.in)).
 
-## Build and run
+Wiggle wraps an isolated, bundled AI coding engine inside a sleek native desktop workbench (Rust + `tao` + `wry` WebView2 / WebKit) with **no exposed local HTTP listener**, built-in **MCP server** wiring, an **embedded live browser**, interactive **terminal**, **git diff review**, **Persistent 48h+ autonomous mode**, **per-model official thinking effort levels**, and an **Antigravity-inspired collapsible timeline** paired with a **Claude Code-style starburst spinner**.
 
-Requirements: Rust stable, Windows 10/11 (the window chrome, native file dialogs and installer are
-Windows-only).
+---
 
+## Download Latest Release (`v1.1.0`)
+
+Grab the right installer or archive for your PC from [**GitHub Releases**](https://github.com/Tervixa-corp/Wiggle/releases/latest):
+
+| Platform | Architecture | Package |
+|---|---|---|
+| **Windows 10/11** | x64 | `Wiggle-1.1.0-Setup.exe` (Recommended installer, bundles engine) |
+| **Windows 10/11** | x64 | `Wiggle-1.1.0-Windows-x64-Portable.zip` |
+| **macOS** | Apple Silicon (`M1/M2/M3/M4`, `arm64`) | `Wiggle-1.1.0-macOS-arm64.dmg` / `.tar.gz` |
+| **macOS** | Intel (`x64`) | `Wiggle-1.1.0-macOS-x64.dmg` / `.tar.gz` |
+| **Linux** | x64 (`x86_64`) | `Wiggle-1.1.0-Linux-x64.tar.gz` |
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete list of changes between `v1.0.0` and `v1.1.0`.
+
+---
+
+## Key Features
+
+- **Standalone & Isolated Engine (`engine_env.rs`)** — Bundles the OpenCode CLI engine cleanly under Wiggle's own runtime config and system prompts; works out of the box without needing a separate global OpenCode install.
+- **Built-in MCP Server & Live Browser (`mcp_server.rs`, `ui_bridge.rs`)** — Embedded WebView2/WebKit browser pane right beside the chat with DOM/accessibility inspection and interactive actions wired directly to the AI agent.
+- **Autonomous Persistent Mode (`persistent.rs`)** — Select `Build`, `Plan`, or `Persistent` to let Wiggle analyze, invent, edit, build, and verify continuously across cycles (48+ hours) with pause/resume/stop controls and a journal/ledger.
+- **Real Per-Model Thinking Effort Levels** — Dynamically queries exact supported thinking efforts directly from OpenCode ACP (`low`, `medium`, `high`, `max`, `none`, `default`) per model. Hover any model row to pick its thinking effort and switch models in one click.
+- **Enforced Local Permissions** — Three wired ACP permission modes right in the chat box:
+  - **Request Review**: Auto-approves strictly read-only operations and prompts before edits, writes, deletes, or shell commands.
+  - **Auto**: Auto-approves normal workspace tasks while prompting on destructive commands.
+  - **Turbo**: Auto-approves all tool calls and commands with no restrictions.
+- **Antigravity Collapsible Timeline & Claude Code Starburst** — Clean grouped step summaries (`Explored files, ran command, edited file ›`), manual-only expansion, `Worked for <time>` after completion, full summary preservation, bold `22px` starburst spinner with cycling whimsical verbs, and crisp word-cascade AI streaming.
+- **Premium Motion & Dual Themes** — Floating blurred Settings modal popup, Home-only rotating Google/Gemini rainbow border glow, parabolic bubble-drop send animation, composer glide-down transition, dark obsidian & alabaster light themes, and colored tool icons.
+- **Full Developer Workbench** — Interactive terminal (ConPTY on Windows, pipe fallback on Unix), workspace file tree & preview, git branches/worktrees, unified & split inline diffs with review comments, quota/usage remaining bar, skills library, and notifications.
+
+---
+
+## Build from Source
+
+### Prerequisites
+- **Rust stable** (`rustup.rs`)
+- **Windows**: Visual Studio Build Tools or GNU toolchain (`w64devkit`), NSIS (optional for installer)
+- **macOS**: Xcode Command Line Tools
+- **Linux (Ubuntu/Debian)**:
+  ```sh
+  sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libayatana-appindicator3-dev librsvg2-dev pkg-config libssl-dev
+  ```
+
+### Run & Test
 ```sh
+# Build & launch desktop workbench
 cargo run --release --manifest-path crates/wiggle-ui/Cargo.toml
+
+# Run unit tests
+cargo test --manifest-path crates/wiggle-ui/Cargo.toml
 ```
 
-or double-click `build-wiggle-ui.bat`, which builds the same release binary. The executable lands in
-`crates/wiggle-ui/target/release/wiggle-ui.exe`.
+---
 
-`windres` is only needed for the embedded window icon: the build uses `WINDRES` if set, otherwise
-`windres` from `PATH`, otherwise a `w64devkit` install in your user profile. Without any of them the app
-still builds, just without the icon resource.
+## Repository Structure
 
-### Engine
-
-The app drives the `opencode` CLI. It looks for it in this order: `engine/opencode.exe` next to the
-executable, `opencode.exe` beside it, `%USERPROFILE%\.opencode\bin\opencode.exe`, then `opencode` on
-`PATH`. `scripts/build-installer.ps1` stages the engine and builds the NSIS installer
-(`releases/Tervixa-Wiggle-<version>-Setup.exe`) from the same tree.
-
-### Tests
-
-```sh
-cd crates/wiggle-ui
-cargo test
-cargo clippy --all-targets
-```
-
-The suite covers engine resolution, ACP permission outcomes, stream-to-transcript mapping (tool blocks,
-diffs, tables, compaction), the turn queue, session persistence and timestamp parsing, and workspace path
-safety.
-
-## What the app does
-
-- **Sessions.** Projects and their sessions in a sidebar, multi-tab chatting, archived sessions, back and
-  forward history, per-session model and reasoning-effort choice, renaming and deletion.
-- **Transcript.** Streamed assistant text, tool calls grouped per turn, unified diff blocks, permission
-  prompts with allow-once / allow-always / reject, per-message feedback, turn revert and copy.
-- **Composer.** Enter submits (Shift+Enter adds a newline), `! <cmd>` sends directly to interactive shell,
-  `/compact`, `/review`, `/undo`, `/redo`, `/` slash & `@` mention keyboard navigation, clipboard image paste
-  (`Ctrl+V`), queued prompts & mid-turn steering (`_session/steering`), dictation and attachments.
-- **Workspace.** File tree with `Ctrl+F` filtering, read-only file preview, git branch & worktree switching,
-  stage/unstage/discard/commit workflow, Unified vs Split inline diffs with line comments, and external link
-  opening restricted to `http(s)` URLs and local `.html` files.
-- **Right panel.** Overview, persistent ConPTY interactive Terminal (with `Ctrl+C`, Restart, Quote, Clear),
-  Files, Changes, Usage & Streak, and Skills tabs, collapsible with `Ctrl+\`.
-- **Settings.** All 13 sections wired: General (workspace, approval policy, auto-compact thresholds),
-  Notifications history & Bell feed, Account & Git identity, Appearance (Matte Dark / Porcelain Light +
-  wallpapers), Usage limits, Billing & Zen tiers, Provider Keys/OAuth, Developer API (MCP stdio/remote),
-  Project settings (branches, worktrees, `WIGGLE.md` / `AGENTS.md`), Skills, Shortcuts, Apps & Engine
-  stderr diagnostics, and Archived sessions.
-
-Config lives in `~/.wiggle/` (`settings.json`, `sessions.json`); set `WIGGLE_CONFIG_DIR` to move it. The
-OpenCode compaction threshold is written into your existing
-`~/.config/opencode/opencode.json(c)` and left untouched when the toggle is off.
-
-## Keyboard
-
-`Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+N` new session · `Ctrl+O` open workspace · `Ctrl+F` filter
-sessions · `Ctrl+K` focus composer · `Ctrl+B` sidebar · `Ctrl+J` terminal · `Ctrl+\` right panel ·
-`Ctrl+,` settings · `Esc` close overlays · `Enter` submit · `Shift+Enter` newline.
-`Tab` / `Shift+Tab` move keyboard focus through the rail, sidebar, transcript, composer and panel
-controls, with a ring on the focused control; arrows / page keys / home / end scroll the transcript.
-
-## Repository
-
-```
-crates/wiggle-ui/      Native desktop workbench (Rust + WebView2 / ConPTY)
+```text
+crates/wiggle-ui/      Native desktop workbench (Rust + tao/wry WebView2/WebKit)
 crates/wiggle-core/    Shared engine types and provider catalog handling
-crates/wiggle-memory/  Local memory store
-crates/wiggle-browser/ Readable page extraction
+crates/wiggle-memory/  Local SQLite memory store
+crates/wiggle-browser/ Readable web page extraction
 crates/wiggle-cli/     Terminal client
-bundled-skills/        SKILL.md files shipped with the app
-packaging/             NSIS installer script and app icon
-scripts/               Installer build helper
+bundled-skills/        Built-in Agent Skills (SKILL.md)
+packaging/             Windows NSIS installer script & app icon
+.github/workflows/     Multi-platform CI & GitHub Release automation
 ```
 
-`crates/wiggle-ui` is deliberately its own Cargo workspace so desktop dependencies (`tao`, `wry`, `rusqlite 0.43`)
-and CLI dependencies (`ratatui`, `rusqlite 0.32`) stay isolated without native SQLite symbol collisions.
+---
 
-## Security boundaries
+## Keywords & Discovery
 
-No listener, no browser origin to defend. Workspace file access goes through one path jail that rejects
-absolute paths, `..`, drive prefixes and NUL bytes, and preview reads stop at 512 KiB; the engine's
-`fs/read_text_file` is jailed the same way. External targets open through `ShellExecuteW` and must be
-`http(s)` or an existing `.html` file. Tool calls stay behind explicit permission prompts.
+`ai-coding-agent` · `ai-workstation` · `ai-ide` · `autonomous-coding-agent` · `local-first` · `rust-desktop-app` · `webview2` · `mcp-server` · `opencode` · `acp` · `developer-tools` · `code-assistant` · `windows` · `macos` · `linux` · `tervixa`
 
-## Known limits (explicit)
-
-- Windows only. The window chrome, native pickers and installer are Windows-specific.
-- The app is a client: without an `opencode` engine binary it reports the missing engine and cannot run
-  turns.
-- File editing happens through the engine's tool calls; the file pane is a preview, not an editor.
-- Verified on Windows 10/11. macOS and Linux are untested.
-
-## Design reference
-
-- Desktop UI layout inspired by Freebuff.
+---
 
 ## License
 
-MIT. Developed by Tervixa Corporation.
+MIT License. Developed by **Tervixa Corporation** ([tervixa.in](https://tervixa.in)).

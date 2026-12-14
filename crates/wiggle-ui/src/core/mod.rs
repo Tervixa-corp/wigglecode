@@ -4,9 +4,11 @@
 //! Phase 1 reads settings and owns sessions on disk. No HTTP, no Node, no
 //! listener: the UI calls these modules in-process.
 
+pub mod engine_env;
 pub mod markdown;
 pub mod opencode_info;
 pub mod palette;
+pub mod persistent;
 pub mod pty;
 pub mod sessions;
 pub mod settings;

@@ -1,7 +1,8 @@
 ; Tervixa Wiggle - self-contained native Windows installer.
 ;
-; Bundles the native Rust + Slint desktop application (Tervixa Wiggle.exe)
-; together with the OpenCode ACP engine and license metadata.
+; Bundles the native Rust + WebView2 desktop application (Tervixa Wiggle.exe)
+; together with the isolated bundled AI engine, built-in MCP bridge, bundled skills,
+; and license metadata.
 ; Installs per-user under %LOCALAPPDATA%\Programs so no administrator rights
 ; are required and the install never touches a machine-wide location.
 
@@ -13,23 +14,23 @@ SetCompressorDictSize 64
 !include "LogicLib.nsh"
 !include "TextFunc.nsh"
 
-!define APP_NAME        "Tervixa Wiggle"
+!define APP_NAME        "Wiggle"
 !ifndef APP_VERSION
-  !define APP_VERSION   "1.0.0"
+  !define APP_VERSION   "1.1.0"
 !endif
 !define APP_PUBLISHER   "Tervixa Corporation"
-!define APP_EXE         "Tervixa Wiggle.exe"
-!define UNINST_KEY      "Software\Microsoft\Windows\CurrentVersion\Uninstall\TervixaWiggle"
+!define APP_EXE         "Wiggle.exe"
+!define UNINST_KEY      "Software\Microsoft\Windows\CurrentVersion\Uninstall\Wiggle"
 !define UNINST_DATA     "Software\Tervixa\Wiggle"
 
 Name "${APP_NAME}"
-OutFile "..\releases\Tervixa-Wiggle-${APP_VERSION}-Setup.exe"
-InstallDir "$LOCALAPPDATA\Programs\Tervixa Wiggle"
+OutFile "..\releases\Wiggle-${APP_VERSION}-Setup.exe"
+InstallDir "$LOCALAPPDATA\Programs\Wiggle"
 InstallDirRegKey HKCU "${UNINST_DATA}" "InstallDir"
 RequestExecutionLevel user
 BrandingText "${APP_NAME} - developed by ${APP_PUBLISHER}"
 
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey "ProductName"     "${APP_NAME}"
 VIAddVersionKey "CompanyName"     "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} installer"
@@ -87,19 +88,19 @@ Section "Tervixa Wiggle" SecMain
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  CreateDirectory "$SMPROGRAMS\Tervixa Wiggle"
+  CreateDirectory "$SMPROGRAMS\Wiggle"
   ; Set shortcut "Start in" working directory to user profile (never System32/install dir)
   SetOutPath "$PROFILE"
-  CreateShortcut "$SMPROGRAMS\Tervixa Wiggle\Tervixa Wiggle.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
-  CreateShortcut "$SMPROGRAMS\Tervixa Wiggle\Uninstall Tervixa Wiggle.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$DESKTOP\Tervixa Wiggle.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateShortcut "$SMPROGRAMS\Wiggle\Wiggle.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
+  CreateShortcut "$SMPROGRAMS\Wiggle\Uninstall Wiggle.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortcut "$DESKTOP\Wiggle.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico" 0
   SetOutPath "$INSTDIR"
 
   WriteRegStr HKCU "${UNINST_DATA}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "${APP_PUBLISHER}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'

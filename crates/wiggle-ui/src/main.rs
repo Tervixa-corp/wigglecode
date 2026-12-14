@@ -8,8 +8,10 @@ pub use ui_model::*;
 
 mod core;
 mod engine;
+mod mcp_server;
 mod platform;
 mod transcript;
+mod ui_bridge;
 mod wiring;
 
 use transcript::*;
@@ -160,6 +162,13 @@ enum BgTaskEvent {
     },
 }
 
+#[derive(Debug, Clone)]
+struct UndoneTurn {
+    turn_id: i32,
+    prompt: String,
+    blocks: Vec<TranscriptBlock>,
+}
+
 struct SessionRuntime {
     session_key: String,
     cwd: PathBuf,
@@ -194,10 +203,13 @@ struct SessionRuntime {
     expanded_tool_groups: HashSet<String>,
     expanded_diff_files: HashSet<String>,
     snapshots: core::snapshots::TurnSnapshotTracker,
+    undone_turns: Vec<UndoneTurn>,
     terminal_entries: Vec<TerminalEntry>,
     todos: Vec<core::usage::TodoItem>,
     replaying: bool,
     replay_clear_pending: bool,
+    ui_mode: String,
+    persistent: Option<core::persistent::PersistentRun>,
 }
 
 impl SessionRuntime {
@@ -236,10 +248,13 @@ impl SessionRuntime {
             expanded_tool_groups: HashSet::new(),
             expanded_diff_files: HashSet::new(),
             snapshots: core::snapshots::TurnSnapshotTracker::default(),
+            undone_turns: Vec::new(),
             terminal_entries: Vec::new(),
             todos: Vec::new(),
             replaying: false,
             replay_clear_pending: false,
+            ui_mode: "build".to_string(),
+            persistent: None,
         }
     }
 
@@ -324,6 +339,9 @@ struct App {
     last_daily_save_secs: u64,
     model_query: String,
     free_only: bool,
+    model_efforts: std::collections::HashMap<String, Vec<ConfigOptionItem>>,
+    model_efforts_rx: Option<std::sync::mpsc::Receiver<std::collections::HashMap<String, Vec<ConfigOptionItem>>>>,
+    model_efforts_probed: bool,
     current_rel_dir: String,
     file_filter: String,
     changes_filter: String,
@@ -362,6 +380,7 @@ struct App {
     git_worktrees: Vec<core::workspace::WorktreeEntry>,
     is_worktree: bool,
     git_author: String,
+    keep_awake_on: bool,
     engine_bin_path: String,
     repo_instructions_file: String,
     repo_instructions_text: String,
@@ -544,6 +563,10 @@ impl App {
                 if p.is_dir() {
                     rt.cwd = p;
                 }
+            }
+            if let Some(ref mut pers) = rt.persistent {
+                pers.session_key = new_key.to_string();
+                let _ = pers.save_state();
             }
             self.runtimes.insert(new_key.to_string(), rt);
         }
@@ -994,6 +1017,85 @@ fn palette_card_rows(active: &str, is_light: bool) -> Vec<crate::PaletteCard> {
         .collect()
 }
 
+fn is_high_risk_operation(title: &str, detail: &str) -> bool {
+    let hay = format!("{title}\n{detail}").to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "rm -rf",
+        "rm -fr",
+        "rmdir /s",
+        "rd /s",
+        "del /s",
+        "del /f /q",
+        "diskpart",
+        "shutdown ",
+        "restart-computer",
+        "bcdedit",
+        "reg delete",
+        "git push --force",
+        "git push -f",
+        "git reset --hard",
+        "git clean -fd",
+        "drop table",
+        "drop database",
+        "truncate table",
+        "invoke-expression",
+        "set-executionpolicy",
+    ];
+    if PATTERNS.iter().any(|p| hay.contains(p)) {
+        return true;
+    }
+    if hay.contains("remove-item") && hay.contains("-recurse") {
+        return true;
+    }
+    if hay.contains("curl ") && (hay.contains("| sh") || hay.contains("| bash")) {
+        return true;
+    }
+    if hay.contains("iwr ") && hay.contains("| iex") {
+        return true;
+    }
+    false
+}
+
+fn should_auto_approve_permission(
+    mode: &str,
+    kind: &str,
+    title: &str,
+    detail: &str,
+    pers_auto_ok: bool,
+) -> bool {
+    if mode.eq_ignore_ascii_case("turbo") {
+        return true;
+    }
+    if mode.eq_ignore_ascii_case("auto") || pers_auto_ok {
+        return !is_high_risk_operation(title, detail);
+    }
+    // "suggest" (Request Review): only auto-approve strictly read-only operations.
+    let k = kind.to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "read" | "search" | "glob" | "grep" | "list" | "fetch" | "webfetch" | "websearch" | "view"
+    )
+}
+
+fn sync_model_efforts_json(ui: &AppWindow, app: &App) {
+    let mut map = serde_json::Map::new();
+    for (model_id, items) in &app.model_efforts {
+        let arr: Vec<serde_json::Value> = items
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "value": e.value,
+                    "label": e.name,
+                    "description": e.description,
+                })
+            })
+            .collect();
+        map.insert(model_id.clone(), serde_json::Value::Array(arr));
+    }
+    let json = serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".into());
+    ui.set_model_efforts_json(json.into());
+}
+
 fn filtered_models(app: &App) -> Vec<crate::OptionItem> {
     let q = app.model_query.trim().to_lowercase();
     let cfg = &app.active_rt().config;
@@ -1015,10 +1117,9 @@ fn filtered_models(app: &App) -> Vec<crate::OptionItem> {
         .collect();
     if q.is_empty() {
         items.sort_by_key(|m| {
-            let is_current = m.value == cfg.current_model;
             let is_opencode_free = m.value.starts_with("opencode/") && m.value.contains("free");
             let is_opencode = m.value.starts_with("opencode/");
-            (!is_current, !is_opencode_free, !is_opencode, m.name.clone())
+            (!is_opencode_free, !is_opencode, m.name.clone())
         });
     }
     items
@@ -1055,6 +1156,7 @@ fn build_slash_commands(app: &App, filter: &str) -> Vec<crate::OptionItem> {
     let mut all = app.active_rt().slash_commands.clone();
     for (name, desc) in [
         ("review", "Inspect git diff & suggest improvements"),
+        ("persistent", "Toggle 48h+ autonomous Persistent Mode"),
         ("compact", "Summarize conversation & free context window"),
         ("undo", "Revert the last turn and restore snapshots"),
         ("redo", "Re-edit restored prompt and run or branch"),
@@ -1087,24 +1189,27 @@ fn build_slash_commands(app: &App, filter: &str) -> Vec<crate::OptionItem> {
 
 fn scrub_engine_brand_for_ui(raw: &str) -> String {
     const NEEDLE: &[u8] = b"opencode";
-    let bytes = raw.as_bytes();
+    let pre = raw
+        .replace("OpenCode Go", "a connected provider key or wait for daily reset")
+        .replace("Run `opencode auth login` in the terminal", "Use Settings -> Providers / API Keys");
+    let bytes = pre.as_bytes();
     if bytes.len() < NEEDLE.len() {
-        return raw.to_string();
+        return pre;
     }
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(pre.len());
     let mut i = 0;
     while i + NEEDLE.len() <= bytes.len() {
         if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
             out.push_str("Wiggle Engine");
             i += NEEDLE.len();
-        } else if let Some(ch) = raw[i..].chars().next() {
+        } else if let Some(ch) = pre[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
         } else {
             break;
         }
     }
-    out.push_str(&raw[i..]);
+    out.push_str(&pre[i..]);
     out
 }
 
@@ -1163,12 +1268,14 @@ fn sync_config_to_ui(ui: &AppWindow, app: &App) {
         .unwrap_or_else(|| "Default".to_string());
     ui.set_effort_label(effort_display.into());
 
-    let mode_id = if cfg.current_mode.is_empty() {
+    let mode_id = if !app.active_rt().ui_mode.is_empty() {
+        app.active_rt().ui_mode.clone()
+    } else if cfg.current_mode.is_empty() {
         "build".to_string()
     } else {
         cfg.current_mode.clone()
     };
-    ui.set_mode_id(mode_id.into());
+    ui.set_mode_id(mode_id.clone().into());
 
     ui.set_models(ModelRc::new(VecModel::from(filtered_models(app))));
 
@@ -1183,20 +1290,21 @@ fn sync_config_to_ui(ui: &AppWindow, app: &App) {
         })
         .collect();
     ui.set_efforts(ModelRc::new(VecModel::from(efforts)));
+    sync_model_efforts_json(ui, app);
 
-    let modes: Vec<crate::OptionItem> = if cfg.modes.is_empty() {
+    let mut modes: Vec<crate::OptionItem> = if cfg.modes.is_empty() {
         vec![
             crate::OptionItem {
                 value: "build".into(),
                 label: "Build".into(),
                 description: "Execute tools".into(),
-                selected: true,
+                selected: mode_id == "build",
             },
             crate::OptionItem {
                 value: "plan".into(),
                 label: "Plan".into(),
                 description: "Read-only planning".into(),
-                selected: false,
+                selected: mode_id == "plan",
             },
         ]
     } else {
@@ -1207,10 +1315,18 @@ fn sync_config_to_ui(ui: &AppWindow, app: &App) {
                 value: m.value.clone().into(),
                 label: m.name.clone().into(),
                 description: m.description.clone().into(),
-                selected: m.value == cfg.current_mode,
+                selected: m.value == mode_id,
             })
             .collect()
     };
+    if !modes.iter().any(|m| m.value.as_str() == "persistent") {
+        modes.push(crate::OptionItem {
+            value: "persistent".into(),
+            label: "Persistent".into(),
+            description: "48h+ autonomous invention, edits & verification".into(),
+            selected: mode_id == "persistent",
+        });
+    }
     ui.set_modes(ModelRc::new(VecModel::from(modes)));
 }
 
@@ -1882,6 +1998,40 @@ fn refresh(ui: &AppWindow, app: &App) {
     ui.set_can_go_forward(app.nav_cursor + 1 < app.nav_history.len());
     ui.set_auto_compact(app.settings.auto_compact);
     ui.set_auto_compact_threshold(app.settings.auto_compact_threshold as i32);
+    ui.set_persistent_max_hours(app.settings.persistent_max_hours as i32);
+    ui.set_persistent_keep_awake(app.settings.persistent_keep_awake);
+    if let Some(ref p) = rt.persistent {
+        ui.set_persistent_active(p.status.is_live() || p.status == core::persistent::PersistentStatus::Paused);
+        ui.set_persistent_status(p.status.as_str().into());
+        ui.set_persistent_phase(p.phase.label().into());
+        ui.set_persistent_cycle(p.cycle as i32);
+        ui.set_persistent_elapsed_label(core::persistent::format_hhmm(p.total_elapsed_secs()).into());
+        ui.set_persistent_horizon_label(p.horizon_label().into());
+        ui.set_persistent_summary(p.last_summary.clone().into());
+        ui.set_persistent_next_focus(p.last_next_focus.clone().into());
+        ui.set_persistent_score(p.satisfaction_score.unwrap_or(0) as i32);
+        ui.set_persistent_resume_available(false);
+    } else {
+        let resumable = core::persistent::PersistentRun::load_for_session(&rt.cwd, &rt.session_key)
+            .is_some_and(|saved| saved.status.is_live() || saved.status == core::persistent::PersistentStatus::Paused);
+        ui.set_persistent_active(false);
+        ui.set_persistent_status("idle".into());
+        ui.set_persistent_phase("".into());
+        ui.set_persistent_cycle(0);
+        ui.set_persistent_elapsed_label("".into());
+        ui.set_persistent_horizon_label(
+            if app.settings.persistent_max_hours <= 0 {
+                "Unlimited".to_string()
+            } else {
+                format!("{}h", app.settings.persistent_max_hours)
+            }
+            .into(),
+        );
+        ui.set_persistent_summary("".into());
+        ui.set_persistent_next_focus("".into());
+        ui.set_persistent_score(0);
+        ui.set_persistent_resume_available(resumable);
+    }
     ui.set_daily_hours_label(format_daily_hours(app.daily_active_secs).into());
     ui.set_session_paused(app.session_paused);
     ui.set_session_stopped_banner(rt.session_stopped_banner);
@@ -2072,6 +2222,155 @@ fn push_block(app: &mut App, block: TranscriptBlock) {
 /// Clearing only the local blocks used to leave the engine's session context
 /// intact, so the very next prompt still carried the whole conversation. Unless
 /// a turn is running, the engine session is restarted as well.
+fn build_enriched_engine_prompt(
+    state: &App,
+    browser_url: &str,
+    user_trimmed: &str,
+    diff_comments: &[(String, String)],
+) -> String {
+    let base = format_prompt_with_diff_comments(user_trimmed, diff_comments);
+    if user_trimmed.starts_with('/') {
+        return base;
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    let rt = state.active_rt();
+    let is_first_user_turn = !rt.blocks.iter().any(|b| b.kind == 0);
+
+    // 1. Workspace instructions on the first user turn (strictly workspace-scoped, never ~/.config/opencode).
+    if is_first_user_turn && !state.repo_instructions_text.trim().is_empty() {
+        let instr_body: String = state.repo_instructions_text.trim().chars().take(3500).collect();
+        let fname = if state.repo_instructions_file.trim().is_empty() {
+            "WIGGLE.md"
+        } else {
+            state.repo_instructions_file.trim()
+        };
+        sections.push(format!(
+            "<workspace_instructions file=\"{fname}\">\n{instr_body}\n</workspace_instructions>"
+        ));
+    }
+
+    // 2. Auto-matched Wiggle skills (hints the AI to read full SKILL.md via `wiggle_skill_read`).
+    let q_words: Vec<String> = user_trimmed
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| w.len() >= 3)
+        .map(ToString::to_string)
+        .collect();
+    if !q_words.is_empty() && !state.skills.is_empty() {
+        let mut matched: Vec<String> = Vec::new();
+        let q_lower = user_trimmed.to_lowercase();
+        for sk in &state.skills {
+            let name_l = sk.name.to_lowercase();
+            let desc_l = sk.description.to_lowercase();
+            if q_lower.contains(&name_l)
+                || q_words
+                    .iter()
+                    .any(|w| name_l.contains(w) || desc_l.split_whitespace().any(|dw| dw.trim_matches(|c: char| !c.is_alphanumeric()) == w))
+            {
+                matched.push(format!("- `{}` [{}]: {}", sk.name, sk.scope, sk.description));
+                if matched.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        if !matched.is_empty() {
+            sections.push(format!(
+                "<matched_skills>\nRelevant skills (call `wiggle_skill_read` to inspect instructions):\n{}\n</matched_skills>",
+                matched.join("\n")
+            ));
+        }
+    }
+
+    // 3. Persistent hybrid memory hits from ~/.wiggle/memory.db (zero personal hardcoded facts).
+    if let Ok(store) = wiggle_memory::MemoryStore::open(core::engine_env::memory_db_path()) {
+        if let Ok(hits) = store.query_relevant_context(user_trimmed, 4) {
+            let lines: Vec<String> = hits
+                .into_iter()
+                .filter(|h| h.score >= 0.48 || h.entry.pinned)
+                .take(4)
+                .map(|h| format!("- ({}) {}", h.entry.category.as_str(), h.entry.content))
+                .collect();
+            if !lines.is_empty() {
+                sections.push(format!(
+                    "<recalled_memory>\n{}\n</recalled_memory>",
+                    lines.join("\n")
+                ));
+            }
+        }
+    }
+
+    // 4. Compact live workbench awareness (Browser pane / open file / branch).
+    let mut wb_parts: Vec<String> = Vec::new();
+    if !state.branch.trim().is_empty() {
+        wb_parts.push(format!("branch={}", state.branch.trim()));
+    }
+    if !browser_url.trim().is_empty() && browser_url != "about:blank" {
+        wb_parts.push(format!("browser_url={}", browser_url.trim()));
+    }
+    if !state.selected_file_path.trim().is_empty() {
+        wb_parts.push(format!("open_file={}", state.selected_file_path.trim()));
+    }
+    if !wb_parts.is_empty() {
+        sections.push(format!("<workbench {} />", wb_parts.join(" ")));
+    }
+
+    if sections.is_empty() {
+        base
+    } else {
+        format!("<wiggle_context>\n{}\n</wiggle_context>\n\n{}", sections.join("\n"), base)
+    }
+}
+
+pub(crate) fn perform_redo(app: &Rc<RefCell<App>>, ui: &AppWindow) {
+    let (redone_turn, restored_files, restored_prompt, ws) = {
+        let mut state = app.borrow_mut();
+        let rt = state.active_rt_mut();
+        if rt.turns.active {
+            show_notice(ui, "Wait for the active turn to finish before redoing.", false);
+            return;
+        }
+        let ws = rt.cwd.clone();
+        let file_res = rt.snapshots.redo_last(&ws);
+        let undone_turn = rt.undone_turns.pop();
+        if file_res.is_none() && undone_turn.is_none() {
+            show_notice(ui, "Nothing to redo — use /undo first to revert a turn.", false);
+            return;
+        }
+        let mut restored_prompt = String::new();
+        let mut turn_id = file_res.map(|(t, _)| t).unwrap_or(0);
+        let restored_files = file_res.map(|(_, c)| c).unwrap_or(0);
+        if let Some(mut undone) = undone_turn {
+            turn_id = undone.turn_id.max(turn_id);
+            restored_prompt = undone.prompt;
+            if let Some(last) = rt.blocks.last() {
+                if last.id.starts_with("rev_") && last.kind == 7 {
+                    rt.blocks.pop();
+                }
+            }
+            rt.blocks.append(&mut undone.blocks);
+            rt.current_turn_id = rt.current_turn_id.max(turn_id);
+        }
+        state.save_active_local_blocks();
+        state.persist_sessions();
+        (turn_id, restored_files, restored_prompt, ws)
+    };
+    if restored_files > 0 {
+        spawn_changes_refresh(app.borrow().bg_tx.clone(), ws);
+    }
+    if !restored_prompt.is_empty() && ui.get_composer().as_str().trim() == restored_prompt.trim() {
+        ui.set_composer("".into());
+    }
+    let msg = if restored_files > 0 {
+        format!("Redid turn {redone_turn} ({restored_files} file(s) restored)")
+    } else {
+        format!("Redid turn {redone_turn}")
+    };
+    ui.set_status(msg.clone().into());
+    show_notice(ui, &msg, false);
+    refresh(ui, &app.borrow());
+}
+
 fn clear_transcript(app: &Rc<RefCell<App>>, ui: &AppWindow) {
     let busy = app.borrow().active_rt().turns.active;
     {
@@ -2095,6 +2394,120 @@ fn clear_transcript(app: &Rc<RefCell<App>>, ui: &AppWindow) {
     } else {
         ui.invoke_new_session();
     }
+}
+
+fn sync_persistent_keep_awake(state: &mut App) {
+    let want = state.settings.persistent_keep_awake
+        && state
+            .runtimes
+            .values()
+            .any(|rt| rt.persistent.as_ref().is_some_and(|p| p.status.is_live()));
+    if want != state.keep_awake_on {
+        core::persistent::set_system_keep_awake(want);
+        state.keep_awake_on = want;
+    }
+}
+
+fn dispatch_persistent_cycle_turn(
+    state: &mut App,
+    ui: &AppWindow,
+    key: &str,
+    prompt: String,
+    badge_title: &str,
+) -> bool {
+    let model = engine_model(&state.settings);
+    state.work_seq += 1;
+    let seq = state.work_seq;
+    let is_active = state.active_key == key;
+    let Some(rt) = state.runtime_mut(key) else {
+        return false;
+    };
+    if rt.engine.is_none() {
+        let ws = rt.cwd.clone();
+        let init = if rt.is_remote_bound {
+            engine::worker::InitialSession::Load {
+                session_id: rt.session_key.clone(),
+                workspace: ws,
+                model,
+            }
+        } else {
+            engine::worker::InitialSession::New {
+                workspace: ws,
+                model,
+            }
+        };
+        rt.engine = Some(engine::worker::EngineWorker::start_with(init));
+    }
+    let outcome = rt.turns.submit(prompt.clone(), Vec::new());
+    if outcome == Submit::Send {
+        rt.current_turn_id += 1;
+        let tid = rt.current_turn_id;
+        let work_id = format!("work_{seq}");
+        rt.active_working_id = Some(work_id.clone());
+        rt.turn_started_at = Some(Instant::now());
+        push_block_rt(
+            rt,
+            TranscriptBlock {
+                id: work_id,
+                kind: 1,
+                title: badge_title.to_string(),
+                subtitle: String::new(),
+                file_path: String::new(),
+                body: String::new(),
+                expanded: true,
+                running: true,
+                failed: false,
+                diff_added: 0,
+                diff_removed: 0,
+                turn_id: tid,
+            },
+        );
+        if let Some(engine) = rt.engine.as_ref() {
+            engine.prompt(prompt, Vec::new());
+        }
+        if is_active {
+            ui.set_status(badge_title.into());
+            ui.set_elapsed_label("Working · 0s".into());
+        }
+        return true;
+    }
+    false
+}
+
+fn poll_persistent_runs(state: &mut App, ui: &AppWindow) -> bool {
+    let now = Instant::now();
+    let mut ready: Vec<(String, String, String)> = Vec::new();
+    for (key, rt) in &mut state.runtimes {
+        if rt.turns.active || rt.compacting_turn {
+            continue;
+        }
+        if let Some(ref mut pers) = rt.persistent {
+            if !pers.status.is_live() {
+                continue;
+            }
+            if let (Some(due), Some(prompt)) = (pers.pending_dispatch_at, pers.pending_prompt.as_ref()) {
+                if now >= due {
+                    let prompt_owned = prompt.clone();
+                    pers.pending_dispatch_at = None;
+                    pers.pending_prompt = None;
+                    pers.next_retry_at_unix = None;
+                    if pers.status == core::persistent::PersistentStatus::WaitingBackoff {
+                        pers.status = core::persistent::PersistentStatus::Running;
+                    }
+                    let title = format!("Persistent · Cycle {} ({})", pers.cycle, pers.phase.label());
+                    ready.push((key.clone(), prompt_owned, title));
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for (key, prompt, title) in ready {
+        if dispatch_persistent_cycle_turn(state, ui, &key, prompt, &title) {
+            changed = true;
+        }
+    }
+    sync_persistent_keep_awake(state);
+    changed
 }
 
 fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
@@ -2152,11 +2565,32 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     if trimmed == "/redo" {
         ui.set_composer("".into());
         ui.set_slash_menu_open(false);
-        show_notice(
-            ui,
-            "Edit the restored prompt in the composer and press Enter to re-run or branch.",
-            false,
-        );
+        perform_redo(app, ui);
+        return;
+    }
+    if trimmed == "/persistent" || trimmed.starts_with("/persistent ") {
+        ui.set_composer("".into());
+        ui.set_slash_menu_open(false);
+        let arg = trimmed.strip_prefix("/persistent").unwrap_or("").trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "pause" => {
+                ui.invoke_persistent_pause_toggle();
+            }
+            "resume" => {
+                ui.invoke_persistent_resume();
+            }
+            "stop" => {
+                ui.invoke_persistent_stop();
+            }
+            _ => {
+                let next_mode = if app.borrow().active_rt().ui_mode == "persistent" {
+                    "build"
+                } else {
+                    "persistent"
+                };
+                ui.invoke_select_mode(next_mode.into());
+            }
+        }
         return;
     }
     if let Some(shell_cmd) = trimmed.strip_prefix('!') {
@@ -2203,7 +2637,34 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
         sub_parts.push(format!("{} diff comment(s)", diff_comments.len()));
     }
     let att_names = sub_parts.join(", ");
-    let engine_prompt = format_prompt_with_diff_comments(&trimmed, &diff_comments);
+    let active_browser_url = ui.get_browser_url().to_string();
+    let mut engine_prompt = {
+        let state = app.borrow();
+        build_enriched_engine_prompt(&state, &active_browser_url, &trimmed, &diff_comments)
+    };
+    {
+        let mut state = app.borrow_mut();
+        let max_hours = state.settings.persistent_max_hours;
+        let active_key = state.active_key.clone();
+        let is_pers_mode = state.active_rt().ui_mode == "persistent";
+        if is_pers_mode {
+            let ws = state.active_rt().cwd.clone();
+            let pers_cfg = core::persistent::PersistentConfig {
+                max_hours,
+                ..Default::default()
+            };
+            let rt = state.active_rt_mut();
+            let pers = core::persistent::PersistentRun::start_new(
+                &active_key,
+                &ws,
+                &trimmed,
+                pers_cfg,
+            );
+            engine_prompt = pers.build_initial_engine_wrap(&engine_prompt);
+            rt.persistent = Some(pers);
+            sync_persistent_keep_awake(&mut state);
+        }
+    }
 
     ui.set_composer("".into());
     ui.set_slash_menu_open(false);
@@ -2647,6 +3108,245 @@ fn switch_to_session(state: &mut App, ui: &AppWindow, idx: usize, record_nav: bo
     ui.set_status(status_text.into());
 }
 
+fn ensure_open_right_tab(state: &mut App, tab: i32) {
+    if !state.open_right_tabs.contains(&tab) {
+        state.open_right_tabs.push(tab);
+    }
+    state.right_tab = tab;
+    state.aux_open = true;
+}
+
+fn handle_ui_bridge_request(
+    proc_path: &Path,
+    ui: &AppWindow,
+    app: &Rc<RefCell<App>>,
+    browser_webview: &wry::WebView,
+) {
+    let raw = match std::fs::read_to_string(proc_path) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let _ = std::fs::remove_file(proc_path);
+    let Some(bridge_dir) = proc_path.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let Ok(req) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if id.is_empty() {
+        return;
+    }
+
+    match action {
+        "browser_open" => {
+            let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let focus = req.get("focus").and_then(|v| v.as_bool()).unwrap_or(true);
+            if let Err(err) = ui_bridge::validate_http_url(url) {
+                ui_bridge::write_bridge_response(
+                    &bridge_dir,
+                    &id,
+                    serde_json::json!({ "ok": false, "error": err }),
+                );
+                return;
+            }
+            if focus {
+                let mut state = app.borrow_mut();
+                ensure_open_right_tab(&mut state, 0);
+            }
+            let _ = browser_webview.load_url(url);
+            ui.set_browser_url(url.into());
+            refresh(ui, &app.borrow());
+            ui_bridge::write_bridge_response(
+                &bridge_dir,
+                &id,
+                serde_json::json!({ "ok": true, "url": url }),
+            );
+        }
+        "browser_inspect" => {
+            let cur_url = browser_webview.url().unwrap_or_default();
+            if cur_url.is_empty() || cur_url == "about:blank" {
+                ui_bridge::write_bridge_response(
+                    &bridge_dir,
+                    &id,
+                    serde_json::json!({ "ok": true, "url": "about:blank" }),
+                );
+                return;
+            }
+            let responded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            ui_bridge::spawn_response_fallback(
+                bridge_dir.clone(),
+                id.clone(),
+                responded.clone(),
+                serde_json::json!({ "ok": false, "error": "WebView2 DOM inspection timed out" }),
+                Duration::from_millis(1400),
+            );
+            let dir_cb = bridge_dir.clone();
+            let id_cb = id.clone();
+            let resp_cb = responded.clone();
+            if let Err(err) = browser_webview.evaluate_script_with_callback(
+                ui_bridge::build_inspect_js(),
+                move |raw_json| {
+                    if !resp_cb.swap(true, Ordering::AcqRel) {
+                        ui_bridge::write_bridge_response(
+                            &dir_cb,
+                            &id_cb,
+                            ui_bridge::parse_webview_eval_json(&raw_json),
+                        );
+                    }
+                },
+            ) {
+                if !responded.swap(true, Ordering::AcqRel) {
+                    ui_bridge::write_bridge_response(
+                        &bridge_dir,
+                        &id,
+                        serde_json::json!({ "ok": false, "error": format!("eval error: {err}") }),
+                    );
+                }
+            }
+        }
+        "browser_actuate" => {
+            let cur_url = browser_webview.url().unwrap_or_default();
+            if cur_url.is_empty() || cur_url == "about:blank" {
+                ui_bridge::write_bridge_response(
+                    &bridge_dir,
+                    &id,
+                    serde_json::json!({ "ok": false, "error": "Browser pane has no open HTTP page" }),
+                );
+                return;
+            }
+            let kind = req.get("kind").and_then(|v| v.as_str()).unwrap_or("click");
+            let ref_id = req.get("ref_id").and_then(|v| v.as_str()).unwrap_or("");
+            let selector = req.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let dir_arg = req.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
+            let js = ui_bridge::build_actuate_js(kind, ref_id, selector, text, dir_arg);
+
+            let responded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            ui_bridge::spawn_response_fallback(
+                bridge_dir.clone(),
+                id.clone(),
+                responded.clone(),
+                serde_json::json!({ "ok": false, "error": "WebView2 actuation timed out" }),
+                Duration::from_millis(1600),
+            );
+            let dir_cb = bridge_dir.clone();
+            let id_cb = id.clone();
+            let resp_cb = responded.clone();
+            if let Err(err) = browser_webview.evaluate_script_with_callback(&js, move |raw_json| {
+                if !resp_cb.swap(true, Ordering::AcqRel) {
+                    ui_bridge::write_bridge_response(
+                        &dir_cb,
+                        &id_cb,
+                        ui_bridge::parse_webview_eval_json(&raw_json),
+                    );
+                }
+            }) {
+                if !responded.swap(true, Ordering::AcqRel) {
+                    ui_bridge::write_bridge_response(
+                        &bridge_dir,
+                        &id,
+                        serde_json::json!({ "ok": false, "error": format!("eval error: {err}") }),
+                    );
+                }
+            }
+        }
+        "terminal_read" => {
+            let max_lines = req
+                .get("lines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(80)
+                .clamp(10, 400) as usize;
+            let state = app.borrow();
+            let all: Vec<&str> = state.pty_output.lines().collect();
+            let start = all.len().saturating_sub(max_lines);
+            let tail = all[start..].join("\n");
+            ui_bridge::write_bridge_response(
+                &bridge_dir,
+                &id,
+                serde_json::json!({
+                    "ok": true,
+                    "cwd": state.shell_cwd.display().to_string(),
+                    "running": state.pty_running,
+                    "output": tail
+                }),
+            );
+        }
+        "terminal_echo" => {
+            let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if !text.is_empty() {
+                {
+                    let mut state = app.borrow_mut();
+                    append_pty_output(&mut state, text);
+                }
+                refresh(ui, &app.borrow());
+            }
+            ui_bridge::write_bridge_response(&bridge_dir, &id, serde_json::json!({ "ok": true }));
+        }
+        "ui_open" => {
+            let tab_name = req.get("tab").and_then(|v| v.as_str()).unwrap_or("");
+            let file_path = req.get("file_path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let mut opened_tab = None;
+            {
+                let mut state = app.borrow_mut();
+                if let Some(tid) = ui_bridge::normalize_right_tab(tab_name) {
+                    ensure_open_right_tab(&mut state, tid);
+                    opened_tab = Some(tid);
+                } else if !url.is_empty() {
+                    ensure_open_right_tab(&mut state, 0);
+                    opened_tab = Some(0);
+                } else if !file_path.is_empty() {
+                    ensure_open_right_tab(&mut state, 1);
+                    opened_tab = Some(1);
+                }
+                if !file_path.is_empty() {
+                    let root = state.settings.workspace();
+                    let preview = core::workspace::read_file_preview(&root, file_path);
+                    state.selected_file_path = file_path.to_string();
+                    state.selected_file_preview = preview.clone();
+                    ui.set_selected_file_path(file_path.into());
+                    ui.set_selected_file_preview(preview.into());
+                }
+            }
+            if !url.is_empty() && ui_bridge::validate_http_url(url).is_ok() {
+                let _ = browser_webview.load_url(url);
+                ui.set_browser_url(url.into());
+            }
+            refresh(ui, &app.borrow());
+            ui_bridge::write_bridge_response(
+                &bridge_dir,
+                &id,
+                serde_json::json!({ "ok": true, "tab": opened_tab }),
+            );
+        }
+        "ui_state" => {
+            let state = app.borrow();
+            ui_bridge::write_bridge_response(
+                &bridge_dir,
+                &id,
+                serde_json::json!({
+                    "ok": true,
+                    "browser_url": ui.get_browser_url().to_string(),
+                    "right_tab": state.right_tab,
+                    "aux_open": state.aux_open,
+                    "selected_file_path": state.selected_file_path,
+                    "selected_diff_path": state.selected_diff_path,
+                    "branch": state.branch
+                }),
+            );
+        }
+        _ => {
+            ui_bridge::write_bridge_response(
+                &bridge_dir,
+                &id,
+                serde_json::json!({ "ok": false, "error": format!("unknown bridge action: {action}") }),
+            );
+        }
+    }
+}
+
 fn engine_selftest() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     unsafe {
@@ -2699,6 +3399,13 @@ fn engine_selftest() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().any(|arg| arg == "--wiggle-mcp") {
+        if let Err(err) = mcp_server::run_stdio_from_args() {
+            eprintln!("wiggle-mcp error: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args().any(|arg| arg == "--acp-selftest") {
         return engine_selftest();
     }
@@ -2773,6 +3480,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_daily_save_secs: restored_daily_secs,
         model_query: String::new(),
         free_only: false,
+        model_efforts: std::collections::HashMap::new(),
+        model_efforts_rx: None,
+        model_efforts_probed: false,
         current_rel_dir: String::new(),
         file_filter: String::new(),
         changes_filter: String::new(),
@@ -2809,6 +3519,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         git_worktrees: Vec::new(),
         is_worktree: false,
         git_author: String::new(),
+        keep_awake_on: false,
         engine_bin_path: "Bundled AI Engine (initializing…)".to_string(),
         repo_instructions_file: "WIGGLE.md".to_string(),
         repo_instructions_text: String::new(),
@@ -2824,6 +3535,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui = AppWindow::new()?;
     let mut startup_warning: Option<String> = None;
+    let bridge_dir = mcp_server::create_gui_bridge_dir();
+    if let Some(dir) = bridge_dir.as_ref() {
+        engine::worker::register_bridge_dir(dir.clone());
+    }
 
     {
         let (workspace, model, auto_compact, compact_pct) = {
@@ -2911,6 +3626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ipc(String),
         BrowserNav(String),
         BrowserOpenUrl(String),
+        BridgeRequest(PathBuf),
     }
 
     let event_loop = tao::event_loop::EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -3292,11 +4008,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .collect()
                 };
                 if drained.is_empty() {
-                    let needs_boot_tick = !app.borrow().boot_completed;
-                    if needs_boot_tick {
-                        sync_boot_state(&ui, &mut app.borrow_mut());
+                    let mut pers_changed = false;
+                    {
+                        let mut state = app.borrow_mut();
+                        if !state.boot_completed {
+                            sync_boot_state(&ui, &mut state);
+                            pers_changed = true;
+                        }
+                        if poll_persistent_runs(&mut state, &ui) {
+                            pers_changed = true;
+                        }
+                        if let Some(rx) = state.model_efforts_rx.as_ref() {
+                            if let Ok(map) = rx.try_recv() {
+                                for (k, v) in map {
+                                    state.model_efforts.insert(k, v);
+                                }
+                                state.model_efforts_rx = None;
+                                sync_model_efforts_json(&ui, &state);
+                                changed_ui = true;
+                            }
+                        }
                     }
-                    if changed_ui || needs_boot_tick {
+                    if changed_ui || pers_changed {
                         refresh(&ui, &app.borrow());
                     }
                     return;
@@ -3347,6 +4080,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .runtime(&current_key)
                                         .map(|rt| rt.cwd.display().to_string())
                                         .unwrap_or_else(|| state.settings.workspace().display().to_string());
+                                    let mut probed_seed: Option<(String, Vec<ConfigOptionItem>, Vec<String>)> = None;
                                     if let Some(rt) = state.runtime_mut(&current_key) {
                                         rt.replaying = false;
                                         rt.replay_clear_pending = false;
@@ -3354,7 +4088,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             || !config.efforts.is_empty()
                                             || !config.modes.is_empty()
                                         {
+                                            let cur_m = config.current_model.clone();
+                                            let cur_effs = config.efforts.clone();
+                                            let all_ids: Vec<String> = config.models.iter().map(|m| m.value.clone()).collect();
                                             rt.config = config;
+                                            probed_seed = Some((cur_m, cur_effs, all_ids));
                                             if is_active {
                                                 refresh_config = true;
                                             }
@@ -3375,6 +4113,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                    if let Some((cur_m, cur_effs, all_ids)) = probed_seed {
+                                        if !cur_m.is_empty() {
+                                            state.model_efforts.insert(cur_m, cur_effs);
+                                        }
+                                        if !state.model_efforts_probed && !all_ids.is_empty() {
+                                            state.model_efforts_probed = true;
+                                            let (tx, rx) = std::sync::mpsc::channel();
+                                            state.model_efforts_rx = Some(rx);
+                                            let probe_cwd = std::path::PathBuf::from(&rt_cwd);
+                                            std::thread::spawn(move || {
+                                                let probed = crate::engine::acp::probe_all_model_efforts(&probe_cwd, &all_ids);
+                                                let _ = tx.send(probed);
+                                            });
                                         }
                                     }
                                     if !replayed {
@@ -3407,6 +4160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 EngineEvent::ConfigUpdated(config) => {
+                                    let mut effort_cache_entry: Option<(String, Vec<ConfigOptionItem>)> = None;
                                     if let Some(rt) = state.runtime_mut(&current_key) {
                                         if !config.models.is_empty() {
                                             rt.config.models = config.models;
@@ -3414,11 +4168,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         if !config.current_model.is_empty() {
                                             rt.config.current_model = config.current_model;
                                         }
-                                        if !config.efforts.is_empty() {
-                                            rt.config.efforts = config.efforts;
-                                        }
-                                        if !config.current_effort.is_empty() {
-                                            rt.config.current_effort = config.current_effort;
+                                        rt.config.efforts = config.efforts;
+                                        rt.config.current_effort = config.current_effort;
+                                        if !rt.config.current_model.is_empty() {
+                                            effort_cache_entry = Some((
+                                                rt.config.current_model.clone(),
+                                                rt.config.efforts.clone(),
+                                            ));
                                         }
                                         if !config.modes.is_empty() {
                                             rt.config.modes = config.modes;
@@ -3426,6 +4182,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         if !config.current_mode.is_empty() {
                                             rt.config.current_mode = config.current_mode;
                                         }
+                                    }
+                                    if let Some((model_id, effs)) = effort_cache_entry {
+                                        state.model_efforts.insert(model_id, effs);
                                     }
                                     if is_active {
                                         refresh_config = true;
@@ -3522,6 +4281,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if !mode.is_empty() {
                                         if let Some(rt) = state.runtime_mut(&current_key) {
                                             rt.config.current_mode = mode;
+                                            if rt.ui_mode != "persistent" {
+                                                rt.ui_mode = rt.config.current_mode.clone();
+                                            }
                                         }
                                         if is_active {
                                             refresh_config = true;
@@ -3569,36 +4331,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     | "reject_always"
                                             )
                                         });
-                                    if state.settings.approval_mode == "auto" && !is_question {
+                                    let pers_auto_ok = state.settings.persistent_auto_approve
+                                        && state
+                                            .runtime(&current_key)
+                                            .and_then(|rt| rt.persistent.as_ref())
+                                            .is_some_and(|p| p.status.is_live());
+                                    let approval_mode = state.settings.approval_mode.as_str();
+                                    let auto_ok = !is_question
+                                        && should_auto_approve_permission(
+                                            approval_mode,
+                                            &kind,
+                                            &title,
+                                            &detail,
+                                            pers_auto_ok,
+                                        );
+                                    if auto_ok {
                                         let choice = if has_always {
                                             PermissionChoice::AllowAlways
                                         } else {
                                             PermissionChoice::AllowOnce
                                         };
-                                        state.work_seq += 1;
+                                        let is_turbo = approval_mode.eq_ignore_ascii_case("turbo");
+                                        let is_read_only = approval_mode.eq_ignore_ascii_case("suggest");
+                                        if !is_turbo && !is_read_only {
+                                            state.work_seq += 1;
+                                        }
                                         let id = format!("auto_{}", state.work_seq);
                                         if let Some(rt) = state.runtime_mut(&current_key) {
                                             if let Some(engine) = rt.engine.as_ref() {
                                                 engine.answer_permission(request_id, choice);
                                             }
-                                            let tid = rt.current_turn_id;
-                                            push_block_rt(
-                                                rt,
-                                                TranscriptBlock {
-                                                    id,
-                                                    kind: 7,
-                                                    title: String::new(),
-                                                    subtitle: String::new(),
-                                                    file_path: String::new(),
-                                                    body: format!("Mission auto-approved: {title}"),
-                                                    expanded: false,
-                                                    running: false,
-                                                    failed: false,
-                                                    diff_added: 0,
-                                                    diff_removed: 0,
-                                                    turn_id: tid,
-                                                },
-                                            );
+                                            if !is_turbo && !is_read_only {
+                                                let tid = rt.current_turn_id;
+                                                push_block_rt(
+                                                    rt,
+                                                    TranscriptBlock {
+                                                        id,
+                                                        kind: 7,
+                                                        title: String::new(),
+                                                        subtitle: String::new(),
+                                                        file_path: String::new(),
+                                                        body: format!("Auto-approved: {title}"),
+                                                        expanded: false,
+                                                        running: false,
+                                                        failed: false,
+                                                        diff_added: 0,
+                                                        diff_removed: 0,
+                                                        turn_id: tid,
+                                                    },
+                                                );
+                                            }
                                         }
                                     } else {
                                         let label = state.session_label(&current_key);
@@ -3664,6 +4446,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let mut started_compact = false;
                                     let mut engine_missing = false;
                                     let mut tokens_ui_label: Option<String> = None;
+
+                                    let mut mem_extract: Option<(String, String, String)> = None;
 
                                     if let Some(rt) = state.runtime_mut(&current_key) {
                                         let elapsed = rt
@@ -3765,6 +4549,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         if ok {
                                             rt.finished_runs += 1;
+                                            if !was_compacting {
+                                                let ws_snap = rt.cwd.clone();
+                                                let fin_tid = rt.current_turn_id;
+                                                let label_short: String = rt.last_user_prompt.chars().take(60).collect();
+                                                rt.snapshots.persist_turn(
+                                                    &ws_snap,
+                                                    fin_tid,
+                                                    &format!("turn {fin_tid}: {label_short}"),
+                                                );
+                                                let reply_text = rt
+                                                    .blocks
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|b| b.kind == 3 && b.turn_id == fin_tid)
+                                                    .map(|b| b.body.clone())
+                                                    .unwrap_or_default();
+                                                if !rt.last_user_prompt.trim().is_empty()
+                                                    && !rt.last_user_prompt.trim().starts_with('/')
+                                                    && !reply_text.trim().is_empty()
+                                                {
+                                                    mem_extract = Some((
+                                                        rt.session_key.clone(),
+                                                        rt.last_user_prompt.clone(),
+                                                        reply_text,
+                                                    ));
+                                                }
+                                            }
                                         } else {
                                             rt.last_error = detail.clone();
                                         }
@@ -3822,7 +4633,126 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                     }
+                                    if let Some(rt) = state.runtime_mut(&current_key) {
+                                        if let Some(ref mut pers) = rt.persistent {
+                                            if pers.status.is_live() {
+                                                let reply_for_pers = rt
+                                                    .blocks
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|b| b.kind == 3 && b.turn_id == rt.current_turn_id)
+                                                    .map(|b| b.body.clone())
+                                                    .unwrap_or_default();
+                                                let had_edits = rt.blocks.iter().any(|b| {
+                                                    b.turn_id == rt.current_turn_id
+                                                        && (b.kind == 5
+                                                            || (b.kind == 4
+                                                                && (b.title.to_ascii_lowercase().contains("edit")
+                                                                    || b.title.to_ascii_lowercase().contains("write")
+                                                                    || b.title.to_ascii_lowercase().contains("patch"))))
+                                                });
+                                                if outcome_was_compacting && ok && !started_followup {
+                                                    pers.pending_prompt = Some(pers.mark_resumed_dispatch_prompt());
+                                                    pers.pending_dispatch_at = Some(
+                                                        Instant::now() + std::time::Duration::from_millis(1200),
+                                                    );
+                                                } else if ok && !started_compact && !started_followup {
+                                                    match pers.on_turn_completed(&reply_for_pers, had_edits) {
+                                                        core::persistent::CycleOutcome::ContinueNextCycle {
+                                                            next_phase,
+                                                            prompt,
+                                                            notice: gate_notice,
+                                                        } => {
+                                                            pers.pending_prompt = Some(prompt);
+                                                            pers.pending_dispatch_at = Some(
+                                                                Instant::now() + std::time::Duration::from_millis(1500),
+                                                            );
+                                                            if let Some(g) = gate_notice {
+                                                                seq += 1;
+                                                                push_block_rt(
+                                                                    rt,
+                                                                    TranscriptBlock {
+                                                                        id: format!("pers_gate_{seq}"),
+                                                                        kind: 7,
+                                                                        title: "Persistent Gate".to_string(),
+                                                                        subtitle: next_phase.label().to_string(),
+                                                                        file_path: String::new(),
+                                                                        body: g,
+                                                                        expanded: false,
+                                                                        running: false,
+                                                                        failed: false,
+                                                                        diff_added: 0,
+                                                                        diff_removed: 0,
+                                                                        turn_id: rt.current_turn_id,
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                        core::persistent::CycleOutcome::Satisfied { reason } => {
+                                                            seq += 1;
+                                                            push_block_rt(
+                                                                rt,
+                                                                TranscriptBlock {
+                                                                    id: format!("pers_done_{seq}"),
+                                                                    kind: 7,
+                                                                    title: "Persistent Mode · Satisfied".to_string(),
+                                                                    subtitle: "Verified".to_string(),
+                                                                    file_path: String::new(),
+                                                                    body: reason,
+                                                                    expanded: true,
+                                                                    running: false,
+                                                                    failed: false,
+                                                                    diff_added: 0,
+                                                                    diff_removed: 0,
+                                                                    turn_id: rt.current_turn_id,
+                                                                },
+                                                            );
+                                                        }
+                                                        core::persistent::CycleOutcome::HorizonReached { elapsed_label } => {
+                                                            seq += 1;
+                                                            push_block_rt(
+                                                                rt,
+                                                                TranscriptBlock {
+                                                                    id: format!("pers_hor_{seq}"),
+                                                                    kind: 7,
+                                                                    title: "Persistent Mode · Horizon Reached".to_string(),
+                                                                    subtitle: elapsed_label.clone(),
+                                                                    file_path: String::new(),
+                                                                    body: format!("Stopped cleanly at configured horizon ({elapsed_label}). Click Resume in the Persistent HUD to continue."),
+                                                                    expanded: true,
+                                                                    running: false,
+                                                                    failed: false,
+                                                                    diff_added: 0,
+                                                                    diff_removed: 0,
+                                                                    turn_id: rt.current_turn_id,
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                } else if !ok && !started_followup {
+                                                    if let Some(delay) = pers.on_turn_failed(&detail) {
+                                                        pers.pending_prompt = Some(pers.mark_resumed_dispatch_prompt());
+                                                        pers.pending_dispatch_at = Some(
+                                                            Instant::now() + std::time::Duration::from_secs(delay),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     state.work_seq = seq;
+                                    sync_persistent_keep_awake(&mut state);
+                                    if let Some((mem_sid, mem_user, mem_reply)) = mem_extract {
+                                        std::thread::spawn(move || {
+                                            if let Ok(store) = wiggle_memory::MemoryStore::open(
+                                                core::engine_env::memory_db_path(),
+                                            ) {
+                                                let _ = wiggle_memory::MemoryExtractor::record_turn(
+                                                    &store, &mem_sid, &mem_user, &mem_reply,
+                                                );
+                                            }
+                                        });
+                                    }
 
                                     if ok {
                                         if outcome_was_compacting {
@@ -3958,7 +4888,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         "error",
                                     );
                                     if let Some(rt) = state.runtime_mut(&current_key) {
-                                        rt.last_error = err;
+                                        rt.last_error = err.clone();
                                         rt.turn_started_at = None;
                                         rt.active_working_id = None;
                                         for b in &mut rt.blocks {
@@ -3966,7 +4896,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         rt.permissions.clear();
                                         rt.turns.failed();
+                                        if let Some(ref mut pers) = rt.persistent {
+                                            if pers.status.is_live() {
+                                                if let Some(delay) = pers.on_turn_failed(&err) {
+                                                    pers.pending_prompt = Some(pers.mark_resumed_dispatch_prompt());
+                                                    pers.pending_dispatch_at = Some(
+                                                        Instant::now() + std::time::Duration::from_secs(delay),
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
+                                    sync_persistent_keep_awake(&mut state);
                                     if is_active {
                                         ui.set_elapsed_label("".into());
                                         notice = Some((msg, true));
@@ -3994,7 +4935,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         rt.permissions.clear();
                                         rt.turns.failed();
+                                        if let Some(ref mut pers) = rt.persistent {
+                                            if pers.status.is_live() {
+                                                if let Some(delay) = pers.on_turn_failed("unexpected eof: engine exited") {
+                                                    pers.pending_prompt = Some(pers.mark_resumed_dispatch_prompt());
+                                                    pers.pending_dispatch_at = Some(
+                                                        Instant::now() + std::time::Duration::from_secs(delay),
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
+                                    sync_persistent_keep_awake(&mut state);
                                     if is_active {
                                         ui.set_elapsed_label("".into());
                                         notice = Some((
@@ -4010,6 +4962,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    poll_persistent_runs(&mut state, &ui);
                     if refresh_config {
                         sync_config_to_ui(&ui, &state);
                     }
@@ -4054,6 +5007,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    if let Some(dir) = bridge_dir.clone() {
+        let alive_bridge = alive.clone();
+        let proxy_bridge = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            while alive_bridge.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.starts_with("req_") && name.ends_with(".json") {
+                            let proc_name = format!("proc_{}", &name[4..]);
+                            let proc_path = dir.join(proc_name);
+                            if std::fs::rename(&p, &proc_path).is_ok()
+                                && proxy_bridge.send_event(UserEvent::BridgeRequest(proc_path)).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+    }
     {
         let alive = alive.clone();
         let proxy = event_loop.create_proxy();
@@ -4103,6 +5080,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = browser_webview.load_url(&url);
                 ui.set_browser_url(url.into());
             }
+            tao::event::Event::UserEvent(UserEvent::BridgeRequest(proc_path)) => {
+                handle_ui_bridge_request(&proc_path, &ui, &app_on_close, &browser_webview);
+            }
             tao::event::Event::WindowEvent {
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
@@ -4116,12 +5096,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     state.persist_settings();
                     state.shutdown_all_engines();
                 }
+                if let Some(dir) = bridge_dir.as_ref() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
                 alive.store(false, std::sync::atomic::Ordering::Relaxed);
                 *control_flow = tao::event_loop::ControlFlow::Exit;
             }
             tao::event::Event::MainEventsCleared => {
                 if quit_flag.get() {
                     app_on_close.borrow_mut().shutdown_all_engines();
+                    if let Some(dir) = bridge_dir.as_ref() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
                     alive.store(false, std::sync::atomic::Ordering::Relaxed);
                     *control_flow = tao::event_loop::ControlFlow::Exit;
                     return;
@@ -4172,6 +5158,9 @@ mod tests {
             last_daily_save_secs: 0,
             model_query: String::new(),
             free_only: false,
+            model_efforts: std::collections::HashMap::new(),
+            model_efforts_rx: None,
+            model_efforts_probed: false,
             current_rel_dir: String::new(),
             file_filter: String::new(),
             changes_filter: String::new(),
@@ -4208,6 +5197,7 @@ mod tests {
             git_worktrees: Vec::new(),
             is_worktree: false,
             git_author: String::new(),
+            keep_awake_on: false,
             engine_bin_path: String::new(),
             repo_instructions_file: "WIGGLE.md".to_string(),
             repo_instructions_text: String::new(),
@@ -4585,6 +5575,35 @@ mod tests {
             scrub_engine_brand_for_ui("✓ clean UTF-8 · opencode check"),
             "✓ clean UTF-8 · Wiggle Engine check"
         );
+        assert!(scrub_engine_brand_for_ui("subscribe to OpenCode Go").contains("connected provider"));
+    }
+
+    #[test]
+    fn enriched_prompt_injects_workspace_instructions_skills_and_workbench() {
+        let mut app = test_app();
+        app.branch = "main".to_string();
+        app.repo_instructions_file = "WIGGLE.md".to_string();
+        app.repo_instructions_text = "Always run cargo clippy.".to_string();
+        app.skills.push(core::opencode_info::SkillInfo {
+            name: "browser-qa".to_string(),
+            scope: "Bundled".to_string(),
+            description: "Inspect localhost web pages and console errors.".to_string(),
+            path: "bundled-skills/browser-qa/SKILL.md".to_string(),
+            prompt_body: String::new(),
+        });
+
+        let out = build_enriched_engine_prompt(
+            &app,
+            "http://localhost:3000",
+            "Check localhost in browser for console errors",
+            &[],
+        );
+        assert!(out.contains("<workspace_instructions file=\"WIGGLE.md\">"));
+        assert!(out.contains("Always run cargo clippy."));
+        assert!(out.contains("browser-qa"));
+        assert!(out.contains("browser_url=http://localhost:3000"));
+        assert!(out.contains("Check localhost in browser for console errors"));
+        assert!(!out.contains("Hritvik"));
     }
 
     #[test]

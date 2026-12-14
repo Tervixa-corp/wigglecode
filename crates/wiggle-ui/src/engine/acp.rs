@@ -641,6 +641,80 @@ fn read_text_file(
     Ok(serde_json::json!({ "content": slice }))
 }
 
+fn detect_truncated_rewrite(existing: &str, replacement: &str) -> bool {
+    let existing_lines = existing.lines().count();
+    if existing_lines < 30 || replacement.len() * 10 >= existing.len() * 6 {
+        return false;
+    }
+    let brace_balance = |s: &str| -> i32 {
+        s.bytes().fold(0i32, |acc, b| match b {
+            b'{' | b'(' | b'[' => acc + 1,
+            b'}' | b')' | b']' => acc - 1,
+            _ => acc,
+        })
+    };
+    brace_balance(existing).abs() <= 1 && brace_balance(replacement) > 2
+}
+
+fn write_text_file(
+    params: &serde_json::Value,
+    root: &Path,
+) -> Result<serde_json::Value, (i64, String)> {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    let path = params
+        .get("path")
+        .and_then(|p| p.as_str())
+        .ok_or((-32602, "fs/write_text_file: path is missing".to_string()))?;
+    let content = params
+        .get("content")
+        .and_then(|c| c.as_str())
+        .ok_or((-32602, "fs/write_text_file: content is missing".to_string()))?;
+    if content.len() > MAX_BYTES {
+        return Err((-32000, format!("cannot write {path}: content exceeds 8 MiB")));
+    }
+
+    let gate = wiggle_core::permissions::PermissionGate::new(
+        root,
+        wiggle_core::config::ApprovalMode::FullAuto,
+        Vec::new(),
+        Vec::new(),
+    );
+    let resolved = gate
+        .resolve_workspace_path(path)
+        .map_err(|e| (-32000, format!("cannot write {path}: {e}")))?;
+
+    if let Ok(existing) = std::fs::read_to_string(&resolved) {
+        if detect_truncated_rewrite(&existing, content) {
+            return Err((
+                -32000,
+                format!(
+                    "rejected likely truncated rewrite of {path} (replacement shrinks file by >40% with unclosed delimiters)"
+                ),
+            ));
+        }
+    }
+
+    let before_bytes = std::fs::read(&resolved).ok();
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| (-32000, format!("cannot create parent dir for {path}: {e}")))?;
+    }
+    std::fs::write(&resolved, content.as_bytes())
+        .map_err(|e| (-32000, format!("cannot write {path}: {e}")))?;
+
+    if let Ok(canon_root) = root.canonicalize() {
+        if let Ok(rel) = resolved.strip_prefix(&canon_root) {
+            let mut before = std::collections::BTreeMap::new();
+            before.insert(rel.to_string_lossy().replace('\\', "/"), before_bytes);
+            let _ = wiggle_core::undo::SnapshotEngine::new(root)
+                .record_mutation(format!("acp edit {}", rel.display()), &before);
+        }
+    }
+
+    Ok(serde_json::json!({}))
+}
+
 fn write_reply(
     stdin: &Arc<Mutex<ChildStdin>>,
     id: &RpcId,
@@ -672,14 +746,34 @@ fn config_params(session: &str, config_id: &str, value: &str) -> serde_json::Val
 }
 
 pub fn engine_binary() -> PathBuf {
-    resolve_engine(
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf))
-            .as_deref(),
-        std::env::var("WIGGLE_OPENCODE_BIN").ok().as_deref(),
+    let custom = std::env::var("WIGGLE_ENGINE_BIN")
+        .or_else(|_| std::env::var("WIGGLE_OPENCODE_BIN"))
+        .ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let resolved = resolve_engine(
+        exe_dir.as_deref(),
+        custom.as_deref(),
         std::env::var("USERPROFILE").ok().as_deref(),
-    )
+    );
+    if resolved != Path::new("opencode") {
+        return resolved;
+    }
+    if let Some(dir) = exe_dir.as_deref() {
+        for anc in dir.ancestors() {
+            for rel in [
+                "packaging/stage/engine/opencode.exe",
+                "packaging/stage/opencode.exe",
+            ] {
+                let candidate = anc.join(rel);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    resolved
 }
 
 pub fn resolve_engine(
@@ -785,6 +879,7 @@ pub struct Engine {
     permissions: Arc<Mutex<HashMap<u64, PendingRequestEntry>>>,
     turns: Arc<Mutex<HashSet<RpcId>>>,
     shutdown: Arc<AtomicBool>,
+    bridge_dir: Option<PathBuf>,
     pub supports_steering: bool,
     session: Option<String>,
     next_id: u64,
@@ -799,7 +894,17 @@ impl Engine {
         workspace: &Path,
         shutdown: Arc<AtomicBool>,
     ) -> Result<Engine, String> {
+        Self::start_with_options(workspace, shutdown, None)
+    }
+
+    pub fn start_with_options(
+        workspace: &Path,
+        shutdown: Arc<AtomicBool>,
+        bridge_dir: Option<PathBuf>,
+    ) -> Result<Engine, String> {
         let mut cmd = Command::new(engine_binary());
+        let s = crate::core::settings::Settings::load();
+        crate::core::engine_env::apply_engine_env(&mut cmd, s.auto_compact, s.auto_compact_threshold);
         cmd.arg("acp")
             .current_dir(workspace)
             .stdin(Stdio::piped())
@@ -870,6 +975,10 @@ impl Engine {
                         Frame::Request { id, method, params } => match method.as_str() {
                             "fs/read_text_file" => {
                                 let reply = read_text_file(&params, &ws_root);
+                                write_reply(&replies, &id, reply);
+                            }
+                            "fs/write_text_file" => {
+                                let reply = write_text_file(&params, &ws_root);
                                 write_reply(&replies, &id, reply);
                             }
                             "session/request_permission" => {
@@ -1073,6 +1182,7 @@ impl Engine {
             permissions,
             turns,
             shutdown,
+            bridge_dir: bridge_dir.clone(),
             supports_steering: false,
             session: None,
             next_id: 1,
@@ -1083,8 +1193,12 @@ impl Engine {
             serde_json::json!({
                 "protocolVersion": 1,
                 "clientCapabilities": {
-                    "fs": { "readTextFile": true, "writeTextFile": false },
+                    "fs": { "readTextFile": true, "writeTextFile": true },
                     "elicitation": { "form": {} }
+                },
+                "clientInfo": {
+                    "name": "Tervixa Wiggle",
+                    "version": env!("CARGO_PKG_VERSION")
                 }
             }),
             Duration::from_secs(30),
@@ -1112,10 +1226,28 @@ impl Engine {
         Ok(engine)
     }
 
+    fn mcp_servers(&self, workspace: &Path) -> Vec<serde_json::Value> {
+        if let Ok(exe) = std::env::current_exe() {
+            let is_test_harness = exe
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n == "deps");
+            if !is_test_harness || self.bridge_dir.is_some() {
+                return crate::core::engine_env::collect_acp_mcp_servers(
+                    workspace,
+                    &exe,
+                    self.bridge_dir.as_deref(),
+                );
+            }
+        }
+        Vec::new()
+    }
+
     pub fn new_session(&mut self, workspace: &Path) -> Result<(String, SessionConfigState), String> {
+        let mcp_servers = self.mcp_servers(workspace);
         let result = self.request(
             "session/new",
-            serde_json::json!({ "cwd": workspace.to_string_lossy(), "mcpServers": [] }),
+            serde_json::json!({ "cwd": workspace.to_string_lossy(), "mcpServers": mcp_servers }),
             Duration::from_secs(30),
         )?;
         let id = result
@@ -1134,12 +1266,13 @@ impl Engine {
         session_id: &str,
         workspace: &Path,
     ) -> Result<SessionConfigState, String> {
+        let mcp_servers = self.mcp_servers(workspace);
         let result = self.request(
             "session/load",
             serde_json::json!({
                 "sessionId": session_id,
                 "cwd": workspace.to_string_lossy(),
-                "mcpServers": []
+                "mcpServers": mcp_servers
             }),
             Duration::from_secs(30),
         )?;
@@ -1161,12 +1294,13 @@ impl Engine {
         session_id: &str,
         workspace: &Path,
     ) -> Result<(String, SessionConfigState), String> {
+        let mcp_servers = self.mcp_servers(workspace);
         let result = self.request(
             "session/fork",
             serde_json::json!({
                 "sessionId": session_id,
                 "cwd": workspace.to_string_lossy(),
-                "mcpServers": []
+                "mcpServers": mcp_servers
             }),
             Duration::from_secs(20),
         )?;
@@ -1826,6 +1960,137 @@ impl Drop for Engine {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Probe the official per-model thinking effort options directly from `opencode acp`.
+pub fn probe_all_model_efforts(
+    cwd: &Path,
+    model_ids: &[String],
+) -> std::collections::HashMap<String, Vec<ConfigOptionItem>> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut result = std::collections::HashMap::new();
+    if model_ids.is_empty() {
+        return result;
+    }
+
+    let mut cmd = Command::new(engine_binary());
+    let s = crate::core::settings::Settings::load();
+    crate::core::engine_env::apply_engine_env(&mut cmd, s.auto_compact, s.auto_compact_threshold);
+    cmd.arg("acp")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return result;
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return result;
+    };
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+
+    let send = |stdin: &mut std::process::ChildStdin, val: &serde_json::Value| -> bool {
+        if let Ok(text) = serde_json::to_string(val) {
+            if stdin.write_all(text.as_bytes()).is_ok()
+                && stdin.write_all(b"\n").is_ok()
+                && stdin.flush().is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let read_response = |reader: &mut BufReader<std::process::ChildStdout>,
+                         line: &mut String,
+                         want_id: u64|
+     -> Option<serde_json::Value> {
+        for _ in 0..200 {
+            line.clear();
+            let Ok(n) = reader.read_line(line) else {
+                return None;
+            };
+            if n == 0 {
+                return None;
+            }
+            if let Frame::Response { id, result, .. } = parse_frame(line) {
+                if id == RpcId::Int(want_id) {
+                    return result;
+                }
+            }
+        }
+        None
+    };
+
+    if send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": 1, "clientCapabilities": {} }
+        }),
+    ) && read_response(&mut reader, &mut line, 1).is_some()
+        && send(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": cwd.display().to_string(), "mcpServers": [] }
+            }),
+        )
+    {
+        if let Some(session_res) = read_response(&mut reader, &mut line, 2) {
+            let init_cfg = parse_config_options(&session_res);
+            if !init_cfg.current_model.is_empty() {
+                result.insert(init_cfg.current_model.clone(), init_cfg.efforts.clone());
+            }
+            if let Some(session_id) = session_res.get("sessionId").and_then(|v| v.as_str()) {
+                for (idx, model_id) in model_ids.iter().enumerate() {
+                    if result.contains_key(model_id) {
+                        continue;
+                    }
+                    let req_id = 100 + idx as u64;
+                    if !send(
+                        &mut stdin,
+                        &serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "session/set_config_option",
+                            "params": {
+                                "sessionId": session_id,
+                                "configId": "model",
+                                "value": model_id
+                            }
+                        }),
+                    ) {
+                        break;
+                    }
+                    if let Some(res) = read_response(&mut reader, &mut line, req_id) {
+                        let cfg = parse_config_options(&res);
+                        result.insert(model_id.clone(), cfg.efforts);
+                    }
+                }
+            }
+        }
+    }
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }
 
 #[cfg(test)]

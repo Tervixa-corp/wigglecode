@@ -772,17 +772,23 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let Some(ui) = weak.upgrade() else { return };
         let banner = {
             let mut state = app.borrow_mut();
-            let rt = state.active_rt_mut();
-            rt.session_stopped_banner = !rt.last_user_prompt.is_empty();
-            rt.turns.active = false;
-            rt.turn_started_at = None;
-            rt.active_working_id = None;
-            rt.permissions.clear();
-            if let Some(engine) = rt.engine.as_ref() {
-                engine.cancel();
+            {
+                let rt = state.active_rt_mut();
+                rt.session_stopped_banner = !rt.last_user_prompt.is_empty();
+                rt.turns.active = false;
+                rt.turn_started_at = None;
+                rt.active_working_id = None;
+                rt.permissions.clear();
+                if let Some(ref mut pers) = rt.persistent {
+                    pers.pause();
+                }
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.cancel();
+                }
+                rt.session_stopped_banner
             }
-            rt.session_stopped_banner
         };
+        sync_persistent_keep_awake(&mut app.borrow_mut());
         ui.set_session_stopped_banner(banner);
         ui.set_status("Cancelling active turn…".into());
         refresh(&ui, &app.borrow());
@@ -1091,6 +1097,19 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                     .find(|b| b.kind == 0 && b.turn_id == turn_id)
                     .map(|b| b.body.clone())
                     .unwrap_or_default();
+                let removed_blocks: Vec<TranscriptBlock> = rt
+                    .blocks
+                    .iter()
+                    .filter(|b| b.turn_id >= turn_id)
+                    .cloned()
+                    .collect();
+                if !removed_blocks.is_empty() {
+                    rt.undone_turns.push(UndoneTurn {
+                        turn_id,
+                        prompt: restored.clone(),
+                        blocks: removed_blocks,
+                    });
+                }
                 rt.blocks.retain(|b| b.turn_id == 0 || b.turn_id < turn_id);
                 let rev_msg = if restored_files > 0 {
                     format!("Reverted turn {turn_id} and restored {restored_files} file(s) from snapshots")
@@ -1260,11 +1279,7 @@ pub fn wire_mentions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             }
             "redo" => {
                 ui.set_composer("".into());
-                show_notice(
-                    &ui,
-                    "Edit the restored prompt in the composer and press Enter to re-run or branch.",
-                    false,
-                );
+                perform_redo(&app, &ui);
             }
             _ => ui.set_composer(format!("/{name} ").into()),
         }
@@ -1430,16 +1445,29 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_select_mode(move |val| {
         let Some(ui) = weak.upgrade() else { return };
         let value = val.to_string();
+        let engine_mode = if value == "persistent" {
+            "build".to_string()
+        } else {
+            value.clone()
+        };
         let mut state = app.borrow_mut();
         {
             let rt = state.active_rt_mut();
-            rt.config.current_mode = value.clone();
+            rt.ui_mode = value.clone();
+            rt.config.current_mode = engine_mode.clone();
             if let Some(engine) = rt.engine.as_ref() {
-                engine.set_config("mode", value.clone());
+                engine.set_config("mode", engine_mode);
             }
         }
         sync_config_to_ui(&ui, &state);
-        ui.set_status(format!("Mode · {value}").into());
+        ui.set_status(
+            if value == "persistent" {
+                "Mode · Persistent (48h+ Autonomous)".to_string()
+            } else {
+                format!("Mode · {value}")
+            }
+            .into(),
+        );
     });
 }
 
@@ -1448,19 +1476,192 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     let weak = ui.as_weak();
     ui.on_set_approval_mode(move |mode| {
         let Some(ui) = weak.upgrade() else { return };
-        let m = mode.to_string();
+        let raw = mode.to_string().to_ascii_lowercase();
+        let m = match raw.as_str() {
+            "turbo" => "turbo".to_string(),
+            "auto" => "auto".to_string(),
+            _ => "suggest".to_string(),
+        };
         let mut state = app.borrow_mut();
         state.settings.approval_mode = m.clone();
         state.persist_settings();
         ui.set_approval_mode(m.clone().into());
         ui.set_status(
-            if m == "auto" {
-                "Mission mode: auto-approving workspace tools"
-            } else {
-                "Approval policy: Ask per policy"
+            match m.as_str() {
+                "turbo" => "Permissions: Turbo (all commands allowed)",
+                "auto" => "Permissions: Auto (asks on destructive commands)",
+                _ => "Permissions: Request Review (asks before sensitive operations)",
             }
             .into(),
         );
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_set_persistent_max_hours(move |hrs| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = app.borrow_mut();
+        let clamped = (hrs as i64).clamp(0, 720);
+        state.settings.persistent_max_hours = clamped;
+        state.persist_settings();
+        if let Some(ref mut pers) = state.active_rt_mut().persistent {
+            pers.config.max_hours = clamped;
+            let _ = pers.save_state();
+        }
+        refresh(&ui, &state);
+        ui.set_status(
+            if clamped <= 0 {
+                "Persistent horizon · Unlimited".to_string()
+            } else {
+                format!("Persistent horizon · {clamped}h")
+            }
+            .into(),
+        );
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_set_persistent_keep_awake(move |enabled| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = app.borrow_mut();
+        state.settings.persistent_keep_awake = enabled;
+        state.persist_settings();
+        sync_persistent_keep_awake(&mut state);
+        refresh(&ui, &state);
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_persistent_pause_toggle(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = app.borrow_mut();
+        let key = state.active_key.clone();
+        let mut resume_prompt: Option<String> = None;
+        let mut paused_now = false;
+        if let Some(rt) = state.runtimes.get_mut(&key) {
+            if let Some(ref mut pers) = rt.persistent {
+                if pers.status.is_live() {
+                    pers.pause();
+                    paused_now = true;
+                    if let Some(engine) = rt.engine.as_ref() {
+                        engine.cancel();
+                    }
+                    rt.turns.active = false;
+                    rt.turn_started_at = None;
+                } else if pers.status == core::persistent::PersistentStatus::Paused {
+                    pers.resume();
+                    let p = pers.mark_resumed_dispatch_prompt();
+                    pers.pending_prompt = Some(p.clone());
+                    pers.pending_dispatch_at = Some(std::time::Instant::now());
+                    resume_prompt = Some(p);
+                }
+            }
+        }
+        sync_persistent_keep_awake(&mut state);
+        refresh(&ui, &state);
+        ui.set_status(
+            if paused_now {
+                "Persistent run paused"
+            } else if resume_prompt.is_some() {
+                "Resuming Persistent run…"
+            } else {
+                "Persistent run updated"
+            }
+            .into(),
+        );
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_persistent_stop(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = app.borrow_mut();
+        {
+            let rt = state.active_rt_mut();
+            if let Some(ref mut pers) = rt.persistent {
+                pers.stop_by_user();
+            }
+            if rt.turns.active {
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.cancel();
+                }
+                rt.turns.active = false;
+                rt.turn_started_at = None;
+            }
+        }
+        sync_persistent_keep_awake(&mut state);
+        refresh(&ui, &state);
+        ui.set_status("Persistent run stopped".into());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_persistent_resume(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = app.borrow_mut();
+        let key = state.active_key.clone();
+        let max_hours = state.settings.persistent_max_hours;
+        if let Some(rt) = state.runtimes.get_mut(&key) {
+            if rt.persistent.is_none() {
+                rt.persistent = core::persistent::PersistentRun::load_for_session(&rt.cwd, &rt.session_key);
+            }
+            if let Some(ref mut pers) = rt.persistent {
+                pers.config.max_hours = max_hours;
+                pers.resume();
+                rt.ui_mode = "persistent".to_string();
+                let p = pers.mark_resumed_dispatch_prompt();
+                pers.pending_prompt = Some(p);
+                pers.pending_dispatch_at = Some(std::time::Instant::now());
+            }
+        }
+        sync_config_to_ui(&ui, &state);
+        sync_persistent_keep_awake(&mut state);
+        refresh(&ui, &state);
+        ui.set_status("Resumed Persistent run from disk ledger".into());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_persistent_open_ledger(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = app.borrow_mut();
+        let ledger_file = state
+            .active_rt()
+            .persistent
+            .as_ref()
+            .map(|p| p.state_markdown_path())
+            .unwrap_or_else(|| {
+                let rt = state.active_rt();
+                core::persistent::ledger_dir(&rt.cwd, &rt.session_key).join("PERSISTENT_STATE.md")
+            });
+        if ledger_file.exists() {
+            if let Ok(content) = std::fs::read_to_string(&ledger_file) {
+                state.selected_file_path = ledger_file.display().to_string();
+                state.selected_file_preview = content;
+                if !state.open_right_tabs.contains(&3) {
+                    state.open_right_tabs.push(3);
+                }
+                state.right_tab = 3;
+                state.aux_open = true;
+                sync_workspace_views(&ui, &state);
+                refresh(&ui, &state);
+                ui.set_status("Opened Persistent Ledger".into());
+                return;
+            }
+        }
+        show_notice(&ui, "No Persistent ledger file exists in this session yet.", false);
     });
 }
 
@@ -2538,10 +2739,7 @@ ui.on_launch_auth_login(|| {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| app.borrow().settings.workspace()),
-            "engine-config" | "opencode" => std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .map(|h| h.join(".config").join("opencode"))
-                .unwrap_or_else(core::settings::config_dir),
+            "engine-config" | "opencode" => core::engine_env::engine_config_dir(),
             _ => app.borrow().settings.workspace(),
         };
         core::workspace::open_in_explorer(&target);

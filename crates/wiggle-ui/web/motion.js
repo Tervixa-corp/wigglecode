@@ -1,11 +1,17 @@
-// GPU-composited Morph + Blur motion engine for Tervixa Wiggle Studio.
-// Provides FLIP layout transitions, shared-pill morphing, exit ghost snapshots,
-// origin-aware blur popovers, staggered choreography, and reduced-motion safety.
+// GPU-composited Morph + Blur motion engine v2 for Tervixa Wiggle Studio.
+// Provides spring-tuned FLIP layout transitions, liquid shared-pill morphing,
+// bounded exit ghost snapshots, origin-aware blur popovers, clip-path modals,
+// staggered choreography, and strict prefers-reduced-motion safety.
 
+const EASING_SPRING = 'cubic-bezier(0.16, 1, 0.3, 1)';
 const EASING_MORPH = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const EASING_EXIT = 'cubic-bezier(0.32, 0.72, 0, 1)';
+const EASING_BOUNCE = 'cubic-bezier(0.34, 1.36, 0.64, 1)';
+
+const MAX_ACTIVE_GHOSTS = 5;
 
 const activeExitTimers = new WeakMap();
+const activeElementAnims = new WeakMap();
 const pillRectCache = new Map();
 const flipRectCache = new Map();
 let lastTriggerRect = null;
@@ -19,6 +25,32 @@ export function prefersReducedMotion() {
   );
 }
 
+function cancelActiveAnim(el) {
+  if (!el) return;
+  const prev = activeElementAnims.get(el);
+  if (prev) {
+    try {
+      prev.cancel();
+    } catch {
+      // ignore cancelled/finished animations
+    }
+    activeElementAnims.delete(el);
+  }
+}
+
+function trackAnim(el, anim) {
+  if (!el || !anim) return anim;
+  activeElementAnims.set(el, anim);
+  const clear = () => {
+    if (activeElementAnims.get(el) === anim) {
+      activeElementAnims.delete(el);
+    }
+  };
+  anim.onfinish = clear;
+  anim.oncancel = clear;
+  return anim;
+}
+
 function ensureExitLayer() {
   if (exitLayerEl && document.body.contains(exitLayerEl)) return exitLayerEl;
   exitLayerEl = document.createElement('div');
@@ -26,6 +58,16 @@ function ensureExitLayer() {
   exitLayerEl.setAttribute('aria-hidden', 'true');
   document.body.appendChild(exitLayerEl);
   return exitLayerEl;
+}
+
+function pruneExcessGhosts(layer) {
+  while (layer.children.length >= MAX_ACTIVE_GHOSTS) {
+    const oldest = layer.firstElementChild;
+    if (!oldest) break;
+    const prevTimer = activeExitTimers.get(oldest);
+    if (prevTimer) clearTimeout(prevTimer);
+    oldest.remove();
+  }
 }
 
 function scrubCloneIds(node) {
@@ -55,7 +97,7 @@ function syncScrollOffsets(srcRoot, cloneRoot) {
 
 /**
  * Snapshot a soon-to-be-replaced/removed element into a fixed pointer-events:none
- * ghost layer and animate it out with optical blur + spatial transform.
+ * ghost layer and animate it out with optical blur + spatial morph transform.
  */
 export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDurationMs = 0) {
   if (!sourceEl || prefersReducedMotion()) return null;
@@ -63,6 +105,8 @@ export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDuration
   if (rect.width < 2 || rect.height < 2) return null;
 
   const layer = ensureExitLayer();
+  pruneExcessGhosts(layer);
+
   const ghost = sourceEl.cloneNode(true);
   scrubCloneIds(ghost);
   syncScrollOffsets(sourceEl, ghost);
@@ -75,16 +119,29 @@ export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDuration
   ghost.style.height = `${rect.height}px`;
   ghost.style.margin = '0';
   ghost.style.pointerEvents = 'none';
+  ghost.style.contain = 'layout style paint';
 
   // Preserve trigger origin for popover exits if present
   const ox = sourceEl.style.getPropertyValue('--origin-x');
   const oy = sourceEl.style.getPropertyValue('--origin-y');
-  if (ox) ghost.style.setProperty('--origin-x', ox);
+  if (ox) {
+    ghost.style.setProperty('--origin-x', ox);
+    ghost.style.transformOrigin = `${ox} ${oy || '50%'}`;
+  }
   if (oy) ghost.style.setProperty('--origin-y', oy);
 
   layer.appendChild(ghost);
 
-  const dur = customDurationMs || (variant === 'popover' ? 145 : variant === 'modal-backdrop' ? 170 : 210);
+  const defaultDurs = {
+    'screen-fade': 220,
+    'panel-fwd': 195,
+    'panel-back': 195,
+    'popover': 155,
+    'tab-chip': 170,
+    'modal-backdrop': 185,
+  };
+  const dur = customDurationMs || defaultDurs[variant] || 200;
+
   const cleanup = () => {
     const prevTimer = activeExitTimers.get(ghost);
     if (prevTimer) clearTimeout(prevTimer);
@@ -95,27 +152,27 @@ export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDuration
     const keyframesByVariant = {
       'screen-fade': [
         { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)', filter: 'blur(0px)' },
-        { opacity: 0, transform: 'scale(0.986) translate3d(0, -6px, 0)', filter: 'blur(6px)' },
+        { opacity: 0, transform: 'scale(0.974) translate3d(0, -8px, 0)', filter: 'blur(7px)' },
       ],
       'panel-fwd': [
         { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)', filter: 'blur(0px)' },
-        { opacity: 0, transform: 'translate3d(-16px, 0, 0) scale(0.992)', filter: 'blur(5px)' },
+        { opacity: 0, transform: 'translate3d(-20px, 0, 0) scale(0.986)', filter: 'blur(6px)' },
       ],
       'panel-back': [
         { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)', filter: 'blur(0px)' },
-        { opacity: 0, transform: 'translate3d(16px, 0, 0) scale(0.992)', filter: 'blur(5px)' },
+        { opacity: 0, transform: 'translate3d(20px, 0, 0) scale(0.986)', filter: 'blur(6px)' },
       ],
       'popover': [
         { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)', filter: 'blur(0px)' },
-        { opacity: 0, transform: 'scale(0.92) translate3d(0, -4px, 0)', filter: 'blur(5px)' },
+        { opacity: 0, transform: 'scale(0.9) translate3d(0, -5px, 0)', filter: 'blur(7px)' },
       ],
       'tab-chip': [
-        { opacity: 1, transform: 'scale(1)', filter: 'blur(0px)' },
-        { opacity: 0, transform: 'scale(0.84)', filter: 'blur(4px)' },
+        { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)', filter: 'blur(0px)' },
+        { opacity: 0, transform: 'scale(0.78) translate3d(0, 2px, 0)', filter: 'blur(5px)' },
       ],
       'modal-backdrop': [
-        { opacity: 1 },
-        { opacity: 0 },
+        { opacity: 1, backdropFilter: 'blur(10px)' },
+        { opacity: 0, backdropFilter: 'blur(0px)' },
       ],
     };
     const frames = keyframesByVariant[variant] || keyframesByVariant['screen-fade'];
@@ -125,8 +182,18 @@ export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDuration
       if (panel && typeof panel.animate === 'function') {
         panel.animate(
           [
-            { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)', filter: 'blur(0px)' },
-            { opacity: 0, transform: 'scale(0.955) translate3d(0, 6px, 0)', filter: 'blur(6px)' },
+            {
+              opacity: 1,
+              transform: 'scale(1) translate3d(0, 0, 0)',
+              filter: 'blur(0px)',
+              clipPath: 'inset(0% 0% 0% 0% round 16px)',
+            },
+            {
+              opacity: 0,
+              transform: 'scale(0.935) translate3d(0, 10px, 0)',
+              filter: 'blur(9px)',
+              clipPath: 'inset(4% 3% 4% 3% round 22px)',
+            },
           ],
           { duration: dur, easing: EASING_EXIT, fill: 'forwards' }
         );
@@ -136,84 +203,118 @@ export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDuration
     anim.oncancel = cleanup;
   }
 
-  const timer = setTimeout(cleanup, dur + 40);
+  const timer = setTimeout(cleanup, dur + 50);
   activeExitTimers.set(ghost, timer);
   return ghost;
 }
 
 /**
- * Play a GPU morph + blur entrance directly via Web Animations API so keyframes
- * never stick filter/transform artifacts after completion.
+ * Play a GPU morph + blur entrance via Web Animations API, cancelling any
+ * in-flight animation on the same element so rapid switches stay glitch-free.
  */
 export function playEnterMorph(el, variant = 'screen', customDurationMs = 0) {
   if (!el || prefersReducedMotion() || typeof el.animate !== 'function') return;
+  cancelActiveAnim(el);
+
   const presets = {
     'screen': {
-      dur: 270,
+      dur: 310,
+      easing: EASING_SPRING,
       frames: [
-        { opacity: 0, transform: 'scale(0.986) translate3d(0, 8px, 0)', filter: 'blur(6px)' },
+        { opacity: 0, transform: 'scale(0.976) translate3d(0, 10px, 0)', filter: 'blur(8px)' },
         { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)', filter: 'blur(0px)' },
       ],
     },
     'panel-fwd': {
-      dur: 240,
+      dur: 270,
+      easing: EASING_SPRING,
       frames: [
-        { opacity: 0, transform: 'translate3d(16px, 0, 0) scale(0.992)', filter: 'blur(5px)' },
+        { opacity: 0, transform: 'translate3d(22px, 0, 0) scale(0.985)', filter: 'blur(7px)' },
         { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)', filter: 'blur(0px)' },
       ],
     },
     'panel-back': {
-      dur: 240,
+      dur: 270,
+      easing: EASING_SPRING,
       frames: [
-        { opacity: 0, transform: 'translate3d(-16px, 0, 0) scale(0.992)', filter: 'blur(5px)' },
+        { opacity: 0, transform: 'translate3d(-22px, 0, 0) scale(0.985)', filter: 'blur(7px)' },
         { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)', filter: 'blur(0px)' },
       ],
     },
     'popover': {
-      dur: 195,
+      dur: 225,
+      easing: EASING_SPRING,
       frames: [
-        { opacity: 0, transform: 'scale(0.92) translate3d(0, -4px, 0)', filter: 'blur(6px)' },
+        { opacity: 0, transform: 'scale(0.88) translate3d(0, -6px, 0)', filter: 'blur(8px)' },
         { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)', filter: 'blur(0px)' },
       ],
     },
     'modal': {
-      dur: 220,
+      dur: 270,
+      easing: EASING_SPRING,
       frames: [
-        { opacity: 0, transform: 'scale(0.94) translate3d(0, 10px, 0)', filter: 'blur(7px)' },
-        { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)', filter: 'blur(0px)' },
+        {
+          opacity: 0,
+          transform: 'scale(0.92) translate3d(0, 14px, 0)',
+          filter: 'blur(10px)',
+          clipPath: 'inset(4% 3% 4% 3% round 22px)',
+        },
+        {
+          opacity: 1,
+          transform: 'scale(1) translate3d(0, 0, 0)',
+          filter: 'blur(0px)',
+          clipPath: 'inset(0% 0% 0% 0% round 16px)',
+        },
       ],
     },
     'msg': {
-      dur: 210,
+      dur: 240,
+      easing: EASING_SPRING,
       frames: [
-        { opacity: 0, transform: 'translate3d(0, 8px, 0) scale(0.99)', filter: 'blur(4px)' },
+        { opacity: 0, transform: 'translate3d(0, 10px, 0) scale(0.985)', filter: 'blur(5px)' },
         { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)', filter: 'blur(0px)' },
       ],
     },
     'tab': {
-      dur: 210,
+      dur: 230,
+      easing: EASING_BOUNCE,
       frames: [
-        { opacity: 0, transform: 'scale(0.88)', filter: 'blur(4px)' },
-        { opacity: 1, transform: 'scale(1)', filter: 'blur(0px)' },
+        { opacity: 0, transform: 'scale(0.82) translate3d(0, 4px, 0)', filter: 'blur(5px)' },
+        { opacity: 1, transform: 'scale(1) translate3d(0, 0, 0)', filter: 'blur(0px)' },
+      ],
+    },
+    'drawer': {
+      dur: 260,
+      easing: EASING_SPRING,
+      frames: [
+        { opacity: 0, transform: 'translate3d(-10px, 0, 0) scale(0.985)', filter: 'blur(6px)' },
+        { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)', filter: 'blur(0px)' },
       ],
     },
   };
   const cfg = presets[variant] || presets.screen;
   const dur = customDurationMs || cfg.dur;
-  el.animate(cfg.frames, { duration: dur, easing: EASING_MORPH, fill: 'none' });
+  trackAnim(el, el.animate(cfg.frames, { duration: dur, easing: cfg.easing || EASING_MORPH, fill: 'none' }));
 }
 
 export function playBackdropEnter(backdropEl) {
   if (!backdropEl || prefersReducedMotion() || typeof backdropEl.animate !== 'function') return;
-  backdropEl.animate(
-    [
-      { opacity: 0, backdropFilter: 'blur(0px)' },
-      { opacity: 1, backdropFilter: 'blur(8px)' },
-    ],
-    { duration: 200, easing: EASING_MORPH, fill: 'none' }
+  cancelActiveAnim(backdropEl);
+  trackAnim(
+    backdropEl,
+    backdropEl.animate(
+      [
+        { opacity: 0, backdropFilter: 'blur(0px)' },
+        { opacity: 1, backdropFilter: 'blur(10px)' },
+      ],
+      { duration: 235, easing: EASING_SPRING, fill: 'none' }
+    )
   );
   const panel = backdropEl.querySelector('.modal-panel');
-  if (panel) playEnterMorph(panel, 'modal');
+  if (panel) {
+    playEnterMorph(panel, 'modal');
+    staggerReveal(panel, '.cmdk-item, .project-picker-row, .modal-body > *', 18, 8);
+  }
 }
 
 /**
@@ -246,11 +347,11 @@ export function applyOriginToMenu(menuEl) {
 }
 
 /**
- * Shared-element pill/indicator morph across active items in a container.
+ * Shared-element liquid pill/indicator morph across active items in a container.
  * Measures previous active rect under `groupKey`, creates or locates `.morph-pill`,
- * and animates from the old pill geometry to the new active target via WAAPI.
+ * and animates with subtle elastic stretch + optical blur clarity via WAAPI.
  */
-export function morphPillGroup(groupKey, containerEl, activeEl) {
+export function morphPillGroup(groupKey, containerEl, activeEl, animate = true) {
   if (!containerEl) return;
   const existingPill = containerEl.querySelector(':scope > .morph-pill');
 
@@ -287,6 +388,7 @@ export function morphPillGroup(groupKey, containerEl, activeEl) {
   pillRectCache.set(groupKey, target);
 
   if (
+    animate &&
     prev &&
     !prefersReducedMotion() &&
     typeof pill.animate === 'function' &&
@@ -295,22 +397,41 @@ export function morphPillGroup(groupKey, containerEl, activeEl) {
       Math.abs(prev.w - target.w) > 0.5 ||
       Math.abs(prev.h - target.h) > 0.5)
   ) {
+    cancelActiveAnim(pill);
     const sx = prev.w > 0 ? prev.w / target.w : 1;
     const sy = prev.h > 0 ? prev.h / target.h : 1;
     const dx = prev.x - target.x;
     const dy = prev.y - target.y;
-    pill.animate(
-      [
-        {
-          transformOrigin: 'top left',
-          transform: `translate3d(${target.x + dx}px, ${target.y + dy}px, 0) scale(${sx}, ${sy})`,
-        },
-        {
-          transformOrigin: 'top left',
-          transform: `translate3d(${target.x}px, ${target.y}px, 0) scale(1, 1)`,
-        },
-      ],
-      { duration: 240, easing: EASING_MORPH, fill: 'none' }
+    const midX = target.x + dx * 0.42;
+    const midY = target.y + dy * 0.42;
+    const midSx = (sx + 1) * 0.5 + (Math.abs(dx) > 12 ? 0.08 : 0);
+    const midSy = (sy + 1) * 0.5 - (Math.abs(dx) > 12 ? 0.05 : 0);
+    trackAnim(
+      pill,
+      pill.animate(
+        [
+          {
+            transformOrigin: 'top left',
+            transform: `translate3d(${target.x + dx}px, ${target.y + dy}px, 0) scale(${sx}, ${sy})`,
+            opacity: 0.92,
+            filter: 'blur(0.4px)',
+          },
+          {
+            transformOrigin: 'top left',
+            transform: `translate3d(${midX}px, ${midY}px, 0) scale(${midSx}, ${Math.max(0.86, midSy)})`,
+            opacity: 1,
+            filter: 'blur(1px)',
+            offset: 0.45,
+          },
+          {
+            transformOrigin: 'top left',
+            transform: `translate3d(${target.x}px, ${target.y}px, 0) scale(1, 1)`,
+            opacity: 1,
+            filter: 'blur(0px)',
+          },
+        ],
+        { duration: 280, easing: EASING_SPRING, fill: 'none' }
+      )
     );
   }
 }
@@ -332,7 +453,7 @@ export function captureFlipGroup(groupKey, containerEl, selector, getKey) {
 
 /**
  * After DOM patch, invert position delta and smoothly animate surviving items
- * while running subtle morph entrance for brand-new items.
+ * while running bouncy morph entrance for brand-new items.
  */
 export function playFlipGroup(groupKey, containerEl, selector, getKey) {
   const prevMap = flipRectCache.get(groupKey);
@@ -352,35 +473,43 @@ export function playFlipGroup(groupKey, containerEl, selector, getKey) {
     const dx = prev.rect.left - nextRect.left;
     const dy = prev.rect.top - nextRect.top;
     if ((Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) && typeof el.animate === 'function') {
-      el.animate(
-        [
-          { transform: `translate3d(${dx}px, ${dy}px, 0)` },
-          { transform: 'translate3d(0, 0, 0)' },
-        ],
-        { duration: 220, easing: EASING_MORPH, fill: 'none' }
+      cancelActiveAnim(el);
+      trackAnim(
+        el,
+        el.animate(
+          [
+            { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+            { transform: 'translate3d(0, 0, 0)' },
+          ],
+          { duration: 245, easing: EASING_SPRING, fill: 'none' }
+        )
       );
     }
   }
 }
 
 /**
- * Stagger GPU entrance choreography across a list of newly mounted cards or pills.
+ * Stagger GPU entrance choreography across a list of newly mounted cards, rows, or pills.
  */
-export function staggerReveal(containerEl, selector, stepMs = 24, maxItems = 8) {
+export function staggerReveal(containerEl, selector, stepMs = 22, maxItems = 8) {
   if (!containerEl || prefersReducedMotion() || typeof Element.prototype.animate !== 'function') return;
   const items = Array.from(containerEl.querySelectorAll(selector)).slice(0, maxItems);
   items.forEach((el, idx) => {
-    el.animate(
-      [
-        { opacity: 0, transform: 'translate3d(0, 8px, 0) scale(0.98)', filter: 'blur(4px)' },
-        { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)', filter: 'blur(0px)' },
-      ],
-      {
-        duration: 240,
-        delay: idx * stepMs,
-        easing: EASING_MORPH,
-        fill: 'backwards',
-      }
+    cancelActiveAnim(el);
+    trackAnim(
+      el,
+      el.animate(
+        [
+          { opacity: 0, transform: 'translate3d(0, 8px, 0) scale(0.975)', filter: 'blur(5px)' },
+          { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)', filter: 'blur(0px)' },
+        ],
+        {
+          duration: 255,
+          delay: idx * stepMs,
+          easing: EASING_SPRING,
+          fill: 'backwards',
+        }
+      )
     );
   });
 }
@@ -390,11 +519,15 @@ export function staggerReveal(containerEl, selector, stepMs = 24, maxItems = 8) 
  */
 export function playThemeMorph(shellEl) {
   if (!shellEl || prefersReducedMotion() || typeof shellEl.animate !== 'function') return;
-  shellEl.animate(
-    [
-      { filter: 'blur(3px) brightness(0.92)' },
-      { filter: 'blur(0px) brightness(1)' },
-    ],
-    { duration: 260, easing: EASING_MORPH, fill: 'none' }
+  cancelActiveAnim(shellEl);
+  trackAnim(
+    shellEl,
+    shellEl.animate(
+      [
+        { opacity: 0.9, filter: 'blur(5px) saturate(0.92)' },
+        { opacity: 1, filter: 'blur(0px) saturate(1)' },
+      ],
+      { duration: 300, easing: EASING_SPRING, fill: 'none' }
+    )
   );
 }

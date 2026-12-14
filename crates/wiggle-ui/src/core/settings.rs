@@ -37,6 +37,12 @@ pub struct Settings {
     pub auto_compact: bool,
     /// Trigger compaction once estimated context utilization reaches this % (default 80%).
     pub auto_compact_threshold: i64,
+    /// Max hours for Persistent Mode runs (`0` = Unlimited, default `48`).
+    pub persistent_max_hours: i64,
+    /// Auto-approve safe workspace tools while Persistent Mode is active.
+    pub persistent_auto_approve: bool,
+    /// Prevent Windows from sleeping while Persistent Mode is actively running.
+    pub persistent_keep_awake: bool,
     pub daily_date: String,
     pub daily_secs: u64,
     pub show_changed_files: bool,
@@ -68,6 +74,9 @@ impl Default for Settings {
             approval_mode: "suggest".into(),
             auto_compact: true,
             auto_compact_threshold: 80,
+            persistent_max_hours: 48,
+            persistent_auto_approve: true,
+            persistent_keep_awake: true,
             daily_date: String::new(),
             daily_secs: 0,
             show_changed_files: true,
@@ -124,6 +133,18 @@ impl Settings {
         root.insert(
             "autoCompactThreshold".into(),
             Value::Number(self.auto_compact_threshold.clamp(50, 95).into()),
+        );
+        root.insert(
+            "persistentMaxHours".into(),
+            Value::Number(self.persistent_max_hours.clamp(0, 720).into()),
+        );
+        root.insert(
+            "persistentAutoApprove".into(),
+            Value::Bool(self.persistent_auto_approve),
+        );
+        root.insert(
+            "persistentKeepAwake".into(),
+            Value::Bool(self.persistent_keep_awake),
         );
         root.insert("dailyDate".into(), Value::String(self.daily_date.clone()));
         root.insert("dailySecs".into(), Value::Number(self.daily_secs.into()));
@@ -189,6 +210,15 @@ impl Settings {
         }
         if let Some(pct) = value.get("autoCompactThreshold").and_then(Value::as_i64) {
             self.auto_compact_threshold = pct.clamp(50, 95);
+        }
+        if let Some(hrs) = value.get("persistentMaxHours").and_then(Value::as_i64) {
+            self.persistent_max_hours = hrs.clamp(0, 720);
+        }
+        if let Some(aa) = value.get("persistentAutoApprove").and_then(Value::as_bool) {
+            self.persistent_auto_approve = aa;
+        }
+        if let Some(ka) = value.get("persistentKeepAwake").and_then(Value::as_bool) {
+            self.persistent_keep_awake = ka;
         }
         self.daily_date = text(value, "dailyDate").unwrap_or_default();
         if let Some(ds) = value.get("dailySecs").and_then(Value::as_u64) {

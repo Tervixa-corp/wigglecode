@@ -1,17 +1,13 @@
 ---
 name: browser-qa
-description: Verify localhost web endpoints with the gateway's readable-text browser inspection, which reports HTTP status, the page title and visible text but no DOM tree or console capture.
+description: Verify live web apps and localhost endpoints using Tervixa Wiggle's wired Browser pane (`wiggle_browser_open`, `wiggle_browser_inspect`, `wiggle_browser_actuate`) with WebView2 DOM accessibility trees, readable text, HTTP status, and captured console errors.
 ---
 
 # Browser QA
 
-The Browser pane can fetch an HTTP(S) URL and show its status, title and readable text. It does not render
-the page, expose a DOM/accessibility tree, or stream console output. Do not claim to have inspected any of
-those.
+Tervixa Wiggle's built-in `wiggle` MCP server gives you live control of the embedded WebView2 Browser pane plus HTTP/HTML fallback inspection:
 
-1. Use the Browser pane (or `curl -I` through `run_command` with the user's approval) to confirm the URL
-   answers with the expected status.
-2. Read the extracted text to check the page's visible copy and headings.
-3. For UI logic, read the source files with `read_file`/`grep` and run the project's own tests. Those are the
-   only reliable checks available here.
-4. Report exactly which checks ran and which did not.
+1. Call `wiggle_browser_open` with the `http://` or `https://` URL (e.g. `http://localhost:3000`) to open it live side-by-side and inspect HTTP status, page title, `[ref=eN]` interactive elements, visible text, and runtime console errors.
+2. Call `wiggle_browser_actuate` (`click`, `type`, `scroll`) with `[ref=eN]` or CSS selectors, then verify the updated DOM snapshot and `consoleErrors`.
+3. For backend/source defects uncovered during QA, read and patch the source files and run the project's test suite.
+4. Report only observed URLs, statuses, DOM refs, console errors, and test runs.

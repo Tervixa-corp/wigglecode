@@ -3,9 +3,19 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::acp::{Engine, EngineEvent, PermissionChoice, SessionConfigState};
+
+static GLOBAL_BRIDGE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn register_bridge_dir(dir: PathBuf) {
+    let _ = GLOBAL_BRIDGE_DIR.set(dir);
+}
+
+pub fn active_bridge_dir() -> Option<PathBuf> {
+    GLOBAL_BRIDGE_DIR.get().cloned()
+}
 
 #[derive(Debug, Clone)]
 pub enum InitialSession {
@@ -30,12 +40,26 @@ fn apply_optional_model(
     model: Option<&str>,
     config: &mut SessionConfigState,
 ) {
-    if let Some(model) = model {
-        if let Ok(updated) = engine.set_model(model) {
+    let chosen = model.and_then(|req| {
+        if config.models.is_empty() || config.models.iter().any(|m| m.value == req) {
+            Some(req.to_string())
+        } else if req.starts_with("opencode/") {
+            config
+                .models
+                .iter()
+                .find(|m| m.value.starts_with("opencode/") && m.value.contains("free"))
+                .or_else(|| config.models.iter().find(|m| m.value.starts_with("opencode/")))
+                .map(|m| m.value.clone())
+        } else {
+            Some(req.to_string())
+        }
+    });
+    if let Some(model) = chosen {
+        if let Ok(updated) = engine.set_model(&model) {
             if !updated.models.is_empty() {
                 *config = updated;
             } else {
-                config.current_model = model.to_string();
+                config.current_model = model;
             }
         }
     }
@@ -102,7 +126,11 @@ impl EngineWorker {
                 | InitialSession::Load { workspace, .. }
                 | InitialSession::Fork { workspace, .. } => workspace.clone(),
             };
-            let mut engine = match Engine::start_with_shutdown(&initial_ws, shutdown_flag.clone()) {
+            let mut engine = match Engine::start_with_options(
+                &initial_ws,
+                shutdown_flag.clone(),
+                active_bridge_dir(),
+            ) {
                 Ok(engine) => engine,
                 Err(err) => {
                     if !shutdown_flag.load(Ordering::Acquire) {

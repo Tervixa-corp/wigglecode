@@ -113,6 +113,10 @@ impl BrowserController {
         }
     }
 
+    pub fn last_snapshot(&self) -> Option<PageSnapshot> {
+        self.current.lock().ok().and_then(|g| g.clone())
+    }
+
     pub async fn navigate(&self, raw_url: &str) -> Result<PageSnapshot, BrowserError> {
         let url = Self::validate_url(raw_url)?;
         let resp = self.client.get(url.clone()).send().await?;

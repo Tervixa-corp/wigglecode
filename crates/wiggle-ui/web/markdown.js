@@ -461,8 +461,43 @@ function renderFinishedTitle(kind1Item, nonProseActs) {
 }
 
 function extractElapsedShort(diffState) {
-  const m = String(diffState.elapsedLabel || '').match(/(\d+m\s+\d+s|\d+s)\s*$/);
-  return m ? m[1] : '';
+  const m = String(diffState?.elapsedLabel || '').match(/(?:\d+h\s+)?\d+m\s+\d+s|\d+s/);
+  return m ? m[0].trim() : '';
+}
+
+export function renderFollowUpChips(followups, isChatMode = false, hadErrors = false) {
+  if (!Array.isArray(followups) || followups.length === 0) return '';
+  let chips = followups;
+  if (isChatMode) {
+    const isDevLabel = (lbl) =>
+      /^(diagnose\s*&\s*fix errors|review changes|run tests|explain next steps|check architecture|brainstorm follow-ups)$/i.test(
+        String(lbl || '').trim()
+      );
+    const customChips = followups.filter((f) => !isDevLabel(f?.label));
+    if (customChips.length > 0) {
+      chips = customChips;
+    } else {
+      const hasErrChip =
+        hadErrors || followups.some((f) => /diagnose\s*&\s*fix errors/i.test(String(f?.label || '')));
+      chips = hasErrChip
+        ? [
+            { label: 'Explain what went wrong', prompt: 'Explain what went wrong above and suggest an alternative way forward.' },
+            { label: 'Try another angle', prompt: 'Try a different approach to answer this cleanly.' },
+            { label: 'Make it shorter', prompt: 'Summarize the key takeaway concisely.' },
+          ]
+        : [
+            { label: 'Go deeper', prompt: 'Go deeper on the most important details and nuances above.' },
+            { label: 'Make it shorter', prompt: 'Distill your response above into a shorter, clearer summary.' },
+            { label: 'Try another angle', prompt: 'Approach this from a fresh angle or suggest creative alternatives.' },
+          ];
+    }
+  }
+  return `<div class="followup-chips">${chips
+    .map(
+      (f) =>
+        `<button type="button" class="followup-chip" data-action="send-prompt" data-prompt="${esc(f.prompt)}">${icon('sparkles')}<span>${esc(f.label)}</span></button>`
+    )
+    .join('')}</div>`;
 }
 
 function formatAntigravityBatchLabel(expandedBatch) {
@@ -609,6 +644,10 @@ function renderTurnGroup(turnItems, diffState, html) {
     Boolean(kind1Item && kind1Item.failed) ||
     (!finalReplySegs.length && Boolean(kind1Item));
 
+  const showLiveElapsed = isTurnRunning && diffState?.isBusy !== false && diffState?.showLiveElapsed !== false;
+  const elapsedShort = showLiveElapsed ? extractElapsedShort(diffState) : '';
+  const liveElapsedHtml = elapsedShort ? `<span class="acts-live-elapsed">${esc(elapsedShort)}</span>` : '';
+
   if (showActsBlock) {
     const timelineHtml = open && hasProgress ? renderProgressTimeline(progressTimeline, turnId, diffState) : '';
     const showHeadRow = !isTurnRunning || !hasWorkOrReply;
@@ -622,7 +661,7 @@ function renderTurnGroup(turnItems, diffState, html) {
       const toggleTag = turnId > 0 && !isTurnRunning
         ? `<button type="button" class="acts-toggle" data-action="toggle-turn-group" data-turn="${turnId}">${headInner}</button>`
         : `<div class="acts-toggle">${headInner}</div>`;
-      headRowHtml = `<div class="acts-head-row">${toggleTag}</div>`;
+      headRowHtml = `<div class="acts-head-row">${toggleTag}${isTurnRunning ? liveElapsedHtml : ''}</div>`;
     }
 
     html.push(`<div class="acts${isTurnRunning ? ' is-live' : ''}${open ? ' is-open' : ''}">
@@ -637,7 +676,7 @@ function renderTurnGroup(turnItems, diffState, html) {
   }
 
   if (isTurnRunning && hasWorkOrReply) {
-    html.push(`<div class="acts-live-foot">${ccStarburstSvg()}<span class="cc-shimmer-word ai-whimsy-word" data-text="Cogitating…">Cogitating…</span></div>`);
+    html.push(`<div class="acts-live-foot">${ccStarburstSvg()}<span class="cc-shimmer-word ai-whimsy-word" data-text="Cogitating…">Cogitating…</span>${liveElapsedHtml}</div>`);
   }
 
   if (!isTurnRunning) {
@@ -682,6 +721,14 @@ export function renderTranscriptBlocks(items, diffState = {}) {
   const allItems = (Array.isArray(items) ? items : []).filter((it) => !isCompactionItem(it));
   if (!allItems.length) return [];
 
+  let lastRunningIdx = -1;
+  for (let k = allItems.length - 1; k >= 0; k -= 1) {
+    if (allItems[k]?.running) {
+      lastRunningIdx = k;
+      break;
+    }
+  }
+
   const html = [];
   let i = 0;
   while (i < allItems.length) {
@@ -718,7 +765,8 @@ export function renderTranscriptBlocks(items, diffState = {}) {
         j -= 1;
       }
       const turnSlice = allItems.slice(i, j);
-      renderTurnGroup(turnSlice, diffState, html);
+      const showLiveElapsed = lastRunningIdx === -1 || (lastRunningIdx >= i && lastRunningIdx < j);
+      renderTurnGroup(turnSlice, { ...diffState, showLiveElapsed }, html);
       i = j;
       continue;
     }
@@ -743,7 +791,8 @@ export function renderTranscriptBlocks(items, diffState = {}) {
         turnSlice.push(allItems[j]);
         j += 1;
       }
-      renderTurnGroup(turnSlice, diffState, html);
+      const showLiveElapsed = lastRunningIdx === -1 || (lastRunningIdx >= i && lastRunningIdx < j);
+      renderTurnGroup(turnSlice, { ...diffState, showLiveElapsed }, html);
       i = j;
       continue;
     }

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 /// Bumped on every filter keystroke so a walk that is already running can tell
 /// it has been superseded and skip the filesystem scan entirely.
 static FILE_SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
+static MENTION_SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
 
 // Bridge types re-exported above via `pub use ui_model::*`
 
@@ -152,6 +153,24 @@ enum BgTaskEvent {
         query: String,
         files: Vec<String>,
     },
+    MentionMatches {
+        generation: u64,
+        root: PathBuf,
+        files: Vec<String>,
+    },
+    InlineShellChunk {
+        session_key: String,
+        id: String,
+        line: String,
+    },
+    InlineShellDone {
+        session_key: String,
+        id: String,
+        command: String,
+        ok: bool,
+        output: String,
+        next_cwd: Option<PathBuf>,
+    },
     DictationDone(Result<String, String>),
     EnvInfoLoaded {
         providers: Vec<core::opencode_info::ProviderInfo>,
@@ -160,6 +179,7 @@ enum BgTaskEvent {
         engine_version: String,
         npx_available: bool,
     },
+    KiloModelsLoaded(Vec<engine::fast_chat::KiloFreeModel>),
 }
 
 #[derive(Debug, Clone)]
@@ -167,15 +187,23 @@ struct UndoneTurn {
     turn_id: i32,
     prompt: String,
     blocks: Vec<TranscriptBlock>,
+    fast_chat_history: Option<Vec<engine::fast_chat::SavedChatMessage>>,
 }
 
 struct SessionRuntime {
     session_key: String,
     cwd: PathBuf,
     engine: Option<engine::worker::EngineWorker>,
+    fast_chat: Option<engine::fast_chat::FastChatHandle>,
+    active_turn_is_fast_chat: bool,
+    pending_fast_chat_fallback: Option<(String, Vec<PathBuf>)>,
     engine_info_label: String,
     is_remote_bound: bool,
     supports_steering: bool,
+    acp_supports_steering: bool,
+    cancel_requested: bool,
+    promoting_queued_turn: bool,
+    pending_bash_commands: Vec<(String, String)>,
     config: SessionConfigState,
     slash_commands: Vec<SlashCommandInfo>,
     turns: TurnQueue,
@@ -218,9 +246,16 @@ impl SessionRuntime {
             session_key,
             cwd,
             engine: None,
+            fast_chat: None,
+            active_turn_is_fast_chat: false,
+            pending_fast_chat_fallback: None,
             engine_info_label: "Wiggle ACP".to_string(),
             is_remote_bound,
             supports_steering: false,
+            acp_supports_steering: false,
+            cancel_requested: false,
+            promoting_queued_turn: false,
+            pending_bash_commands: Vec::new(),
             config: SessionConfigState::default(),
             slash_commands: Vec::new(),
             turns: TurnQueue::default(),
@@ -363,6 +398,15 @@ struct App {
     right_tab: i32,
     open_right_tabs: Vec<i32>,
     aux_open: bool,
+    code_chat_mode: i32,
+    code_aux_open: bool,
+    code_ui_mode: String,
+    code_model: String,
+    code_effort: String,
+    chat_model: String,
+    chat_effort: String,
+    kilo_free_models: Vec<engine::fast_chat::KiloFreeModel>,
+    cached_acp_models: Vec<ConfigOptionItem>,
     is_dictating: bool,
     shell_cwd: PathBuf,
     shell_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
@@ -459,7 +503,7 @@ impl App {
             protected.insert(self.active_key.clone());
         }
         for (k, rt) in &self.runtimes {
-            if rt.turns.active || !rt.permissions.is_empty() || rt.engine.is_some() {
+            if rt.turns.active || !rt.permissions.is_empty() || rt.engine.is_some() || rt.fast_chat.is_some() {
                 protected.insert(k.clone());
             }
         }
@@ -479,6 +523,67 @@ impl App {
         }
     }
 
+    fn effective_chat_model(&self) -> &str {
+        let m = self.chat_model.trim();
+        if m.is_empty() {
+            engine::fast_chat::KILO_DEFAULT_MODEL
+        } else {
+            m
+        }
+    }
+
+    fn effective_chat_effort(&self) -> &str {
+        let e = self.chat_effort.trim();
+        if e.is_empty() {
+            "minimal"
+        } else {
+            e
+        }
+    }
+
+    fn effective_fallback_model(&self) -> &str {
+        if self.code_chat_mode == 1 {
+            self.effective_chat_model()
+        } else {
+            self.settings.model.as_str()
+        }
+    }
+
+    fn session_uses_chat_mode(&self, key: &str) -> bool {
+        if let Some(sess) = self.store.sessions.iter().find(|s| s.id == key) {
+            if let Some(chat) = sess.resolved_workspace_mode() {
+                return chat;
+            }
+        }
+        if self
+            .runtimes
+            .get(key)
+            .is_some_and(|rt| rt.fast_chat.is_some() || rt.active_turn_is_fast_chat)
+        {
+            return true;
+        }
+        key == self.active_key && self.code_chat_mode == 1
+    }
+
+    fn session_uses_fast_chat(&self, key: &str) -> bool {
+        if let Some(rt) = self.runtimes.get(key) {
+            if rt.active_turn_is_fast_chat || rt.fast_chat.is_some() {
+                return true;
+            }
+            if rt.ui_mode == "persistent" {
+                return false;
+            }
+        }
+        self.session_uses_chat_mode(key)
+            && engine::fast_chat::is_kilo_free_model(self.effective_chat_model())
+    }
+
+    fn set_session_workspace_mode(&mut self, key: &str, is_chat: bool) {
+        if let Some(sess) = self.store.sessions.iter_mut().find(|s| s.id == key) {
+            sess.workspace_mode = if is_chat { "chat" } else { "code" }.to_string();
+        }
+    }
+
     fn ensure_runtime_for_session(&mut self, idx: usize) -> String {
         let Some(sess) = self.store.sessions.get(idx).cloned() else {
             return self.active_key.clone();
@@ -488,12 +593,27 @@ impl App {
             let ws = PathBuf::from(self.normalized_session_cwd(&sess));
             let mut rt = SessionRuntime::new(sid.clone(), ws, sess.is_opencode);
             rt.restore_local_blocks(&sess);
+            if sess.resolved_workspace_mode() == Some(true) {
+                rt.ui_mode = "chat".to_string();
+                if !sess.is_opencode {
+                    rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+                }
+            }
             self.runtimes.insert(sid.clone(), rt);
         }
         sid
     }
 
     fn migrate_session_key(&mut self, old_key: &str, new_key: &str, cwd: &str) {
+        let skip_fast_chat = self.session_uses_fast_chat(old_key)
+            || self
+                .store
+                .sessions
+                .iter()
+                .any(|s| s.id == old_key && !s.fast_chat_history.is_empty());
+        if skip_fast_chat {
+            return;
+        }
         if old_key == new_key {
             if let Some(rt) = self.runtimes.get_mut(new_key) {
                 rt.is_remote_bound = true;
@@ -580,6 +700,7 @@ impl App {
     fn shutdown_all_engines(&mut self) {
         for rt in self.runtimes.values_mut() {
             rt.engine = None;
+            rt.fast_chat = None;
         }
     }
 
@@ -601,11 +722,18 @@ impl App {
                 })
                 .collect::<Vec<_>>()
         });
-        if let Some(stored) = blocks_opt {
-            if let Some(session) = self.store.sessions.iter_mut().find(|s| s.id == key) {
+        let fc_history_opt = self
+            .runtimes
+            .get(key)
+            .and_then(|rt| rt.fast_chat.as_ref().map(|fc| fc.export_history()));
+        if let Some(session) = self.store.sessions.iter_mut().find(|s| s.id == key) {
+            if let Some(stored) = blocks_opt {
                 if !session.is_opencode || !stored.is_empty() {
                     session.store_blocks(&stored);
                 }
+            }
+            if let Some(hist) = fc_history_opt {
+                session.fast_chat_history = hist;
             }
         }
     }
@@ -1077,6 +1205,241 @@ fn should_auto_approve_permission(
     )
 }
 
+fn kilo_api_key_from_env() -> Option<String> {
+    std::env::var("KILO_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn chat_effort_options() -> Vec<ConfigOptionItem> {
+    vec![
+        ConfigOptionItem {
+            value: "minimal".to_string(),
+            name: "Instant".to_string(),
+            description: "Fastest direct response, minimal reasoning".to_string(),
+        },
+        ConfigOptionItem {
+            value: "low".to_string(),
+            name: "Balanced".to_string(),
+            description: "Light reasoning for general tasks".to_string(),
+        },
+        ConfigOptionItem {
+            value: "high".to_string(),
+            name: "High".to_string(),
+            description: "Deeper multi-step reasoning".to_string(),
+        },
+        ConfigOptionItem {
+            value: "max".to_string(),
+            name: "Max".to_string(),
+            description: "Maximum reasoning budget".to_string(),
+        },
+    ]
+}
+
+fn chat_prompt_needs_acp_mcp(trimmed: &str, diff_comments: &[(String, String)]) -> bool {
+    if !diff_comments.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "wiggle_browser",
+        "wiggle_terminal",
+        "wiggle_skill",
+        "wiggle_memory",
+        "wiggle_workspace",
+        "browser_open",
+        "browser_inspect",
+        "browser_actuate",
+        "open in browser",
+        "browser pane",
+        "terminal pane",
+        "use mcp",
+        "call mcp",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn ensure_fast_chat_handle(
+    rt: &mut SessionRuntime,
+    model: &str,
+    effort: &str,
+    approval_mode: &str,
+    known_models: &[engine::fast_chat::KiloFreeModel],
+    initial_history: &[engine::fast_chat::SavedChatMessage],
+) {
+    let norm_model = engine::fast_chat::normalize_kilo_model_id(model);
+    let target_model = if norm_model.is_empty() {
+        engine::fast_chat::KILO_DEFAULT_MODEL.to_string()
+    } else {
+        norm_model.to_string()
+    };
+    let target_effort = engine::fast_chat::FastChatEffort::from_str_lossy(effort);
+    if rt.fast_chat.as_ref().is_some_and(|fc| !fc.is_alive()) {
+        rt.fast_chat = None;
+    }
+    if let Some(fc) = rt.fast_chat.as_ref() {
+        fc.set_workspace(rt.cwd.clone());
+        fc.set_model(target_model);
+        fc.set_effort(target_effort);
+        fc.set_approval_mode(approval_mode.to_string());
+        fc.set_api_key(kilo_api_key_from_env());
+        fc.set_known_models(known_models.to_vec());
+    } else {
+        let cfg = engine::fast_chat::FastChatConfig {
+            model: target_model,
+            effort: target_effort,
+            approval_mode: approval_mode.to_string(),
+            api_key: kilo_api_key_from_env(),
+            initial_history: initial_history.to_vec(),
+            ..Default::default()
+        };
+        let handle = engine::fast_chat::FastChatHandle::start(rt.cwd.clone(), cfg);
+        handle.set_known_models(known_models.to_vec());
+        rt.fast_chat = Some(handle);
+    }
+}
+
+pub(crate) fn drop_last_user_turns_from_history(
+    hist: &mut Vec<engine::fast_chat::SavedChatMessage>,
+    drop_turns: usize,
+) {
+    if drop_turns == 0 || hist.is_empty() {
+        return;
+    }
+    let mut seen = 0usize;
+    let mut cut_idx: Option<usize> = None;
+    for idx in (0..hist.len()).rev() {
+        let msg = &hist[idx];
+        if msg.role.eq_ignore_ascii_case("user")
+            && !msg.content.trim_start().starts_with("<compacted_context>")
+        {
+            seen += 1;
+            if seen >= drop_turns {
+                cut_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    if let Some(idx) = cut_idx {
+        hist.truncate(idx);
+    } else {
+        hist.clear();
+    }
+}
+
+pub(crate) fn set_code_chat_mode(
+    state: &mut App,
+    ui: &AppWindow,
+    next_mode: i32,
+    update_session_mode: bool,
+) {
+    let next_mode = if next_mode == 1 { 1 } else { 0 };
+    if update_session_mode {
+        let active_key = state.active_key.clone();
+        state.set_session_workspace_mode(&active_key, next_mode == 1);
+    }
+    if state.code_chat_mode == next_mode {
+        ui.set_code_chat_mode(next_mode);
+        return;
+    }
+    if next_mode == 1 {
+        state.code_aux_open = state.aux_open;
+        let cur_ui_mode = state.active_rt().ui_mode.clone();
+        if !cur_ui_mode.is_empty() && !cur_ui_mode.eq_ignore_ascii_case("chat") {
+            state.code_ui_mode = cur_ui_mode;
+        }
+        let rt_model = state.active_rt().config.current_model.clone();
+        if !rt_model.is_empty() && !engine::fast_chat::is_kilo_free_model(&rt_model) {
+            state.code_model = rt_model;
+        } else if !state.settings.model.is_empty()
+            && !engine::fast_chat::is_kilo_free_model(&state.settings.model)
+        {
+            state.code_model = state.settings.model.clone();
+        }
+        let rt_effort = state.active_rt().config.current_effort.clone();
+        if !rt_effort.is_empty() {
+            state.code_effort = rt_effort;
+        } else if !state.settings.effort.is_empty() {
+            state.code_effort = state.settings.effort.clone();
+        }
+
+        if state.chat_model.trim().is_empty() {
+            state.chat_model = if !state.settings.chat_model.trim().is_empty() {
+                state.settings.chat_model.clone()
+            } else {
+                engine::fast_chat::KILO_DEFAULT_MODEL.to_string()
+            };
+        }
+        if state.chat_effort.trim().is_empty() {
+            state.chat_effort = if !state.settings.chat_effort.trim().is_empty() {
+                state.settings.chat_effort.clone()
+            } else {
+                "minimal".to_string()
+            };
+        }
+        state.code_chat_mode = 1;
+        state.aux_open = false;
+        ui.set_aux_open(false);
+        ui.set_code_chat_mode(1);
+    } else {
+        state.settings.chat_model = state.chat_model.clone();
+        state.settings.chat_effort = state.chat_effort.clone();
+        state.code_chat_mode = 0;
+        state.aux_open = state.code_aux_open;
+        ui.set_aux_open(state.aux_open);
+        ui.set_code_chat_mode(0);
+    }
+}
+
+fn spawn_kilo_models_refresh(tx: Sender<BgTaskEvent>) {
+    std::thread::spawn(move || {
+        let key = kilo_api_key_from_env();
+        let models = engine::fast_chat::fetch_kilo_free_models(key.as_deref());
+        let _ = tx.send(BgTaskEvent::KiloModelsLoaded(models));
+    });
+}
+
+fn strip_known_provider_prefix(raw: &str) -> &str {
+    let t = raw.trim();
+    for prefix in ["opencode/", "kilo/"] {
+        if t.len() >= prefix.len() && t[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return &t[prefix.len()..];
+        }
+    }
+    t
+}
+
+fn format_acp_model_item(m: &ConfigOptionItem, selected: bool) -> crate::OptionItem {
+    let stripped_name = strip_known_provider_prefix(&m.name);
+    let label = scrub_engine_brand_for_ui(stripped_name);
+    let val_lower = m.value.to_ascii_lowercase();
+    let desc = if !m.description.trim().is_empty()
+        && !m.description.to_ascii_lowercase().contains("opencode")
+    {
+        m.description.clone()
+    } else if let Some(rest) = val_lower
+        .strip_prefix("opencode/")
+        .map(|_| &m.value["opencode/".len()..])
+    {
+        format!("Built-in · {rest}")
+    } else if let Some(rest) = val_lower
+        .strip_prefix("kilo/")
+        .map(|_| &m.value["kilo/".len()..])
+    {
+        format!("Kilo AI · {rest}")
+    } else {
+        m.value.clone()
+    };
+    crate::OptionItem {
+        value: m.value.clone().into(),
+        label: label.into(),
+        description: desc.into(),
+        selected,
+    }
+}
+
 fn sync_model_efforts_json(ui: &AppWindow, app: &App) {
     let mut map = serde_json::Map::new();
     for (model_id, items) in &app.model_efforts {
@@ -1092,6 +1455,31 @@ fn sync_model_efforts_json(ui: &AppWindow, app: &App) {
             .collect();
         map.insert(model_id.clone(), serde_json::Value::Array(arr));
     }
+    if app.code_chat_mode == 1 {
+        let chat_effs: Vec<serde_json::Value> = chat_effort_options()
+            .into_iter()
+            .map(|e| {
+                serde_json::json!({
+                    "value": e.value,
+                    "label": e.name,
+                    "description": e.description,
+                })
+            })
+            .collect();
+        for km in &app.kilo_free_models {
+            let val = if km.supports_reasoning {
+                serde_json::Value::Array(chat_effs.clone())
+            } else {
+                serde_json::Value::Array(Vec::new())
+            };
+            map.insert(km.id.clone(), val.clone());
+            map.insert(format!("kilo/{}", km.id), val);
+        }
+        map.entry(engine::fast_chat::KILO_DEFAULT_MODEL.to_string())
+            .or_insert_with(|| serde_json::Value::Array(chat_effs.clone()));
+        map.entry("openrouter/free".to_string())
+            .or_insert_with(|| serde_json::Value::Array(chat_effs));
+    }
     let json = serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".into());
     ui.set_model_efforts_json(json.into());
 }
@@ -1099,8 +1487,75 @@ fn sync_model_efforts_json(ui: &AppWindow, app: &App) {
 fn filtered_models(app: &App) -> Vec<crate::OptionItem> {
     let q = app.model_query.trim().to_lowercase();
     let cfg = &app.active_rt().config;
-    let mut items: Vec<&ConfigOptionItem> = cfg
-        .models
+    let acp_models = if !cfg.models.is_empty() {
+        &cfg.models
+    } else {
+        &app.cached_acp_models
+    };
+
+    if app.code_chat_mode == 1 {
+        let active_chat_raw = if !app.chat_model.trim().is_empty() {
+            app.chat_model.as_str()
+        } else {
+            engine::fast_chat::KILO_DEFAULT_MODEL
+        };
+        let active_kilo_norm = engine::fast_chat::normalize_kilo_model_id(active_chat_raw);
+        let mut out: Vec<crate::OptionItem> = Vec::new();
+        let mut seen_norm: HashSet<String> = HashSet::new();
+
+        for km in &app.kilo_free_models {
+            let matches_q = q.is_empty()
+                || km.id.to_lowercase().contains(&q)
+                || km.label.to_lowercase().contains(&q)
+                || km.description.to_lowercase().contains(&q);
+            if !matches_q {
+                continue;
+            }
+            seen_norm.insert(km.id.to_ascii_lowercase());
+            out.push(crate::OptionItem {
+                value: km.id.clone().into(),
+                label: km.label.clone().into(),
+                description: km.description.clone().into(),
+                selected: active_kilo_norm.eq_ignore_ascii_case(&km.id),
+            });
+        }
+
+        let mut extra: Vec<&ConfigOptionItem> = acp_models
+            .iter()
+            .filter(|m| {
+                let norm = engine::fast_chat::normalize_kilo_model_id(&m.value).to_ascii_lowercase();
+                if seen_norm.contains(&norm) {
+                    return false;
+                }
+                if app.free_only {
+                    let low = m.value.to_lowercase();
+                    let nm = m.name.to_lowercase();
+                    if !low.contains("free") && !nm.contains("free") {
+                        return false;
+                    }
+                }
+                q.is_empty()
+                    || m.name.to_lowercase().contains(&q)
+                    || m.value.to_lowercase().contains(&q)
+            })
+            .collect();
+        if q.is_empty() {
+            extra.sort_by_key(|m| {
+                let is_opencode_free = m.value.starts_with("opencode/") && m.value.contains("free");
+                let is_opencode = m.value.starts_with("opencode/");
+                (!is_opencode_free, !is_opencode, m.name.clone())
+            });
+        }
+        for m in extra {
+            if out.len() >= 150 {
+                break;
+            }
+            out.push(format_acp_model_item(m, m.value == active_chat_raw));
+        }
+        return out;
+    }
+
+    let mut items: Vec<&ConfigOptionItem> = acp_models
         .iter()
         .filter(|m| {
             if app.free_only {
@@ -1125,34 +1580,13 @@ fn filtered_models(app: &App) -> Vec<crate::OptionItem> {
     items
         .into_iter()
         .take(150)
-        .map(|m| {
-            let label = m
-                .name
-                .strip_prefix("opencode/")
-                .or_else(|| m.name.strip_prefix("OpenCode/"))
-                .unwrap_or(&m.name)
-                .to_string();
-            let desc = if !m.description.trim().is_empty()
-                && !m.description.to_ascii_lowercase().contains("opencode")
-            {
-                m.description.clone()
-            } else if let Some(rest) = m.value.strip_prefix("opencode/") {
-                format!("Built-in · {rest}")
-            } else {
-                m.value.clone()
-            };
-            crate::OptionItem {
-                value: m.value.clone().into(),
-                label: label.into(),
-                description: desc.into(),
-                selected: m.value == cfg.current_model,
-            }
-        })
+        .map(|m| format_acp_model_item(m, m.value == cfg.current_model))
         .collect()
 }
 
 fn build_slash_commands(app: &App, filter: &str) -> Vec<crate::OptionItem> {
     let needle = filter.trim().trim_start_matches('/').to_lowercase();
+    let is_chat_mode = app.code_chat_mode == 1;
     let mut all = app.active_rt().slash_commands.clone();
     for (name, desc) in [
         ("review", "Inspect git diff & suggest improvements"),
@@ -1174,6 +1608,9 @@ fn build_slash_commands(app: &App, filter: &str) -> Vec<crate::OptionItem> {
     }
     all.into_iter()
         .filter(|c| {
+            if is_chat_mode && matches!(c.name.as_str(), "review" | "persistent") {
+                return false;
+            }
             needle.is_empty()
                 || c.name.to_lowercase().contains(&needle)
                 || c.description.to_lowercase().contains(&needle)
@@ -1218,20 +1655,138 @@ fn short_model_display(raw: &str) -> String {
     if trimmed.is_empty() {
         return "Auto model".to_string();
     }
-    if trimmed.eq_ignore_ascii_case("opencode") {
+    if trimmed.eq_ignore_ascii_case("opencode") || trimmed.eq_ignore_ascii_case("kilo") {
         return "Built-in".to_string();
     }
-    if let Some((_, model_part)) = trimmed.split_once('/') {
+    let stripped = strip_known_provider_prefix(trimmed);
+    if let Some((_, model_part)) = stripped.split_once('/') {
         let m = model_part.trim();
         if !m.is_empty() {
             return scrub_engine_brand_for_ui(m);
         }
     }
-    scrub_engine_brand_for_ui(trimmed)
+    scrub_engine_brand_for_ui(stripped)
 }
 
 fn sync_config_to_ui(ui: &AppWindow, app: &App) {
     let cfg = &app.active_rt().config;
+    let is_chat_mode = app.code_chat_mode == 1;
+
+    if is_chat_mode {
+        let active_chat = if !app.chat_model.trim().is_empty() {
+            app.chat_model.as_str()
+        } else {
+            engine::fast_chat::KILO_DEFAULT_MODEL
+        };
+        let norm_chat = engine::fast_chat::normalize_kilo_model_id(active_chat);
+        let kilo_match = app
+            .kilo_free_models
+            .iter()
+            .find(|km| km.id.eq_ignore_ascii_case(norm_chat));
+        let model_display = kilo_match
+            .map(|km| km.label.clone())
+            .or_else(|| {
+                cfg.models
+                    .iter()
+                    .chain(app.cached_acp_models.iter())
+                    .find(|m| m.value == active_chat)
+                    .map(|m| short_model_display(&m.name))
+            })
+            .unwrap_or_else(|| short_model_display(active_chat));
+        ui.set_model_label(model_display.into());
+
+        let provider_hint = if engine::fast_chat::is_kilo_free_model(active_chat) {
+            "kilo"
+        } else {
+            match active_chat
+                .split('/')
+                .next()
+                .filter(|p| !p.is_empty())
+            {
+                Some(p) if !p.eq_ignore_ascii_case("opencode") => p,
+                _ => "Built-in",
+            }
+        };
+        ui.set_active_provider(provider_hint.into());
+
+        if engine::fast_chat::is_kilo_free_model(active_chat) {
+            let supports_reasoning = kilo_match.map(|km| km.supports_reasoning).unwrap_or_else(|| {
+                let low = norm_chat.to_ascii_lowercase();
+                low == "kilo-auto/free"
+                    || low == "openrouter/free"
+                    || low.contains("nemotron")
+                    || low.contains("muse")
+                    || low.contains("deepseek")
+                    || low.contains("reasoning")
+                    || low.contains("r1")
+                    || low.contains("qwq")
+                    || low.contains("thinking")
+                    || low.ends_with(":free")
+            });
+            if supports_reasoning {
+                let eff_opts = chat_effort_options();
+                let active_eff = engine::fast_chat::FastChatEffort::from_str_lossy(&app.chat_effort);
+                ui.set_effort_label(active_eff.label().into());
+                let efforts: Vec<crate::OptionItem> = eff_opts
+                    .into_iter()
+                    .map(|e| crate::OptionItem {
+                        selected: e.value == active_eff.as_str(),
+                        value: e.value.into(),
+                        label: e.name.into(),
+                        description: e.description.into(),
+                    })
+                    .collect();
+                ui.set_efforts(ModelRc::new(VecModel::from(efforts)));
+            } else {
+                ui.set_effort_label("".into());
+                ui.set_efforts(ModelRc::new(VecModel::from(Vec::new())));
+            }
+        } else {
+            let src_efforts: &[ConfigOptionItem] = if !cfg.efforts.is_empty() {
+                &cfg.efforts
+            } else if let Some(cached) = app.model_efforts.get(active_chat) {
+                cached
+            } else {
+                &[]
+            };
+            let active_eff = if !app.chat_effort.trim().is_empty()
+                && src_efforts.iter().any(|e| e.value == app.chat_effort)
+            {
+                app.chat_effort.as_str()
+            } else {
+                cfg.current_effort.as_str()
+            };
+            let effort_display = src_efforts
+                .iter()
+                .find(|e| e.value == active_eff)
+                .map(|e| e.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Default".to_string());
+            ui.set_effort_label(effort_display.into());
+            let efforts: Vec<crate::OptionItem> = src_efforts
+                .iter()
+                .map(|e| crate::OptionItem {
+                    value: e.value.clone().into(),
+                    label: e.name.clone().into(),
+                    description: e.description.clone().into(),
+                    selected: e.value == active_eff,
+                })
+                .collect();
+            ui.set_efforts(ModelRc::new(VecModel::from(efforts)));
+        }
+
+        ui.set_mode_id("chat".into());
+        ui.set_models(ModelRc::new(VecModel::from(filtered_models(app))));
+        sync_model_efforts_json(ui, app);
+        ui.set_modes(ModelRc::new(VecModel::from(vec![crate::OptionItem {
+            value: "chat".into(),
+            label: "Chat".into(),
+            description: "Fast conversational assistant".into(),
+            selected: true,
+        }])));
+        return;
+    }
+
     let raw_display = cfg
         .models
         .iter()
@@ -1268,9 +1823,11 @@ fn sync_config_to_ui(ui: &AppWindow, app: &App) {
         .unwrap_or_else(|| "Default".to_string());
     ui.set_effort_label(effort_display.into());
 
-    let mode_id = if !app.active_rt().ui_mode.is_empty() {
+    let mode_id = if !app.active_rt().ui_mode.is_empty() && !app.active_rt().ui_mode.eq_ignore_ascii_case("chat") {
         app.active_rt().ui_mode.clone()
-    } else if cfg.current_mode.is_empty() {
+    } else if !app.code_ui_mode.is_empty() && !app.code_ui_mode.eq_ignore_ascii_case("chat") {
+        app.code_ui_mode.clone()
+    } else if cfg.current_mode.is_empty() || cfg.current_mode.eq_ignore_ascii_case("chat") {
         "build".to_string()
     } else {
         cfg.current_mode.clone()
@@ -1311,6 +1868,7 @@ fn sync_config_to_ui(ui: &AppWindow, app: &App) {
         cfg
             .modes
             .iter()
+            .filter(|m| !m.value.eq_ignore_ascii_case("chat"))
             .map(|m| crate::OptionItem {
                 value: m.value.clone().into(),
                 label: m.name.clone().into(),
@@ -1401,6 +1959,26 @@ fn spawn_file_search(tx: Sender<BgTaskEvent>, root: PathBuf, query: String) {
         let files = core::workspace::search_files(&root, &query, 80);
         let _ = tx.send(BgTaskEvent::FileMatches { root, query, files });
     });
+}
+
+fn spawn_mention_search(tx: Sender<BgTaskEvent>, root: PathBuf, query: String) -> u64 {
+    let generation = MENTION_SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        if MENTION_SEARCH_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let files = core::workspace::search_files(&root, &query, 14);
+        if MENTION_SEARCH_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let _ = tx.send(BgTaskEvent::MentionMatches {
+            generation,
+            root,
+            files,
+        });
+    });
+    generation
 }
 
 fn tree_rows_from_files(files: &[String]) -> Vec<crate::TreeNode> {
@@ -1809,7 +2387,11 @@ fn model_context_capacity(model: &str) -> usize {
     }
 }
 
-fn context_usage_stats_rt(rt: &SessionRuntime, fallback_model: &str) -> (usize, usize, i32) {
+fn context_usage_stats_rt(
+    rt: &SessionRuntime,
+    fallback_model: &str,
+    kilo_models: &[engine::fast_chat::KiloFreeModel],
+) -> (usize, usize, i32) {
     let start = rt.compacted_block_offset.min(rt.blocks.len());
     let char_count: usize = rt.blocks[start..]
         .iter()
@@ -1822,6 +2404,8 @@ fn context_usage_stats_rt(rt: &SessionRuntime, fallback_model: &str) -> (usize, 
     };
     let cap_tokens = if rt.context_window_tokens > 0 {
         (rt.context_window_tokens as usize).max(32_000)
+    } else if engine::fast_chat::is_kilo_free_model(active_model) {
+        engine::fast_chat::context_window_for_model(active_model, kilo_models).max(32_000)
     } else {
         model_context_capacity(active_model).max(32_000)
     };
@@ -1832,7 +2416,11 @@ fn context_usage_stats_rt(rt: &SessionRuntime, fallback_model: &str) -> (usize, 
 
 #[cfg(test)]
 fn context_usage_stats(app: &App) -> (usize, usize, i32) {
-    context_usage_stats_rt(app.active_rt(), app.settings.model.as_str())
+    context_usage_stats_rt(
+        app.active_rt(),
+        app.effective_fallback_model(),
+        &app.kilo_free_models,
+    )
 }
 
 fn should_auto_compact_rt(
@@ -1840,6 +2428,7 @@ fn should_auto_compact_rt(
     auto_compact: bool,
     auto_compact_threshold: i64,
     fallback_model: &str,
+    kilo_models: &[engine::fast_chat::KiloFreeModel],
 ) -> bool {
     if !auto_compact || rt.compacting_turn {
         return false;
@@ -1848,7 +2437,7 @@ fn should_auto_compact_rt(
     if rt.compacted_since_turn == rt.current_turn_id || !rt.blocks[start..].iter().any(|b| b.kind == 3) {
         return false;
     }
-    let (_, _, pct) = context_usage_stats_rt(rt, fallback_model);
+    let (_, _, pct) = context_usage_stats_rt(rt, fallback_model, kilo_models);
     pct >= auto_compact_threshold.clamp(50, 95) as i32
 }
 
@@ -1858,7 +2447,8 @@ fn should_auto_compact(app: &App) -> bool {
         app.active_rt(),
         app.settings.auto_compact,
         app.settings.auto_compact_threshold,
-        app.settings.model.as_str(),
+        app.effective_fallback_model(),
+        &app.kilo_free_models,
     )
 }
 
@@ -1986,7 +2576,7 @@ fn refresh(ui: &AppWindow, app: &App) {
     ui.set_right_tabs(ModelRc::new(VecModel::from(app.right_tab_rows())));
     ui.set_right_tab(app.right_tab);
     ui.set_aux_open(app.aux_open);
-    ui.set_code_chat_mode(if app.aux_open { 0 } else { 1 });
+    ui.set_code_chat_mode(app.code_chat_mode);
     ui.set_active_name(app.active_name().into());
     ui.set_session_count(app.store.sessions.len() as i32);
     ui.set_renaming_id(app.renaming);
@@ -2068,7 +2658,11 @@ fn refresh(ui: &AppWindow, app: &App) {
         app.transcript_fingerprint.set(Some(fingerprint));
     }
 
-    let (est_tokens, cap_tokens, ctx_pct) = context_usage_stats_rt(rt, app.settings.model.as_str());
+    let (est_tokens, cap_tokens, ctx_pct) = context_usage_stats_rt(
+        rt,
+        app.effective_fallback_model(),
+        &app.kilo_free_models,
+    );
     ui.set_context_percent(ctx_pct);
     ui.set_context_summary(
         format!(
@@ -2236,9 +2830,10 @@ fn build_enriched_engine_prompt(
     let mut sections: Vec<String> = Vec::new();
     let rt = state.active_rt();
     let is_first_user_turn = !rt.blocks.iter().any(|b| b.kind == 0);
+    let is_chat_mode = state.code_chat_mode == 1;
 
-    // 1. Workspace instructions on the first user turn (strictly workspace-scoped, never ~/.config/opencode).
-    if is_first_user_turn && !state.repo_instructions_text.trim().is_empty() {
+    // 1. Workspace instructions on the first user turn (Code mode only; Chat mode skips heavy repo ceremony).
+    if !is_chat_mode && is_first_user_turn && !state.repo_instructions_text.trim().is_empty() {
         let instr_body: String = state.repo_instructions_text.trim().chars().take(3500).collect();
         let fname = if state.repo_instructions_file.trim().is_empty() {
             "WIGGLE.md"
@@ -2250,69 +2845,88 @@ fn build_enriched_engine_prompt(
         ));
     }
 
-    // 2. Auto-matched Wiggle skills (hints the AI to read full SKILL.md via `wiggle_skill_read`).
-    let q_words: Vec<String> = user_trimmed
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-        .filter(|w| w.len() >= 3)
-        .map(ToString::to_string)
-        .collect();
-    if !q_words.is_empty() && !state.skills.is_empty() {
-        let mut matched: Vec<String> = Vec::new();
-        let q_lower = user_trimmed.to_lowercase();
-        for sk in &state.skills {
-            let name_l = sk.name.to_lowercase();
-            let desc_l = sk.description.to_lowercase();
-            if q_lower.contains(&name_l)
-                || q_words
-                    .iter()
-                    .any(|w| name_l.contains(w) || desc_l.split_whitespace().any(|dw| dw.trim_matches(|c: char| !c.is_alphanumeric()) == w))
-            {
-                matched.push(format!("- `{}` [{}]: {}", sk.name, sk.scope, sk.description));
-                if matched.len() >= 4 {
-                    break;
+    // 2. Auto-matched Wiggle skills (Code mode only; Chat mode stays lean unless explicitly invoking skills).
+    if !is_chat_mode {
+        let q_words: Vec<String> = user_trimmed
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+            .filter(|w| w.len() >= 3)
+            .map(ToString::to_string)
+            .collect();
+        if !q_words.is_empty() && !state.skills.is_empty() {
+            let mut matched: Vec<String> = Vec::new();
+            let q_lower = user_trimmed.to_lowercase();
+            for sk in &state.skills {
+                let name_l = sk.name.to_lowercase();
+                let desc_l = sk.description.to_lowercase();
+                if q_lower.contains(&name_l)
+                    || q_words
+                        .iter()
+                        .any(|w| name_l.contains(w) || desc_l.split_whitespace().any(|dw| dw.trim_matches(|c: char| !c.is_alphanumeric()) == w))
+                {
+                    matched.push(format!("- `{}` [{}]: {}", sk.name, sk.scope, sk.description));
+                    if matched.len() >= 4 {
+                        break;
+                    }
                 }
             }
-        }
-        if !matched.is_empty() {
-            sections.push(format!(
-                "<matched_skills>\nRelevant skills (call `wiggle_skill_read` to inspect instructions):\n{}\n</matched_skills>",
-                matched.join("\n")
-            ));
-        }
-    }
-
-    // 3. Persistent hybrid memory hits from ~/.wiggle/memory.db (zero personal hardcoded facts).
-    if let Ok(store) = wiggle_memory::MemoryStore::open(core::engine_env::memory_db_path()) {
-        if let Ok(hits) = store.query_relevant_context(user_trimmed, 4) {
-            let lines: Vec<String> = hits
-                .into_iter()
-                .filter(|h| h.score >= 0.48 || h.entry.pinned)
-                .take(4)
-                .map(|h| format!("- ({}) {}", h.entry.category.as_str(), h.entry.content))
-                .collect();
-            if !lines.is_empty() {
+            if !matched.is_empty() {
                 sections.push(format!(
-                    "<recalled_memory>\n{}\n</recalled_memory>",
-                    lines.join("\n")
+                    "<matched_skills>\nRelevant skills (call `wiggle_skill_read` to inspect instructions):\n{}\n</matched_skills>",
+                    matched.join("\n")
                 ));
             }
         }
     }
 
-    // 4. Compact live workbench awareness (Browser pane / open file / branch).
-    let mut wb_parts: Vec<String> = Vec::new();
-    if !state.branch.trim().is_empty() {
-        wb_parts.push(format!("branch={}", state.branch.trim()));
+    // 3. Persistent hybrid memory hits from ~/.wiggle/memory.db (Code mode only; Chat mode stays lean).
+    if !is_chat_mode {
+        if let Ok(store) = wiggle_memory::MemoryStore::open(core::engine_env::memory_db_path()) {
+            if let Ok(hits) = store.query_relevant_context(user_trimmed, 4) {
+                let lines: Vec<String> = hits
+                    .into_iter()
+                    .filter(|h| h.score >= 0.48 || h.entry.pinned)
+                    .take(4)
+                    .map(|h| format!("- ({}) {}", h.entry.category.as_str(), h.entry.content))
+                    .collect();
+                if !lines.is_empty() {
+                    sections.push(format!(
+                        "<recalled_memory>\n{}\n</recalled_memory>",
+                        lines.join("\n")
+                    ));
+                }
+            }
+        }
     }
-    if !browser_url.trim().is_empty() && browser_url != "about:blank" {
-        wb_parts.push(format!("browser_url={}", browser_url.trim()));
+
+    // 4. Recent inline `!cmd` terminal outputs in Chat mode (for ACP `"chat"` fallback/non-Kilo models).
+    if is_chat_mode && !rt.pending_bash_commands.is_empty() {
+        let mut cmd_parts = Vec::with_capacity(rt.pending_bash_commands.len());
+        for (cmd, out) in &rt.pending_bash_commands {
+            let trimmed_out: String = out.trim().chars().take(4000).collect();
+            cmd_parts.push(format!("$ {cmd}\n{trimmed_out}"));
+        }
+        sections.push(format!(
+            "<user_terminal_commands>\n{}\n</user_terminal_commands>",
+            cmd_parts.join("\n\n")
+        ));
     }
-    if !state.selected_file_path.trim().is_empty() {
-        wb_parts.push(format!("open_file={}", state.selected_file_path.trim()));
-    }
-    if !wb_parts.is_empty() {
-        sections.push(format!("<workbench {} />", wb_parts.join(" ")));
+
+    // 4. Compact live workbench awareness (Code mode only; Chat mode omits heavy repo boilerplate).
+    if !is_chat_mode {
+        let mut wb_parts: Vec<String> = Vec::new();
+        if !state.branch.trim().is_empty() {
+            wb_parts.push(format!("branch={}", state.branch.trim()));
+        }
+        if !browser_url.trim().is_empty() && browser_url != "about:blank" {
+            wb_parts.push(format!("browser_url={}", browser_url.trim()));
+        }
+        if !state.selected_file_path.trim().is_empty() {
+            wb_parts.push(format!("open_file={}", state.selected_file_path.trim()));
+        }
+        if !wb_parts.is_empty() {
+            sections.push(format!("<workbench {} />", wb_parts.join(" ")));
+        }
     }
 
     if sections.is_empty() {
@@ -2350,6 +2964,11 @@ pub(crate) fn perform_redo(app: &Rc<RefCell<App>>, ui: &AppWindow) {
             }
             rt.blocks.append(&mut undone.blocks);
             rt.current_turn_id = rt.current_turn_id.max(turn_id);
+            if let Some(hist) = undone.fast_chat_history.take() {
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    fc.set_history(hist);
+                }
+            }
         }
         state.save_active_local_blocks();
         state.persist_sessions();
@@ -2381,6 +3000,16 @@ fn clear_transcript(app: &Rc<RefCell<App>>, ui: &AppWindow) {
             rt.collapsed_turns.clear();
             rt.block_feedback.clear();
             rt.last_error.clear();
+            rt.pending_bash_commands.clear();
+            if !busy {
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    fc.clear_history();
+                }
+            }
+        }
+        if !busy {
+            state.save_active_local_blocks();
+            state.persist_sessions();
         }
         state.transcript_fingerprint.set(None);
     }
@@ -2548,6 +3177,14 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     if trimmed == "/review" {
         ui.set_composer("".into());
         ui.set_slash_menu_open(false);
+        if app.borrow().code_chat_mode == 1 {
+            show_notice(
+                ui,
+                "/review is available in Code mode — switch to Code mode to review git diffs.",
+                false,
+            );
+            return;
+        }
         ui.invoke_run_review();
         return;
     }
@@ -2571,6 +3208,14 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     if trimmed == "/persistent" || trimmed.starts_with("/persistent ") {
         ui.set_composer("".into());
         ui.set_slash_menu_open(false);
+        if app.borrow().code_chat_mode == 1 {
+            show_notice(
+                ui,
+                "/persistent is available in Code mode — switch to Code mode for autonomous multi-hour runs.",
+                false,
+            );
+            return;
+        }
         let arg = trimmed.strip_prefix("/persistent").unwrap_or("").trim().to_ascii_lowercase();
         match arg.as_str() {
             "pause" => {
@@ -2594,40 +3239,133 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
         return;
     }
     if let Some(shell_cmd) = trimmed.strip_prefix('!') {
-        let cmd = shell_cmd.trim();
-        ui.set_composer("".into());
+        let cmd = shell_cmd.trim().to_string();
         ui.set_slash_menu_open(false);
         if cmd.is_empty() {
+            ui.set_composer("! ".into());
+            ui.set_status("Type a shell command after ! (e.g. !git status)".into());
             return;
         }
-        {
+        ui.set_composer("".into());
+        let inline_job = {
             let mut state = app.borrow_mut();
-            if !state.open_right_tabs.contains(&2) {
-                state.open_right_tabs.push(2);
-            }
-            state.right_tab = 2;
-            state.aux_open = true;
-            ensure_pty_started(&mut state, ui);
-            if let Some(pty) = state.pty_session.as_ref() {
-                if let Err(err) = core::pty::send_line(pty, cmd) {
-                    show_notice(ui, &format!("Shell send failed: {err}"), true);
-                } else {
-                    append_pty_output(&mut state, &format!("\n> {cmd}\n"));
-                    ui.set_status(format!("Sent to shell: {cmd}").into());
+            if state.code_chat_mode == 1 {
+                if state.shell_history.last() != Some(&cmd) {
+                    state.shell_history.push(cmd.clone());
+                    if state.shell_history.len() > 80 {
+                        let extra = state.shell_history.len() - 80;
+                        state.shell_history.drain(0..extra);
+                    }
                 }
+                state.shell_hist_idx = state.shell_history.len();
+                state.work_seq += 1;
+                let sh_id = format!("chat_sh_{}", state.work_seq);
+                let session_key = state.active_key.clone();
+                let tx = state.bg_tx.clone();
+                let pid_slot = state.shell_pid.clone();
+                let shell_cwd = state.shell_cwd.clone();
+                let cwd = {
+                    let rt = state.active_rt_mut();
+                    let tid = rt.current_turn_id.max(1);
+                    let root = if shell_cwd.is_dir() && shell_cwd.starts_with(&rt.cwd) {
+                        shell_cwd
+                    } else {
+                        rt.cwd.clone()
+                    };
+                    push_block_rt(
+                        rt,
+                        TranscriptBlock {
+                            id: sh_id.clone(),
+                            kind: 4,
+                            title: cmd.clone(),
+                            subtitle: "running".to_string(),
+                            file_path: String::new(),
+                            body: String::new(),
+                            expanded: true,
+                            running: true,
+                            failed: false,
+                            diff_added: 0,
+                            diff_removed: 0,
+                            turn_id: tid,
+                        },
+                    );
+                    root
+                };
+                state.save_active_local_blocks();
+                state.persist_sessions();
+                ui.set_status(format!("Running: !{cmd}").into());
+                Some((session_key, sh_id, cmd, tx, cwd, pid_slot))
+            } else {
+                if !state.open_right_tabs.contains(&2) {
+                    state.open_right_tabs.push(2);
+                }
+                state.right_tab = 2;
+                state.aux_open = true;
+                ensure_pty_started(&mut state, ui);
+                if let Some(pty) = state.pty_session.as_ref() {
+                    if let Err(err) = core::pty::send_line(pty, &cmd) {
+                        show_notice(ui, &format!("Shell send failed: {err}"), true);
+                    } else {
+                        append_pty_output(&mut state, &format!("\n> {cmd}\n"));
+                        ui.set_status(format!("Sent to shell: {cmd}").into());
+                    }
+                }
+                None
             }
+        };
+        if let Some((session_key, id, command, tx, root, pid_slot)) = inline_job {
+            std::thread::spawn(move || {
+                let stream_key = session_key.clone();
+                let stream_id = id.clone();
+                let stream_tx = tx.clone();
+                let (ok, output, next_cwd) = core::workspace::run_shell_streaming(
+                    &root,
+                    &command,
+                    pid_slot,
+                    move |line| {
+                        let _ = stream_tx.send(BgTaskEvent::InlineShellChunk {
+                            session_key: stream_key.clone(),
+                            id: stream_id.clone(),
+                            line: line.to_string(),
+                        });
+                    },
+                );
+                let _ = tx.send(BgTaskEvent::InlineShellDone {
+                    session_key,
+                    id,
+                    command,
+                    ok,
+                    output,
+                    next_cwd,
+                });
+            });
         }
         refresh(ui, &app.borrow());
         return;
     }
 
-    let (attachments, diff_comments) = {
+    let (attachments, diff_comments, use_fast_chat, pending_bash_for_fast_chat) = {
         let mut state = app.borrow_mut();
-        let rt = state.active_rt_mut();
-        (
-            std::mem::take(&mut rt.attachments),
-            std::mem::take(&mut rt.diff_comments),
-        )
+        let is_chat_mode = state.code_chat_mode == 1;
+        let active_chat_model = state.effective_chat_model().to_string();
+        let is_pers_mode = state.active_rt().ui_mode == "persistent";
+        let (atts, dcs) = {
+            let rt = state.active_rt_mut();
+            (
+                std::mem::take(&mut rt.attachments),
+                std::mem::take(&mut rt.diff_comments),
+            )
+        };
+        let use_fc = is_chat_mode
+            && !is_pers_mode
+            && !chat_prompt_needs_acp_mcp(&trimmed, &dcs)
+            && engine::fast_chat::is_kilo_free_model(&active_chat_model);
+        let bash = if use_fc {
+            std::mem::take(&mut state.active_rt_mut().pending_bash_commands)
+        } else {
+            Vec::new()
+        };
+        (atts, dcs, use_fc, bash)
     };
     let mut sub_parts: Vec<String> = attachments
         .iter()
@@ -2644,6 +3382,9 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     };
     {
         let mut state = app.borrow_mut();
+        if !use_fast_chat {
+            state.active_rt_mut().pending_bash_commands.clear();
+        }
         let max_hours = state.settings.persistent_max_hours;
         let active_key = state.active_key.clone();
         let is_pers_mode = state.active_rt().ui_mode == "persistent";
@@ -2685,16 +3426,41 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
         state.prompt_hist_idx = state.prompt_history.len();
         state.work_seq += 1;
         let user_id = format!("u_{}", state.work_seq);
-        let model = engine_model(&state.settings);
+        let is_chat_mode = state.code_chat_mode == 1;
+        let active_chat_model = state.effective_chat_model().to_string();
+        let active_chat_effort = state.effective_chat_effort().to_string();
+        let approval_mode = state.settings.approval_mode.clone();
+        let known_models = state.kilo_free_models.clone();
+        let active_key = state.active_key.clone();
+        state.set_session_workspace_mode(&active_key, is_chat_mode);
+        let saved_fc_history = state
+            .store
+            .sessions
+            .iter()
+            .find(|s| s.id == active_key)
+            .map(|s| s.fast_chat_history.clone())
+            .unwrap_or_default();
+        let model = if is_chat_mode && !engine::fast_chat::is_kilo_free_model(&active_chat_model) {
+            Some(active_chat_model.clone())
+        } else if is_chat_mode {
+            Some("opencode/deepseek-v4.1-flash-free".to_string())
+        } else {
+            engine_model(&state.settings)
+        };
+        let acp_supports_steering = state.active_rt().acp_supports_steering;
         {
             let rt = state.active_rt_mut();
             rt.last_error.clear();
             rt.last_user_prompt = trimmed.clone();
             rt.session_stopped_banner = false;
+            rt.cancel_requested = false;
+            rt.promoting_queued_turn = false;
             rt.current_turn_id += 1;
             let tid = rt.current_turn_id;
             let ws = rt.cwd.clone();
-            rt.snapshots.record_turn_start(&ws, tid);
+            if !use_fast_chat {
+                rt.snapshots.record_turn_start(&ws, tid);
+            }
             push_block_rt(
                 rt,
                 TranscriptBlock {
@@ -2712,20 +3478,69 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
                     turn_id: tid,
                 },
             );
-            if rt.engine.is_none() {
-                let init = if rt.is_remote_bound {
-                    engine::worker::InitialSession::Load {
-                        session_id: rt.session_key.clone(),
-                        workspace: ws,
-                        model,
+            if use_fast_chat {
+                ensure_fast_chat_handle(
+                    rt,
+                    &active_chat_model,
+                    &active_chat_effort,
+                    &approval_mode,
+                    &known_models,
+                    &saved_fc_history,
+                );
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    for (cmd, out) in &pending_bash_for_fast_chat {
+                        fc.inject_bash_context(cmd, out);
                     }
-                } else {
-                    engine::worker::InitialSession::New {
-                        workspace: ws,
-                        model,
+                }
+                rt.ui_mode = "chat".to_string();
+                rt.supports_steering = false;
+                rt.config.current_model = active_chat_model.clone();
+                rt.config.current_effort = active_chat_effort.clone();
+                rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+            } else {
+                rt.supports_steering = acp_supports_steering;
+                if rt.engine.is_none() {
+                    let init = if rt.is_remote_bound {
+                        engine::worker::InitialSession::Load {
+                            session_id: rt.session_key.clone(),
+                            workspace: ws,
+                            model,
+                        }
+                    } else {
+                        engine::worker::InitialSession::New {
+                            workspace: ws,
+                            model,
+                        }
+                    };
+                    let worker = engine::worker::EngineWorker::start_with(init);
+                    if is_chat_mode {
+                        worker.set_config("mode", "chat");
+                        if !active_chat_effort.is_empty() {
+                            worker.set_config("effort", active_chat_effort);
+                        }
                     }
-                };
-                rt.engine = Some(engine::worker::EngineWorker::start_with(init));
+                    rt.engine = Some(worker);
+                } else if is_chat_mode {
+                    if let Some(engine) = rt.engine.as_ref() {
+                        if rt.config.current_mode != "chat" {
+                            engine.set_config("mode", "chat");
+                        }
+                        if let Some(m) = model.as_deref() {
+                            if rt.config.current_model != m {
+                                engine.set_config("model", m);
+                                rt.config.current_model = m.to_string();
+                            }
+                        }
+                        if !active_chat_effort.is_empty()
+                            && rt.config.current_effort != active_chat_effort
+                        {
+                            engine.set_config("effort", active_chat_effort);
+                        }
+                    }
+                }
+                if is_chat_mode {
+                    rt.ui_mode = "chat".to_string();
+                }
             }
         }
         let active_idx = state.active;
@@ -2761,8 +3576,18 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
                     turn_id: tid,
                 },
             );
-            if let Some(engine) = rt.engine.as_ref() {
-                engine.prompt(engine_prompt, attachments);
+            if use_fast_chat {
+                rt.active_turn_is_fast_chat = true;
+                rt.pending_fast_chat_fallback = Some((engine_prompt.clone(), attachments.clone()));
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    fc.prompt(engine_prompt, attachments);
+                }
+            } else {
+                rt.active_turn_is_fast_chat = false;
+                rt.pending_fast_chat_fallback = None;
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.prompt(engine_prompt, attachments);
+                }
             }
             ui.set_status("Working…".into());
             ui.set_elapsed_label("Working · 0s".into());
@@ -2844,28 +3669,279 @@ fn dispatch_compaction_on_rt(
     true
 }
 
+fn compact_fast_chat_on_rt(
+    rt: &mut SessionRuntime,
+    work_seq: &mut u64,
+    chat_model: &str,
+    chat_effort: &str,
+    approval_mode: &str,
+    known_models: &[engine::fast_chat::KiloFreeModel],
+    saved_history: &[engine::fast_chat::SavedChatMessage],
+    automatic: bool,
+    auto_compact_threshold: i64,
+) -> Option<bool> {
+    if rt.fast_chat.is_none() && saved_history.is_empty() {
+        return None;
+    }
+    ensure_fast_chat_handle(
+        rt,
+        chat_model,
+        chat_effort,
+        approval_mode,
+        known_models,
+        saved_history,
+    );
+    let compacted = rt.fast_chat.as_ref().is_some_and(|fc| fc.compact_history());
+    if !compacted {
+        return Some(false);
+    }
+    *work_seq += 1;
+    let cmp_id = format!("cmp_{}", *work_seq);
+    let tid = rt.current_turn_id;
+    let kept = rt.fast_chat.as_ref().map(|fc| fc.history_len()).unwrap_or(0);
+    push_block_rt(
+        rt,
+        TranscriptBlock {
+            id: cmp_id,
+            kind: 6,
+            title: if automatic {
+                format!(
+                    "Auto-compacted context (≥{}% threshold)",
+                    auto_compact_threshold
+                )
+            } else {
+                "Compacted context".to_string()
+            },
+            subtitle: "compact".to_string(),
+            file_path: String::new(),
+            body: format!("Pruned earlier turns cleanly ({kept} messages active in Fast Chat history)."),
+            expanded: false,
+            running: false,
+            failed: false,
+            diff_added: 0,
+            diff_removed: 0,
+            turn_id: tid,
+        },
+    );
+    rt.compacted_since_turn = tid;
+    rt.compacted_block_offset = rt.blocks.len();
+    let cap = engine::fast_chat::context_window_for_model(chat_model, known_models).max(32_000);
+    rt.context_window_tokens = cap as u64;
+    if let Some(fc) = rt.fast_chat.as_ref() {
+        let est_chars: usize = fc.export_history().iter().map(|m| m.content.len() + 16).sum();
+        rt.last_turn_tokens = ((est_chars / 4).max(512).min(cap / 2)) as u64;
+    }
+    Some(true)
+}
+
 fn start_compaction_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, automatic: bool) {
-    let started = {
+    enum CompactOutcome {
+        FastCompacted,
+        FastAlreadyCompact,
+        AcpStarted,
+        Blocked,
+    }
+    let outcome = {
         let mut state = app.borrow_mut();
-        if state.active_rt().engine.is_none() {
-            show_notice(ui, "Engine is not running — restart the engine or check your installation.", true);
-            return;
-        }
         if state.active_rt().turns.active {
             show_notice(ui, "Wait for active turn to finish before manual compaction.", false);
             return;
         }
-        let thresh = state.settings.auto_compact_threshold;
-        let mut seq = state.work_seq;
-        let ok = dispatch_compaction_on_rt(state.active_rt_mut(), &mut seq, thresh, automatic);
-        state.work_seq = seq;
-        ok
+        let active_key = state.active_key.clone();
+        if state.session_uses_fast_chat(&active_key) {
+            let chat_model = state.effective_chat_model().to_string();
+            let chat_effort = state.effective_chat_effort().to_string();
+            let approval_mode = state.settings.approval_mode.clone();
+            let known_models = state.kilo_free_models.clone();
+            let thresh = state.settings.auto_compact_threshold;
+            let saved_history = state
+                .store
+                .sessions
+                .iter()
+                .find(|s| s.id == active_key)
+                .map(|s| s.fast_chat_history.clone())
+                .unwrap_or_default();
+            let mut seq = state.work_seq;
+            let res = compact_fast_chat_on_rt(
+                state.active_rt_mut(),
+                &mut seq,
+                &chat_model,
+                &chat_effort,
+                &approval_mode,
+                &known_models,
+                &saved_history,
+                automatic,
+                thresh,
+            );
+            state.work_seq = seq;
+            match res {
+                Some(true) => {
+                    state.save_active_local_blocks();
+                    state.persist_sessions();
+                    CompactOutcome::FastCompacted
+                }
+                Some(false) | None => CompactOutcome::FastAlreadyCompact,
+            }
+        } else {
+            if state.active_rt().engine.is_none() {
+                show_notice(ui, "Engine is not running — restart the engine or check your installation.", true);
+                return;
+            }
+            let thresh = state.settings.auto_compact_threshold;
+            let mut seq = state.work_seq;
+            let ok = dispatch_compaction_on_rt(state.active_rt_mut(), &mut seq, thresh, automatic);
+            state.work_seq = seq;
+            if ok {
+                CompactOutcome::AcpStarted
+            } else {
+                CompactOutcome::Blocked
+            }
+        }
     };
-    if started {
-        ui.set_status("Compacting context…".into());
-        ui.set_elapsed_label("Compacting · 0s".into());
-        refresh(ui, &app.borrow());
+    match outcome {
+        CompactOutcome::FastCompacted => {
+            ui.set_status("Context compacted".into());
+            show_notice(ui, "Compacted Fast Chat history to free context space.", false);
+            refresh(ui, &app.borrow());
+        }
+        CompactOutcome::FastAlreadyCompact => {
+            show_notice(ui, "Conversation is already compact — nothing to summarize.", false);
+        }
+        CompactOutcome::AcpStarted => {
+            ui.set_status("Compacting context…".into());
+            ui.set_elapsed_label("Compacting · 0s".into());
+            refresh(ui, &app.borrow());
+        }
+        CompactOutcome::Blocked => {}
     }
+}
+
+pub(crate) fn dispatch_next_queued_turn(
+    state: &mut App,
+    key: &str,
+    ui_opt: Option<&AppWindow>,
+) -> bool {
+    let is_chat_mode = state.session_uses_chat_mode(key);
+    let chat_model = state.effective_chat_model().to_string();
+    let chat_effort = state.effective_chat_effort().to_string();
+    let approval_mode = state.settings.approval_mode.clone();
+    let known_models = state.kilo_free_models.clone();
+    let saved_fc_history = state
+        .store
+        .sessions
+        .iter()
+        .find(|s| s.id == key)
+        .map(|s| s.fast_chat_history.clone())
+        .unwrap_or_default();
+    let fallback_acp_model = if is_chat_mode && !engine::fast_chat::is_kilo_free_model(&chat_model) {
+        Some(chat_model.clone())
+    } else if is_chat_mode {
+        Some("opencode/deepseek-v4.1-flash-free".to_string())
+    } else {
+        engine_model(&state.settings)
+    };
+    let mut seq = state.work_seq;
+    let mut started = false;
+    let mut engine_missing = false;
+    let is_active = state.active_key == key;
+    if let Some(rt) = state.runtime_mut(key) {
+        if let Some((next_prompt, next_att)) = rt.turns.finished() {
+            seq += 1;
+            rt.current_turn_id += 1;
+            rt.cancel_requested = false;
+            rt.promoting_queued_turn = false;
+            let tid = rt.current_turn_id;
+            let work_id = format!("work_{seq}");
+            rt.active_working_id = Some(work_id.clone());
+            rt.turn_started_at = Some(Instant::now());
+            push_block_rt(
+                rt,
+                TranscriptBlock {
+                    id: work_id,
+                    kind: 1,
+                    title: "Working for 0s".to_string(),
+                    subtitle: String::new(),
+                    file_path: String::new(),
+                    body: String::new(),
+                    expanded: true,
+                    running: true,
+                    failed: false,
+                    diff_added: 0,
+                    diff_removed: 0,
+                    turn_id: tid,
+                },
+            );
+            let next_use_fast_chat = is_chat_mode
+                && rt.ui_mode != "persistent"
+                && !chat_prompt_needs_acp_mcp(&next_prompt, &[])
+                && engine::fast_chat::is_kilo_free_model(&chat_model);
+            if next_use_fast_chat {
+                ensure_fast_chat_handle(
+                    rt,
+                    &chat_model,
+                    &chat_effort,
+                    &approval_mode,
+                    &known_models,
+                    &saved_fc_history,
+                );
+                rt.ui_mode = "chat".to_string();
+                rt.supports_steering = false;
+                rt.config.current_model = chat_model;
+                rt.config.current_effort = chat_effort;
+                rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+                rt.active_turn_is_fast_chat = true;
+                rt.pending_fast_chat_fallback = Some((next_prompt.clone(), next_att.clone()));
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    fc.prompt(next_prompt, next_att);
+                    started = true;
+                } else {
+                    rt.turns.failed();
+                    engine_missing = true;
+                }
+            } else {
+                rt.active_turn_is_fast_chat = false;
+                rt.pending_fast_chat_fallback = None;
+                rt.supports_steering = rt.acp_supports_steering;
+                if rt.engine.is_none() {
+                    let ws = rt.cwd.clone();
+                    let init = if rt.is_remote_bound {
+                        engine::worker::InitialSession::Load {
+                            session_id: rt.session_key.clone(),
+                            workspace: ws,
+                            model: fallback_acp_model,
+                        }
+                    } else {
+                        engine::worker::InitialSession::New {
+                            workspace: ws,
+                            model: fallback_acp_model,
+                        }
+                    };
+                    let worker = engine::worker::EngineWorker::start_with(init);
+                    if is_chat_mode {
+                        worker.set_config("mode", "chat");
+                    }
+                    rt.engine = Some(worker);
+                }
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.prompt(next_prompt, next_att);
+                    started = true;
+                } else {
+                    rt.turns.failed();
+                    engine_missing = true;
+                }
+            }
+        }
+    }
+    state.work_seq = seq;
+    if let Some(ui) = ui_opt.filter(|_| is_active) {
+        if started {
+            ui.set_status("Working…".into());
+            ui.set_elapsed_label("Working · 0s".into());
+        } else if engine_missing {
+            ui.set_status("Engine error".into());
+        }
+    }
+    started
 }
 
 fn answer_permission(app: &Rc<RefCell<App>>, ui: &AppWindow, choice: PermissionChoice) {
@@ -2877,8 +3953,16 @@ fn answer_permission(app: &Rc<RefCell<App>>, ui: &AppWindow, choice: PermissionC
         let Some(pending) = rt.permissions.pop_front() else {
             return;
         };
-        if let Some(engine) = rt.engine.as_ref() {
-            engine.answer_permission(pending.request_id, choice);
+        if let Some(fc) = rt
+            .fast_chat
+            .as_ref()
+            .filter(|fc| fc.owns_permission_request(pending.request_id))
+        {
+            fc.answer_permission(pending.request_id, choice);
+        } else if pending.request_id < 1_000_000 {
+            if let Some(engine) = rt.engine.as_ref() {
+                engine.answer_permission(pending.request_id, choice);
+            }
         }
         let label = match choice {
             PermissionChoice::AllowOnce => "Allowed once",
@@ -3001,14 +4085,43 @@ fn open_new_session_in(
         .map(|s| s.id.clone())
         .unwrap_or_default();
     state.active_key = sid.clone();
+    let is_chat_mode = state.code_chat_mode == 1;
+    state.set_session_workspace_mode(&sid, is_chat_mode);
     let mut rt = SessionRuntime::new(sid.clone(), folder.clone(), false);
-    let model = engine_model(&state.settings);
-    rt.engine = Some(engine::worker::EngineWorker::start_with(
-        engine::worker::InitialSession::New {
-            workspace: folder.clone(),
-            model,
-        },
-    ));
+    if is_chat_mode {
+        let chat_model = state.effective_chat_model().to_string();
+        let chat_effort = state.effective_chat_effort().to_string();
+        state.chat_model = chat_model.clone();
+        state.chat_effort = chat_effort.clone();
+        rt.ui_mode = "chat".to_string();
+        rt.config.models = state.cached_acp_models.clone();
+        rt.config.current_model = chat_model.clone();
+        rt.config.current_effort = chat_effort.clone();
+        if engine::fast_chat::is_kilo_free_model(&chat_model) {
+            rt.supports_steering = false;
+            rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+        } else {
+            let worker = engine::worker::EngineWorker::start_with(
+                engine::worker::InitialSession::New {
+                    workspace: folder.clone(),
+                    model: Some(chat_model),
+                },
+            );
+            worker.set_config("mode", "chat");
+            if !chat_effort.is_empty() {
+                worker.set_config("effort", chat_effort);
+            }
+            rt.engine = Some(worker);
+        }
+    } else {
+        let model = engine_model(&state.settings);
+        rt.engine = Some(engine::worker::EngineWorker::start_with(
+            engine::worker::InitialSession::New {
+                workspace: folder.clone(),
+                model,
+            },
+        ));
+    }
     state.runtimes.insert(sid.clone(), rt);
     state.ensure_tab_open(&sid);
     state.record_history(&sid);
@@ -3027,16 +4140,21 @@ fn switch_to_session(state: &mut App, ui: &AppWindow, idx: usize, record_nav: bo
     state.save_active_local_blocks();
     state.persist_sessions();
     state.active = idx;
-    let sid = state.store.sessions[idx].id.clone();
+    let sess_snapshot = state.store.sessions[idx].clone();
+    let sid = sess_snapshot.id.clone();
     state.active_key = sid.clone();
     state.unread_sessions.remove(&sid);
-    let is_oc = state.store.sessions[idx].is_opencode;
-    let cwd_str = state.store.sessions[idx].cwd.clone();
+    let is_oc = sess_snapshot.is_opencode;
+    let cwd_str = sess_snapshot.cwd.clone();
     let ws = if !cwd_str.is_empty() && PathBuf::from(&cwd_str).is_dir() {
         PathBuf::from(cwd_str)
     } else {
         state.settings.workspace()
     };
+
+    if let Some(target_chat) = sess_snapshot.resolved_workspace_mode() {
+        set_code_chat_mode(state, ui, if target_chat { 1 } else { 0 }, false);
+    }
 
     state.ensure_tab_open(&sid);
     if record_nav {
@@ -3046,48 +4164,42 @@ fn switch_to_session(state: &mut App, ui: &AppWindow, idx: usize, record_nav: bo
     state.transcript_fingerprint.set(None);
     activate_workspace_views_only(state, ui, ws.clone());
 
-    let needs_worker = state
-        .runtime(&sid)
-        .is_some_and(|rt| rt.engine.is_none());
+    let is_chat_mode = state.code_chat_mode == 1;
+    let chat_model = state.effective_chat_model().to_string();
+    let chat_effort = state.effective_chat_effort().to_string();
+    let approval_mode = state.settings.approval_mode.clone();
+    let known_models = state.kilo_free_models.clone();
+    let code_ui_mode = state.code_ui_mode.clone();
+    let is_kilo_chat = is_chat_mode && engine::fast_chat::is_kilo_free_model(&chat_model);
+    let prefer_fast_chat = is_kilo_chat
+        && (!is_oc
+            || sess_snapshot.workspace_mode.eq_ignore_ascii_case("chat")
+            || !sess_snapshot.fast_chat_history.is_empty());
+
     let status_text: String;
-    if needs_worker {
-        let model = engine_model(&state.settings);
-        if is_oc {
-            let mut has_cached = false;
-            if let Some(rt) = state.runtime_mut(&sid) {
-                has_cached = !rt.blocks.is_empty();
-                rt.replaying = true;
-                rt.replay_clear_pending = has_cached;
-                if !has_cached {
-                    rt.blocks.clear();
-                    rt.compacted_block_offset = 0;
-                    rt.current_turn_id = 0;
-                }
-                rt.engine = Some(engine::worker::EngineWorker::start_with(
-                    engine::worker::InitialSession::Load {
-                        session_id: sid.clone(),
-                        workspace: ws.clone(),
-                        model,
-                    },
-                ));
+    if prefer_fast_chat {
+        let cached = state.cached_acp_models.clone();
+        let saved_history = sess_snapshot.fast_chat_history.clone();
+        if let Some(rt) = state.runtime_mut(&sid) {
+            rt.ui_mode = "chat".to_string();
+            rt.supports_steering = false;
+            if rt.config.models.is_empty() {
+                rt.config.models = cached;
             }
-            status_text = if has_cached {
-                "Ready".to_string()
-            } else {
-                "Loading session…".to_string()
-            };
-        } else {
-            if let Some(rt) = state.runtime_mut(&sid) {
-                rt.engine = Some(engine::worker::EngineWorker::start_with(
-                    engine::worker::InitialSession::New {
-                        workspace: ws.clone(),
-                        model,
-                    },
-                ));
+            rt.config.current_model = chat_model.clone();
+            rt.config.current_effort = chat_effort.clone();
+            rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+            if rt.fast_chat.is_some() || !saved_history.is_empty() {
+                ensure_fast_chat_handle(
+                    rt,
+                    &chat_model,
+                    &chat_effort,
+                    &approval_mode,
+                    &known_models,
+                    &saved_history,
+                );
             }
-            status_text = "Local chat ready".to_string();
         }
-    } else {
         let rt = state.active_rt();
         status_text = if rt.compacting_turn {
             "Compacting context…".to_string()
@@ -3098,8 +4210,137 @@ fn switch_to_session(state: &mut App, ui: &AppWindow, idx: usize, record_nav: bo
         } else if !rt.last_error.is_empty() {
             "Engine error".to_string()
         } else {
-            "Ready".to_string()
+            "Fast Chat ready".to_string()
         };
+    } else {
+        let needs_worker = state
+            .runtime(&sid)
+            .is_some_and(|rt| rt.engine.is_none());
+        if needs_worker {
+            let model = if is_chat_mode && !engine::fast_chat::is_kilo_free_model(&chat_model) {
+                Some(chat_model.clone())
+            } else {
+                engine_model(&state.settings)
+            };
+            if is_oc {
+                let mut has_cached = false;
+                if let Some(rt) = state.runtime_mut(&sid) {
+                    has_cached = !rt.blocks.is_empty();
+                    rt.replaying = true;
+                    rt.replay_clear_pending = has_cached;
+                    if !has_cached {
+                        rt.blocks.clear();
+                        rt.compacted_block_offset = 0;
+                        rt.current_turn_id = 0;
+                    }
+                    let worker = engine::worker::EngineWorker::start_with(
+                        engine::worker::InitialSession::Load {
+                            session_id: sid.clone(),
+                            workspace: ws.clone(),
+                            model: model.clone(),
+                        },
+                    );
+                    if is_chat_mode {
+                        worker.set_config("mode", "chat");
+                        if !chat_effort.is_empty() {
+                            worker.set_config("effort", chat_effort.clone());
+                        }
+                        rt.ui_mode = "chat".to_string();
+                        if let Some(m) = model {
+                            rt.config.current_model = m;
+                        }
+                    }
+                    rt.engine = Some(worker);
+                    rt.supports_steering = rt.acp_supports_steering;
+                }
+                status_text = if has_cached {
+                    "Ready".to_string()
+                } else {
+                    "Loading session…".to_string()
+                };
+            } else {
+                if let Some(rt) = state.runtime_mut(&sid) {
+                    let worker = engine::worker::EngineWorker::start_with(
+                        engine::worker::InitialSession::New {
+                            workspace: ws.clone(),
+                            model: model.clone(),
+                        },
+                    );
+                    if is_chat_mode {
+                        worker.set_config("mode", "chat");
+                        if !chat_effort.is_empty() {
+                            worker.set_config("effort", chat_effort.clone());
+                        }
+                        rt.ui_mode = "chat".to_string();
+                        if let Some(m) = model {
+                            rt.config.current_model = m;
+                        }
+                    }
+                    rt.engine = Some(worker);
+                    rt.supports_steering = rt.acp_supports_steering;
+                }
+                status_text = "Local chat ready".to_string();
+            }
+        } else {
+            let code_model = state.code_model.clone();
+            let code_effort = state.code_effort.clone();
+            if let Some(rt) = state.runtime_mut(&sid) {
+                rt.supports_steering = rt.acp_supports_steering;
+                if is_chat_mode {
+                    if rt.ui_mode != "chat" {
+                        rt.ui_mode = "chat".to_string();
+                    }
+                    if let Some(engine) = rt.engine.as_ref() {
+                        if rt.config.current_mode != "chat" {
+                            engine.set_config("mode", "chat");
+                        }
+                        if !engine::fast_chat::is_kilo_free_model(&chat_model)
+                            && rt.config.current_model != chat_model
+                        {
+                            engine.set_config("model", chat_model.clone());
+                            rt.config.current_model = chat_model;
+                        }
+                        if !chat_effort.is_empty() && rt.config.current_effort != chat_effort {
+                            engine.set_config("effort", chat_effort.clone());
+                            rt.config.current_effort = chat_effort;
+                        }
+                    }
+                } else if !is_chat_mode && rt.ui_mode == "chat" {
+                    let target_mode = if code_ui_mode.is_empty() || code_ui_mode == "chat" {
+                        "build".to_string()
+                    } else {
+                        code_ui_mode.clone()
+                    };
+                    let eng_mode = if target_mode == "persistent" {
+                        "build".to_string()
+                    } else {
+                        target_mode.clone()
+                    };
+                    rt.ui_mode = target_mode;
+                    if let Some(engine) = rt.engine.as_ref() {
+                        engine.set_config("mode", eng_mode);
+                        if !code_model.is_empty() {
+                            engine.set_config("model", code_model);
+                        }
+                        if !code_effort.is_empty() {
+                            engine.set_config("effort", code_effort);
+                        }
+                    }
+                }
+            }
+            let rt = state.active_rt();
+            status_text = if rt.compacting_turn {
+                "Compacting context…".to_string()
+            } else if !rt.permissions.is_empty() {
+                "Waiting for approval".to_string()
+            } else if rt.turns.active {
+                "Working…".to_string()
+            } else if !rt.last_error.is_empty() {
+                "Engine error".to_string()
+            } else {
+                "Ready".to_string()
+            };
+        }
     }
 
     sync_config_to_ui(ui, state);
@@ -3444,6 +4685,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .position(|s| {
             !s.archived
                 && s.messages.is_empty()
+                && s.fast_chat_history.is_empty()
                 && (!s.is_opencode || s.name.trim() == "New chat")
         })
     {
@@ -3460,6 +4702,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial_key.clone(),
         SessionRuntime::new(initial_key.clone(), initial_ws.clone(), false),
     );
+
+    let initial_code_model = settings.model.clone();
+    let initial_code_effort = settings.effort.clone();
+    let initial_chat_model = if settings.chat_model.trim().is_empty() {
+        engine::fast_chat::KILO_DEFAULT_MODEL.to_string()
+    } else {
+        settings.chat_model.clone()
+    };
+    let initial_chat_effort = if settings.chat_effort.trim().is_empty() {
+        "minimal".to_string()
+    } else {
+        settings.chat_effort.clone()
+    };
 
     let app = Rc::new(RefCell::new(App {
         settings,
@@ -3500,6 +4755,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         right_tab: 6,
         open_right_tabs: vec![6],
         aux_open: true,
+        code_chat_mode: 0,
+        code_aux_open: true,
+        code_ui_mode: "build".to_string(),
+        code_model: initial_code_model,
+        code_effort: initial_code_effort,
+        chat_model: initial_chat_model,
+        chat_effort: initial_chat_effort,
+        kilo_free_models: engine::fast_chat::verified_kilo_free_models(),
+        cached_acp_models: Vec::new(),
         is_dictating: false,
         bg_tx,
         bg_rx,
@@ -3569,6 +4833,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sync_static_lists(&ui, &state);
         spawn_changes_refresh(state.bg_tx.clone(), state.settings.workspace());
         spawn_env_info_refresh(state.bg_tx.clone(), state.settings.workspace());
+        spawn_kilo_models_refresh(state.bg_tx.clone());
             ui.set_shell_cwd(state.shell_cwd.display().to_string().into());
             ui.set_shell_running(false);
             ui.set_status("Starting Engine…".into());
@@ -3631,7 +4896,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let event_loop = tao::event_loop::EventLoopBuilder::<UserEvent>::with_user_event().build();
     let window = tao::window::WindowBuilder::new()
-        .with_title("Tervixa Wiggle")
+        .with_title("wigglecode")
         .with_decorations(false)
         .with_inner_size(tao::dpi::LogicalSize::new(1360.0, 860.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(920.0, 620.0))
@@ -3915,6 +5180,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ))));
                             }
                         }
+                        BgTaskEvent::MentionMatches {
+                            generation,
+                            root,
+                            files,
+                        } => {
+                            let state = app.borrow();
+                            if generation == MENTION_SEARCH_GEN.load(Ordering::SeqCst)
+                                && root == state.settings.workspace()
+                            {
+                                let rows: Vec<crate::OptionItem> = files
+                                    .into_iter()
+                                    .map(|f| crate::OptionItem {
+                                        value: f.clone().into(),
+                                        label: f.into(),
+                                        description: "".into(),
+                                        selected: false,
+                                    })
+                                    .collect();
+                                ui.set_mention_files(ModelRc::new(VecModel::from(rows)));
+                                ui.set_mention_menu_open(true);
+                            }
+                        }
+                        BgTaskEvent::InlineShellChunk {
+                            session_key,
+                            id,
+                            line,
+                        } => {
+                            let mut state = app.borrow_mut();
+                            if let Some(rt) = state.runtime_mut(&session_key) {
+                                if let Some(b) = rt.blocks.iter_mut().find(|b| b.id == id && b.kind == 4) {
+                                    if !b.body.is_empty() {
+                                        b.body.push('\n');
+                                    }
+                                    b.body.push_str(&line);
+                                }
+                            }
+                        }
+                        BgTaskEvent::InlineShellDone {
+                            session_key,
+                            id,
+                            command,
+                            ok,
+                            output,
+                            next_cwd,
+                        } => {
+                            let mut state = app.borrow_mut();
+                            let is_active = session_key == state.active_key;
+                            if let Some(next) = next_cwd {
+                                if next.is_dir() && is_active {
+                                    state.shell_cwd = next.clone();
+                                    ui.set_shell_cwd(next.display().to_string().into());
+                                }
+                            }
+                            let clipped: String = if output.trim().is_empty() {
+                                if ok {
+                                    "(no output)".to_string()
+                                } else {
+                                    "Command failed".to_string()
+                                }
+                            } else if output.lines().count() > 24 {
+                                let head: Vec<&str> = output.lines().take(24).collect();
+                                format!("{}\n… (output truncated)", head.join("\n"))
+                            } else {
+                                output.clone()
+                            };
+                            if let Some(rt) = state.runtime_mut(&session_key) {
+                                if let Some(b) = rt.blocks.iter_mut().find(|b| b.id == id && b.kind == 4) {
+                                    b.running = false;
+                                    b.failed = !ok;
+                                    b.subtitle = if ok {
+                                        "done".to_string()
+                                    } else {
+                                        "failed".to_string()
+                                    };
+                                    b.body = clipped;
+                                }
+                                if let Some(fc) = rt.fast_chat.as_ref().filter(|fc| fc.is_alive()) {
+                                    fc.inject_bash_context(&command, &output);
+                                } else {
+                                    if rt.pending_bash_commands.len() >= 8 {
+                                        rt.pending_bash_commands.remove(0);
+                                    }
+                                    rt.pending_bash_commands.push((command, output));
+                                }
+                            }
+                            state.save_local_blocks_for(&session_key);
+                            state.persist_sessions();
+                            if is_active {
+                                ui.set_status(
+                                    if ok { "Command finished" } else { "Command failed" }.into(),
+                                );
+                            }
+                        }
                         BgTaskEvent::DictationDone(res) => {
                             let mut state = app.borrow_mut();
                             state.is_dictating = false;
@@ -3956,6 +5314,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ui.set_npx_available(npx_available);
                             sync_env_lists_to_ui(&ui, &state);
                         }
+                        BgTaskEvent::KiloModelsLoaded(models) => {
+                            let mut state = app.borrow_mut();
+                            if !models.is_empty() {
+                                state.kilo_free_models = models.clone();
+                                for rt in state.runtimes.values() {
+                                    if let Some(fc) = rt.fast_chat.as_ref() {
+                                        fc.set_known_models(models.clone());
+                                    }
+                                }
+                                if state.code_chat_mode == 1 {
+                                    sync_config_to_ui(&ui, &state);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -3990,22 +5362,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // 3. Drain OpenCode ACP engine events from all live parallel workers
-                let drained: Vec<(String, Vec<EngineEvent>)> = {
+                // 3. Drain OpenCode ACP + Kilo Fast Chat engine events from all live parallel workers
+                let drained: Vec<(String, bool, Vec<EngineEvent>)> = {
                     let state = app.borrow();
-                    state
-                        .runtimes
-                        .iter()
-                        .filter_map(|(key, rt)| {
-                            let engine = rt.engine.as_ref()?;
-                            let evs = engine.drain();
-                            if evs.is_empty() {
-                                None
-                            } else {
-                                Some((key.clone(), evs))
+                    let mut list = Vec::new();
+                    for (key, rt) in &state.runtimes {
+                        if let Some(e) = rt.engine.as_ref() {
+                            let evs = e.drain();
+                            if !evs.is_empty() {
+                                list.push((key.clone(), false, evs));
                             }
-                        })
-                        .collect()
+                        }
+                        if let Some(fc) = rt.fast_chat.as_ref() {
+                            let evs = fc.drain();
+                            if !evs.is_empty() {
+                                list.push((key.clone(), true, evs));
+                            }
+                        }
+                    }
+                    list
                 };
                 if drained.is_empty() {
                     let mut pers_changed = false;
@@ -4043,7 +5418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 {
                     let mut state = app.borrow_mut();
-                    for (worker_key, events) in drained {
+                    for (worker_key, from_fast_chat, events) in drained {
                         let mut current_key = worker_key;
                         for event in events {
                             let is_active = current_key == state.active_key;
@@ -4060,13 +5435,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         agent.as_str()
                                     };
                                     let info = format!("{display_agent} {version} · ACP");
+                                    let uses_fc = state.session_uses_fast_chat(&current_key);
+                                    let mut rt_busy = false;
                                     if let Some(rt) = state.runtime_mut(&current_key) {
-                                        rt.supports_steering = supports_steering;
-                                        rt.engine_info_label = info.clone();
+                                        rt.acp_supports_steering = supports_steering;
+                                        rt_busy = rt.turns.active || !rt.permissions.is_empty();
+                                        if !uses_fc {
+                                            rt.supports_steering = supports_steering;
+                                            rt.engine_info_label = info.clone();
+                                        } else {
+                                            rt.supports_steering = false;
+                                            rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+                                        }
                                     }
-                                    if is_active {
+                                    if is_active && !uses_fc {
                                         ui.set_engine_info(info.into());
-                                        status = Some(format!("{display_agent} {version} · ready"));
+                                        if !rt_busy {
+                                            status = Some(format!("{display_agent} {version} · ready"));
+                                        }
                                     }
                                 }
                                 EngineEvent::SessionReady {
@@ -4076,14 +5462,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } => {
                                     state.boot_engine_ready = true;
                                     let effort_pref = state.settings.effort.trim().to_string();
+                                    let is_chat_mode = state.session_uses_chat_mode(&current_key);
+                                    let uses_fc = state.session_uses_fast_chat(&current_key);
+                                    let chat_model = state.effective_chat_model().to_string();
+                                    let chat_effort = state.effective_chat_effort().to_string();
                                     let rt_cwd = state
                                         .runtime(&current_key)
                                         .map(|rt| rt.cwd.display().to_string())
                                         .unwrap_or_else(|| state.settings.workspace().display().to_string());
                                     let mut probed_seed: Option<(String, Vec<ConfigOptionItem>, Vec<String>)> = None;
+                                    let mut cached_models_update: Option<Vec<ConfigOptionItem>> = None;
+                                    let mut rt_busy = false;
                                     if let Some(rt) = state.runtime_mut(&current_key) {
                                         rt.replaying = false;
                                         rt.replay_clear_pending = false;
+                                        rt_busy = rt.turns.active || !rt.permissions.is_empty();
                                         if !config.models.is_empty()
                                             || !config.efforts.is_empty()
                                             || !config.modes.is_empty()
@@ -4091,13 +5484,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let cur_m = config.current_model.clone();
                                             let cur_effs = config.efforts.clone();
                                             let all_ids: Vec<String> = config.models.iter().map(|m| m.value.clone()).collect();
-                                            rt.config = config;
+                                            if !config.models.is_empty() {
+                                                cached_models_update = Some(config.models.clone());
+                                            }
+                                            if uses_fc {
+                                                if !config.models.is_empty() {
+                                                    rt.config.models = config.models;
+                                                }
+                                                if !config.modes.is_empty() {
+                                                    rt.config.modes = config.modes;
+                                                }
+                                                rt.ui_mode = "chat".to_string();
+                                                rt.supports_steering = false;
+                                                rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+                                            } else {
+                                                rt.config = config;
+                                            }
                                             probed_seed = Some((cur_m, cur_effs, all_ids));
                                             if is_active {
                                                 refresh_config = true;
                                             }
                                         }
-                                        if !effort_pref.is_empty() {
+                                        if !uses_fc && is_chat_mode {
+                                            rt.ui_mode = "chat".to_string();
+                                            if rt.config.current_mode != "chat" {
+                                                if let Some(engine) = rt.engine.as_ref() {
+                                                    engine.set_config("mode", "chat");
+                                                }
+                                            }
+                                            if !engine::fast_chat::is_kilo_free_model(&chat_model)
+                                                && rt.config.current_model != chat_model
+                                            {
+                                                rt.config.current_model = chat_model.clone();
+                                                if let Some(engine) = rt.engine.as_ref() {
+                                                    engine.set_config("model", chat_model);
+                                                }
+                                            }
+                                            if !chat_effort.is_empty() {
+                                                let matched_eff = rt
+                                                    .config
+                                                    .efforts
+                                                    .iter()
+                                                    .find(|e| {
+                                                        e.value.eq_ignore_ascii_case(&chat_effort)
+                                                            || e.name.eq_ignore_ascii_case(&chat_effort)
+                                                    })
+                                                    .map(|e| e.value.clone())
+                                                    .unwrap_or_else(|| chat_effort.clone());
+                                                if rt.config.current_effort != matched_eff {
+                                                    rt.config.current_effort = matched_eff.clone();
+                                                    if let Some(engine) = rt.engine.as_ref() {
+                                                        engine.set_config("effort", matched_eff);
+                                                    }
+                                                }
+                                            }
+                                            if is_active {
+                                                refresh_config = true;
+                                            }
+                                        } else if !uses_fc && !effort_pref.is_empty() {
                                             if let Some(found) = rt.config.efforts.iter().find(|e| {
                                                 e.value.eq_ignore_ascii_case(&effort_pref)
                                                     || e.name.eq_ignore_ascii_case(&effort_pref)
@@ -4115,6 +5559,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                     }
+                                    if let Some(models) = cached_models_update {
+                                        state.cached_acp_models = models;
+                                    }
                                     if let Some((cur_m, cur_effs, all_ids)) = probed_seed {
                                         if !cur_m.is_empty() {
                                             state.model_efforts.insert(cur_m, cur_effs);
@@ -4130,58 +5577,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             });
                                         }
                                     }
-                                    if !replayed {
-                                        state.migrate_session_key(&current_key, &session_id, &rt_cwd);
-                                        current_key = session_id.clone();
-                                        state.ensure_tab_open(&current_key);
-                                        if state.active_key == current_key {
-                                            state.record_history(&current_key);
-                                        }
-                                        state.persist_sessions();
-                                    } else {
-                                        if let Some(rt) = state.runtime_mut(&current_key) {
-                                            rt.is_remote_bound = true;
-                                            for b in &rt.blocks {
-                                                if b.kind == 1 && !b.running && b.turn_id > 0 {
-                                                    rt.collapsed_turns.insert(b.turn_id);
+                                    if !uses_fc {
+                                        if !replayed {
+                                            state.migrate_session_key(&current_key, &session_id, &rt_cwd);
+                                            current_key = session_id.clone();
+                                            state.ensure_tab_open(&current_key);
+                                            if state.active_key == current_key {
+                                                state.record_history(&current_key);
+                                            }
+                                            state.persist_sessions();
+                                        } else {
+                                            if let Some(rt) = state.runtime_mut(&current_key) {
+                                                rt.is_remote_bound = true;
+                                                for b in &rt.blocks {
+                                                    if b.kind == 1 && !b.running && b.turn_id > 0 {
+                                                        rt.collapsed_turns.insert(b.turn_id);
+                                                    }
                                                 }
                                             }
+                                            state.save_local_blocks_for(&current_key);
+                                            state.persist_sessions();
+                                            state.ensure_tab_open(&current_key);
+                                            if is_active {
+                                                refresh_todos = true;
+                                            }
                                         }
-                                        state.save_local_blocks_for(&current_key);
-                                        state.persist_sessions();
-                                        state.ensure_tab_open(&current_key);
-                                        if is_active {
-                                            refresh_todos = true;
+                                        if current_key == state.active_key && !rt_busy {
+                                            state.unread_sessions.remove(&current_key);
+                                            status = Some("Ready".to_string());
                                         }
-                                    }
-                                    if current_key == state.active_key {
-                                        state.unread_sessions.remove(&current_key);
-                                        status = Some("Ready".to_string());
                                     }
                                 }
                                 EngineEvent::ConfigUpdated(config) => {
                                     let mut effort_cache_entry: Option<(String, Vec<ConfigOptionItem>)> = None;
+                                    let mut cached_models_update: Option<Vec<ConfigOptionItem>> = None;
+                                    let uses_fc = state.session_uses_fast_chat(&current_key);
+                                    let is_chat_mode = state.session_uses_chat_mode(&current_key);
+                                    let chat_model = state.effective_chat_model().to_string();
+                                    let chat_effort = state.effective_chat_effort().to_string();
                                     if let Some(rt) = state.runtime_mut(&current_key) {
                                         if !config.models.is_empty() {
+                                            cached_models_update = Some(config.models.clone());
                                             rt.config.models = config.models;
-                                        }
-                                        if !config.current_model.is_empty() {
-                                            rt.config.current_model = config.current_model;
-                                        }
-                                        rt.config.efforts = config.efforts;
-                                        rt.config.current_effort = config.current_effort;
-                                        if !rt.config.current_model.is_empty() {
-                                            effort_cache_entry = Some((
-                                                rt.config.current_model.clone(),
-                                                rt.config.efforts.clone(),
-                                            ));
                                         }
                                         if !config.modes.is_empty() {
                                             rt.config.modes = config.modes;
                                         }
-                                        if !config.current_mode.is_empty() {
-                                            rt.config.current_mode = config.current_mode;
+                                        if uses_fc {
+                                            if !config.current_model.is_empty() && !config.efforts.is_empty() {
+                                                effort_cache_entry = Some((
+                                                    config.current_model,
+                                                    config.efforts,
+                                                ));
+                                            }
+                                        } else {
+                                            if !config.current_model.is_empty() {
+                                                rt.config.current_model = config.current_model;
+                                            }
+                                            rt.config.efforts = config.efforts;
+                                            rt.config.current_effort = config.current_effort;
+                                            if is_chat_mode && !engine::fast_chat::is_kilo_free_model(&chat_model) {
+                                                if rt.config.current_model != chat_model {
+                                                    rt.config.current_model = chat_model;
+                                                }
+                                                if !chat_effort.is_empty()
+                                                    && rt.config.efforts.iter().any(|e| e.value == chat_effort)
+                                                {
+                                                    rt.config.current_effort = chat_effort;
+                                                }
+                                            }
+                                            if !rt.config.current_model.is_empty() {
+                                                effort_cache_entry = Some((
+                                                    rt.config.current_model.clone(),
+                                                    rt.config.efforts.clone(),
+                                                ));
+                                            }
+                                            if !config.current_mode.is_empty() {
+                                                rt.config.current_mode = config.current_mode;
+                                            }
                                         }
+                                    }
+                                    if let Some(models) = cached_models_update {
+                                        state.cached_acp_models = models;
                                     }
                                     if let Some((model_id, effs)) = effort_cache_entry {
                                         state.model_efforts.insert(model_id, effs);
@@ -4279,14 +5756,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 EngineEvent::ModeUpdated(mode) => {
                                     if !mode.is_empty() {
-                                        if let Some(rt) = state.runtime_mut(&current_key) {
-                                            rt.config.current_mode = mode;
-                                            if rt.ui_mode != "persistent" {
-                                                rt.ui_mode = rt.config.current_mode.clone();
+                                        let is_chat_mode = state.session_uses_chat_mode(&current_key);
+                                        let uses_fc = state.session_uses_fast_chat(&current_key);
+                                        if !uses_fc {
+                                            if let Some(rt) = state.runtime_mut(&current_key) {
+                                                rt.config.current_mode = mode.clone();
+                                                if rt.ui_mode != "persistent"
+                                                    && ((!is_chat_mode && !mode.eq_ignore_ascii_case("chat"))
+                                                        || (is_chat_mode && mode.eq_ignore_ascii_case("chat")))
+                                                {
+                                                    rt.ui_mode = rt.config.current_mode.clone();
+                                                }
                                             }
-                                        }
-                                        if is_active {
-                                            refresh_config = true;
+                                            if is_active {
+                                                refresh_config = true;
+                                            }
                                         }
                                     }
                                 }
@@ -4358,8 +5842,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         let id = format!("auto_{}", state.work_seq);
                                         if let Some(rt) = state.runtime_mut(&current_key) {
-                                            if let Some(engine) = rt.engine.as_ref() {
-                                                engine.answer_permission(request_id, choice);
+                                            if let Some(fc) = rt
+                                                .fast_chat
+                                                .as_ref()
+                                                .filter(|fc| fc.owns_permission_request(request_id))
+                                            {
+                                                fc.answer_permission(request_id, choice);
+                                            } else if request_id < 1_000_000 {
+                                                if let Some(engine) = rt.engine.as_ref() {
+                                                    engine.answer_permission(request_id, choice);
+                                                }
                                             }
                                             if !is_turbo && !is_read_only {
                                                 let tid = rt.current_turn_id;
@@ -4424,7 +5916,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 EngineEvent::TurnDone {
                                     ok,
-                                    stop_reason: _,
+                                    stop_reason,
                                     detail,
                                     total_tokens,
                                     input_tokens,
@@ -4433,10 +5925,156 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     reasoning_tokens,
                                     cost_label,
                                 } => {
+                                    let mut handled_rate_limit_fallback = false;
+                                    {
+                                        let mut seq = state.work_seq;
+                                        let chat_effort = state.effective_chat_effort().to_string();
+                                        let acp_steer = state
+                                            .runtime(&current_key)
+                                            .is_some_and(|r| r.acp_supports_steering);
+                                        if let Some(rt) = state.runtime_mut(&current_key) {
+                                            if !ok
+                                                && stop_reason == "rate_limit"
+                                                && rt.active_turn_is_fast_chat
+                                                && !rt.cancel_requested
+                                            {
+                                                if let Some((fb_prompt, fb_atts)) =
+                                                    rt.pending_fast_chat_fallback.take()
+                                                {
+                                                    rt.active_turn_is_fast_chat = false;
+                                                    rt.permissions.clear();
+                                                    let tid = rt.current_turn_id;
+                                                    let active_wid = rt.active_working_id.clone();
+                                                    // Clear stale running tool/thought blocks from failed Fast Chat attempt.
+                                                    rt.blocks.retain(|b| {
+                                                        !(b.turn_id == tid
+                                                            && b.kind == 2
+                                                            && b.body.trim().is_empty())
+                                                    });
+                                                    for b in &mut rt.blocks {
+                                                        if b.running
+                                                            && active_wid.as_deref() != Some(b.id.as_str())
+                                                        {
+                                                            b.running = false;
+                                                            if b.subtitle == "running" {
+                                                                b.subtitle = "interrupted".to_string();
+                                                            }
+                                                        }
+                                                    }
+                                                    for t in &mut rt.terminal_entries {
+                                                        if t.running {
+                                                            t.running = false;
+                                                            if t.status == "running" {
+                                                                t.status = "stopped".to_string();
+                                                            }
+                                                        }
+                                                    }
+                                                    let fallback_summary = rt
+                                                        .fast_chat
+                                                        .as_ref()
+                                                        .map(|fc| fc.context_summary_for_fallback(8000))
+                                                        .unwrap_or_default();
+                                                    let final_prompt = if fallback_summary.trim().is_empty() {
+                                                        fb_prompt
+                                                    } else {
+                                                        format!(
+                                                            "<prior_chat_context>\n{}\n</prior_chat_context>\n\n{}",
+                                                            fallback_summary.trim(),
+                                                            fb_prompt
+                                                        )
+                                                    };
+                                                    const ACP_FALLBACK_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+                                                    if rt.engine.is_none() {
+                                                        let ws = rt.cwd.clone();
+                                                        let fallback_model = Some(ACP_FALLBACK_MODEL.to_string());
+                                                        let init = if rt.is_remote_bound {
+                                                            engine::worker::InitialSession::Load {
+                                                                session_id: rt.session_key.clone(),
+                                                                workspace: ws,
+                                                                model: fallback_model,
+                                                            }
+                                                        } else {
+                                                            engine::worker::InitialSession::New {
+                                                                workspace: ws,
+                                                                model: fallback_model,
+                                                            }
+                                                        };
+                                                        let worker =
+                                                            engine::worker::EngineWorker::start_with(
+                                                                init,
+                                                            );
+                                                        worker.set_config("mode", "chat");
+                                                        if !chat_effort.is_empty() {
+                                                            worker.set_config("effort", chat_effort);
+                                                        }
+                                                        rt.engine = Some(worker);
+                                                    } else if let Some(engine) = rt.engine.as_ref()
+                                                    {
+                                                        engine.set_config("model", ACP_FALLBACK_MODEL);
+                                                        engine.set_config("mode", "chat");
+                                                        if !chat_effort.is_empty() {
+                                                            engine.set_config("effort", chat_effort);
+                                                        }
+                                                    }
+                                                    rt.config.current_model = ACP_FALLBACK_MODEL.to_string();
+                                                    rt.context_window_tokens = 0;
+                                                    rt.ui_mode = "chat".to_string();
+                                                    rt.supports_steering = acp_steer;
+                                                    rt.engine_info_label =
+                                                        "Wiggle Chat · ACP".to_string();
+                                                    refresh_config = true;
+                                                    seq += 1;
+                                                    push_block_rt(
+                                                        rt,
+                                                        TranscriptBlock {
+                                                            id: format!("fc_fallback_{seq}"),
+                                                            kind: 7,
+                                                            title: String::new(),
+                                                            subtitle: String::new(),
+                                                            file_path: String::new(),
+                                                            body: "Kilo hourly free limit reached — continuing via Wiggle Chat engine.".to_string(),
+                                                            expanded: false,
+                                                            running: false,
+                                                            failed: false,
+                                                            diff_added: 0,
+                                                            diff_removed: 0,
+                                                            turn_id: tid,
+                                                        },
+                                                    );
+                                                    if let Some(engine) = rt.engine.as_ref() {
+                                                        engine.prompt(final_prompt, fb_atts);
+                                                    }
+                                                    handled_rate_limit_fallback = true;
+                                                }
+                                            }
+                                        }
+                                        state.work_seq = seq;
+                                    }
+                                    if handled_rate_limit_fallback {
+                                        if is_active {
+                                            status = Some(
+                                                "Continuing via Wiggle Chat engine…".to_string(),
+                                            );
+                                        }
+                                        continue;
+                                    }
+
                                     let session_label = state.session_label(&current_key);
                                     let auto_compact = state.settings.auto_compact;
                                     let compact_threshold = state.settings.auto_compact_threshold;
                                     let fallback_model = state.settings.model.clone();
+                                    let is_chat_mode = state.session_uses_chat_mode(&current_key);
+                                    let chat_model = state.effective_chat_model().to_string();
+                                    let chat_effort = state.effective_chat_effort().to_string();
+                                    let approval_mode = state.settings.approval_mode.clone();
+                                    let kilo_models = state.kilo_free_models.clone();
+                                    let saved_fc_history = state
+                                        .store
+                                        .sessions
+                                        .iter()
+                                        .find(|s| s.id == current_key)
+                                        .map(|s| s.fast_chat_history.clone())
+                                        .unwrap_or_default();
                                     let mut seq = state.work_seq;
                                     let failure_notice = turn_failure_notice(&state, &detail);
 
@@ -4444,12 +6082,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let mut outcome_was_compacting = false;
                                     let mut started_followup = false;
                                     let mut started_compact = false;
+                                    let mut auto_compacted_fast_chat = false;
+                                    let mut was_cancelled = false;
                                     let mut engine_missing = false;
                                     let mut tokens_ui_label: Option<String> = None;
 
                                     let mut mem_extract: Option<(String, String, String)> = None;
+                                    let effective_ctx_model = if is_chat_mode {
+                                        chat_model.as_str()
+                                    } else {
+                                        fallback_model.as_str()
+                                    };
 
                                     if let Some(rt) = state.runtime_mut(&current_key) {
+                                        let was_fast_chat = rt.active_turn_is_fast_chat;
+                                        let promoting = rt.promoting_queued_turn;
+                                        was_cancelled = !promoting
+                                            && (rt.cancel_requested
+                                                || (!ok
+                                                    && (stop_reason == "cancelled"
+                                                        || detail.eq_ignore_ascii_case("Cancelled by user"))));
+                                        rt.cancel_requested = false;
+                                        rt.promoting_queued_turn = false;
+                                        rt.active_turn_is_fast_chat = false;
+                                        rt.pending_fast_chat_fallback = None;
                                         let elapsed = rt
                                             .turn_started_at
                                             .take()
@@ -4468,7 +6124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 .find(|b| b.kind == 6 && b.subtitle == "compact")
                                             {
                                                 cmp.running = false;
-                                                cmp.failed = !ok;
+                                                cmp.failed = !ok && !was_cancelled;
                                                 cmp.title = if ok {
                                                     "Compacted context".to_string()
                                                 } else {
@@ -4479,7 +6135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             if let Some(wid) = rt.active_working_id.take() {
                                                 if let Some(b) = rt.blocks.iter_mut().find(|b| b.id == wid) {
                                                     b.running = false;
-                                                    b.failed = !ok;
+                                                    b.failed = !ok && !was_cancelled;
                                                     b.title = if ok {
                                                         format!("Compacted context · {elapsed}")
                                                     } else {
@@ -4488,8 +6144,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 }
                                             }
                                             if ok {
-                                                let (_, cap, _) =
-                                                    context_usage_stats_rt(rt, fallback_model.as_str());
+                                                let (_, cap, _) = context_usage_stats_rt(
+                                                    rt,
+                                                    effective_ctx_model,
+                                                    &kilo_models,
+                                                );
                                                 let post_tokens =
                                                     (summary_len / 4).max(1_500).min(cap / 3) as u64;
                                                 rt.last_turn_tokens = post_tokens;
@@ -4500,7 +6159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let mut finished_tid = 0;
                                             if let Some(b) = rt.blocks.iter_mut().find(|b| b.id == wid) {
                                                 b.running = false;
-                                                b.failed = !ok;
+                                                b.failed = !ok && !was_cancelled;
                                                 b.expanded = false;
                                                 finished_tid = b.turn_id;
                                                 b.title = if ok {
@@ -4519,6 +6178,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         for b in &mut rt.blocks {
                                             if b.running {
                                                 b.running = false;
+                                            }
+                                        }
+                                        for t in &mut rt.terminal_entries {
+                                            if t.running {
+                                                t.running = false;
+                                                if t.status == "running" {
+                                                    t.status = if ok {
+                                                        "done"
+                                                    } else if was_cancelled {
+                                                        "stopped"
+                                                    } else {
+                                                        "failed"
+                                                    }
+                                                    .to_string();
+                                                }
                                             }
                                         }
                                         if !was_compacting && total_tokens > 0 {
@@ -4549,7 +6223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         if ok {
                                             rt.finished_runs += 1;
-                                            if !was_compacting {
+                                            if !was_compacting && !was_fast_chat {
                                                 let ws_snap = rt.cwd.clone();
                                                 let fin_tid = rt.current_turn_id;
                                                 let label_short: String = rt.last_user_prompt.chars().take(60).collect();
@@ -4576,6 +6250,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     ));
                                                 }
                                             }
+                                        } else if was_cancelled {
+                                            rt.last_error.clear();
                                         } else {
                                             rt.last_error = detail.clone();
                                         }
@@ -4587,10 +6263,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 rt,
                                                 auto_compact,
                                                 compact_threshold,
-                                                fallback_model.as_str(),
+                                                effective_ctx_model,
+                                                &kilo_models,
                                             )
                                         {
-                                            if dispatch_compaction_on_rt(
+                                            if was_fast_chat {
+                                                if compact_fast_chat_on_rt(
+                                                    rt,
+                                                    &mut seq,
+                                                    &chat_model,
+                                                    &chat_effort,
+                                                    &approval_mode,
+                                                    &kilo_models,
+                                                    &saved_fc_history,
+                                                    true,
+                                                    compact_threshold,
+                                                ) == Some(true)
+                                                {
+                                                    auto_compacted_fast_chat = true;
+                                                }
+                                            } else if dispatch_compaction_on_rt(
                                                 rt,
                                                 &mut seq,
                                                 compact_threshold,
@@ -4600,39 +6292,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             } else {
                                                 rt.turns.active = false;
                                             }
-                                        } else if let Some((next_prompt, next_att)) = rt.turns.finished() {
-                                            seq += 1;
-                                            rt.current_turn_id += 1;
-                                            let tid = rt.current_turn_id;
-                                            let work_id = format!("work_{seq}");
-                                            rt.active_working_id = Some(work_id.clone());
-                                            rt.turn_started_at = Some(Instant::now());
-                                            push_block_rt(
-                                                rt,
-                                                TranscriptBlock {
-                                                    id: work_id,
-                                                    kind: 1,
-                                                    title: "Working for 0s".to_string(),
-                                                    subtitle: String::new(),
-                                                    file_path: String::new(),
-                                                    body: String::new(),
-                                                    expanded: true,
-                                                    running: true,
-                                                    failed: false,
-                                                    diff_added: 0,
-                                                    diff_removed: 0,
-                                                    turn_id: tid,
-                                                },
-                                            );
-                                            if let Some(engine) = rt.engine.as_ref() {
-                                                engine.prompt(next_prompt, next_att);
-                                                started_followup = true;
-                                            } else {
-                                                rt.turns.failed();
-                                                engine_missing = true;
-                                            }
+                                        }
+                                        if was_cancelled {
+                                            // Keep queued turns paused without firing immediately after Cancel.
+                                            rt.turns.active = false;
                                         }
                                     }
+                                    state.work_seq = seq;
+                                    if !started_compact && !was_cancelled {
+                                        let has_waiting = state
+                                            .runtime(&current_key)
+                                            .is_some_and(|rt| !rt.turns.waiting.is_empty());
+                                        if has_waiting {
+                                            started_followup = dispatch_next_queued_turn(
+                                                &mut state,
+                                                &current_key,
+                                                None,
+                                            );
+                                            if !started_followup {
+                                                engine_missing = true;
+                                            }
+                                        } else if let Some(rt) = state.runtime_mut(&current_key) {
+                                            rt.turns.active = false;
+                                        }
+                                    }
+                                    seq = state.work_seq;
                                     if let Some(rt) = state.runtime_mut(&current_key) {
                                         if let Some(ref mut pers) = rt.persistent {
                                             if pers.status.is_live() {
@@ -4755,7 +6439,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
 
                                     if ok {
-                                        if outcome_was_compacting {
+                                        if outcome_was_compacting || auto_compacted_fast_chat {
                                             state.push_notification(
                                                 "Context compacted",
                                                 &format!("{session_label} · Finished in {outcome_elapsed}"),
@@ -4768,7 +6452,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 "success",
                                             );
                                         }
-                                    } else {
+                                    } else if !was_cancelled {
                                         state.push_notification("Turn failed", &failure_notice, "error");
                                     }
                                     if !is_active {
@@ -4783,7 +6467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         refresh_git = true;
                                         refresh_todos = true;
-                                        if ok {
+                                        if ok || was_cancelled {
                                             notice = Some((String::new(), false));
                                         } else {
                                             notice = Some((failure_notice, true));
@@ -4795,9 +6479,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             status = Some("Working…".to_string());
                                         } else if engine_missing {
                                             status = Some("Engine error".to_string());
+                                        } else if was_cancelled {
+                                            status = Some("Stopped".to_string());
+                                            ui.set_elapsed_label("".into());
                                         } else {
                                             status = Some(
-                                                if outcome_was_compacting && ok {
+                                                if (outcome_was_compacting || auto_compacted_fast_chat) && ok {
                                                     "Context compacted"
                                                 } else {
                                                     "Ready"
@@ -4918,20 +6605,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 EngineEvent::Exited => {
                                     state.boot_engine_ready = true;
+                                    let uses_fc = state.session_uses_fast_chat(&current_key);
+                                    if !from_fast_chat && uses_fc {
+                                        if let Some(rt) = state.runtime_mut(&current_key) {
+                                            rt.engine = None;
+                                        }
+                                        continue;
+                                    }
                                     let label = state.session_label(&current_key);
+                                    let exit_msg = if from_fast_chat {
+                                        "Fast Chat worker stopped — send a message or restart to continue."
+                                    } else {
+                                        "Engine process exited unexpectedly."
+                                    };
                                     state.push_notification(
                                         &format!("Engine stopped · {label}"),
-                                        "Engine process exited unexpectedly.",
+                                        exit_msg,
                                         "error",
                                     );
                                     if let Some(rt) = state.runtime_mut(&current_key) {
-                                        rt.engine = None;
-                                        rt.engine_info_label = "Engine stopped".to_string();
-                                        rt.last_error = "Engine stopped".into();
+                                        if from_fast_chat {
+                                            rt.fast_chat = None;
+                                            rt.active_turn_is_fast_chat = false;
+                                            rt.pending_fast_chat_fallback = None;
+                                        } else {
+                                            rt.engine = None;
+                                            rt.engine_info_label = "Engine stopped".to_string();
+                                        }
+                                        rt.last_error = if from_fast_chat {
+                                            "Fast Chat stopped".into()
+                                        } else {
+                                            "Engine stopped".into()
+                                        };
                                         rt.turn_started_at = None;
                                         rt.active_working_id = None;
                                         for b in &mut rt.blocks {
                                             b.running = false;
+                                        }
+                                        for t in &mut rt.terminal_entries {
+                                            if t.running {
+                                                t.running = false;
+                                                if t.status == "running" {
+                                                    t.status = "stopped".to_string();
+                                                }
+                                            }
                                         }
                                         rt.permissions.clear();
                                         rt.turns.failed();
@@ -4950,11 +6667,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if is_active {
                                         ui.set_elapsed_label("".into());
                                         notice = Some((
-                                            "Engine stopped — click Restart Engine or reopen Tervixa Wiggle."
-                                                .to_string(),
+                                            if from_fast_chat {
+                                                "Fast Chat worker stopped — send a message to restart it."
+                                            } else {
+                                                "Engine stopped — click Restart Engine or reopen Tervixa Wiggle."
+                                            }
+                                            .to_string(),
                                             true,
                                         ));
-                                        status = Some("Engine stopped".to_string());
+                                        status = Some(if from_fast_chat {
+                                            "Fast Chat stopped"
+                                        } else {
+                                            "Engine stopped"
+                                        }.to_string());
                                     } else {
                                         state.unread_sessions.insert(current_key.clone());
                                     }
@@ -5175,6 +6900,15 @@ mod tests {
             right_tab: 6,
             open_right_tabs: vec![6],
             aux_open: true,
+            code_chat_mode: 0,
+            code_aux_open: true,
+            code_ui_mode: "build".to_string(),
+            code_model: String::new(),
+            code_effort: String::new(),
+            chat_model: engine::fast_chat::KILO_DEFAULT_MODEL.to_string(),
+            chat_effort: "minimal".to_string(),
+            kilo_free_models: engine::fast_chat::verified_kilo_free_models(),
+            cached_acp_models: Vec::new(),
             is_dictating: false,
             branch: String::new(),
             git_branch_list: Vec::new(),
@@ -5637,5 +7371,153 @@ mod tests {
         assert!(ui.get_boot_workspace_ready());
         assert_eq!(ui.get_boot_progress(), 100);
         assert!(ui.get_boot_stage_label().as_str().contains("workspace ready"));
+    }
+
+    #[test]
+    fn chat_mode_skips_heavy_workspace_boilerplate_and_decouples_aux_open() {
+        let ui = AppWindow::new().expect("AppWindow");
+        let mut app = test_app();
+        app.code_chat_mode = 1;
+        app.aux_open = true; // Manually opened panel in Chat mode must not flip code_chat_mode back to 0!
+        refresh(&ui, &app);
+        assert!(ui.get_aux_open());
+        assert_eq!(ui.get_code_chat_mode(), 1);
+
+        app.branch = "main".to_string();
+        app.repo_instructions_file = "WIGGLE.md".to_string();
+        app.repo_instructions_text = "Always run cargo clippy.".to_string();
+        let out = build_enriched_engine_prompt(
+            &app,
+            "http://localhost:3000",
+            "Check @src/main.rs and explain the flow",
+            &[],
+        );
+        assert!(!out.contains("<workspace_instructions"));
+        assert!(!out.contains("<workbench"));
+        assert!(out.contains("@src/main.rs"));
+
+        // Chat mode exposes Kilo free models and Code mode excludes "chat" from modes
+        let chat_models = filtered_models(&app);
+        assert!(chat_models.iter().any(|m| m.value.as_str() == "kilo-auto/free"));
+
+        app.code_chat_mode = 0;
+        app.active_rt_mut().config.modes = vec![
+            ConfigOptionItem {
+                value: "build".into(),
+                name: "Build".into(),
+                description: "Execute tools".into(),
+            },
+            ConfigOptionItem {
+                value: "plan".into(),
+                name: "Plan".into(),
+                description: "Read-only planning".into(),
+            },
+            ConfigOptionItem {
+                value: "chat".into(),
+                name: "Chat".into(),
+                description: "Chat agent".into(),
+            },
+        ];
+        sync_config_to_ui(&ui, &app);
+        let code_modes = ui.get_modes();
+        assert!(!code_modes.iter().any(|m| m.value.as_str() == "chat"));
+        assert!(code_modes.iter().any(|m| m.value.as_str() == "build"));
+        assert!(code_modes.iter().any(|m| m.value.as_str() == "plan"));
+        assert!(code_modes.iter().any(|m| m.value.as_str() == "persistent"));
+    }
+
+    #[test]
+    fn fast_chat_runtime_guards_history_prompts_prefixes_efforts_and_context() {
+        let ui = AppWindow::new().expect("AppWindow");
+        let mut app = test_app();
+
+        // 1. Both opencode/ and kilo/ prefixes are stripped case-insensitively.
+        assert_eq!(strip_known_provider_prefix("OpenCode/beam-free"), "beam-free");
+        assert_eq!(strip_known_provider_prefix("Kilo/kilo-auto/free"), "kilo-auto/free");
+        assert_eq!(short_model_display("kilo/kilo-auto/free"), "free");
+        assert_eq!(short_model_display("Kilo/nvidia/nemotron-3.5-lightning:free"), "nemotron-3.5-lightning:free");
+
+        // 2. Chat mode gates dev-only slash commands (/review, /persistent).
+        app.code_chat_mode = 1;
+        let chat_cmds = build_slash_commands(&app, "");
+        assert!(!chat_cmds.iter().any(|c| c.value.as_str() == "review"));
+        assert!(!chat_cmds.iter().any(|c| c.value.as_str() == "persistent"));
+        assert!(chat_cmds.iter().any(|c| c.value.as_str() == "compact"));
+        assert!(chat_cmds.iter().any(|c| c.value.as_str() == "clear"));
+
+        // 3. Chat mode skips <recalled_memory> + workspace boilerplate, while preserving <user_terminal_commands>.
+        app.repo_instructions_file = "WIGGLE.md".to_string();
+        app.repo_instructions_text = "Repo rule should not leak in chat.".to_string();
+        app.branch = "main".to_string();
+        app.active_rt_mut()
+            .pending_bash_commands
+            .push(("git status -s".to_string(), "M src/main.rs".to_string()));
+        let chat_prompt = build_enriched_engine_prompt(&app, "", "Explain this diff", &[]);
+        assert!(!chat_prompt.contains("<recalled_memory"));
+        assert!(!chat_prompt.contains("<workspace_instructions"));
+        assert!(chat_prompt.contains("<user_terminal_commands>"));
+        assert!(chat_prompt.contains("$ git status -s"));
+
+        // 4. sync_config_to_ui exposes clean Chat efforts & effort_label for openrouter/free & kilo-auto/free.
+        app.chat_model = "kilo-auto/free".to_string();
+        app.chat_effort = "instant".to_string();
+        app.settings.chat_model = "kilo-auto/free".to_string();
+        app.settings.chat_effort = "instant".to_string();
+        app.active_rt_mut().config.current_model = "kilo-auto/free".to_string();
+        app.active_rt_mut().config.current_effort = "instant".to_string();
+        sync_config_to_ui(&ui, &app);
+        assert_eq!(ui.get_effort_label().as_str(), "Instant");
+        let efforts = ui.get_efforts();
+        let effort_labels: Vec<String> = efforts.iter().map(|e| e.label.to_string()).collect();
+        assert_eq!(effort_labels, vec!["Instant", "Balanced", "High", "Max"]);
+
+        app.chat_model = "openrouter/free".to_string();
+        sync_config_to_ui(&ui, &app);
+        assert_eq!(ui.get_efforts().row_count(), 4);
+
+        // 5. context_usage_stats_rt resolves Kilo free model windows via context_window_for_model.
+        let mut fc_rt = SessionRuntime::new("fc_ctx".into(), PathBuf::new(), false);
+        fc_rt.last_turn_tokens = 128_000;
+        let (_, cap_kilo_auto, pct_kilo_auto) =
+            context_usage_stats_rt(&fc_rt, "kilo-auto/free", &app.kilo_free_models);
+        assert_eq!(cap_kilo_auto, 256_000);
+        assert_eq!(pct_kilo_auto, 50);
+
+        let (_, cap_or_free, _) =
+            context_usage_stats_rt(&fc_rt, "openrouter/free", &app.kilo_free_models);
+        assert_eq!(cap_or_free, 200_000);
+
+        // 6. migrate_session_key refuses to flip an active Fast Chat session onto ACP is_opencode.
+        app.code_chat_mode = 1;
+        app.chat_model = "kilo-auto/free".to_string();
+        app.settings.chat_model = "kilo-auto/free".to_string();
+        let idx = app
+            .store
+            .create_in_workspace_protected("C:\\ws", &HashSet::new());
+        let fc_id = app.store.sessions[idx].id.clone();
+        app.store.sessions[idx].workspace_mode = "chat".to_string();
+        app.store.sessions[idx].is_opencode = false;
+        app.active = idx;
+        app.active_key = fc_id.clone();
+        app.ensure_runtime_for_session(idx);
+        app.migrate_session_key(&fc_id, "ses_acp_should_not_hijack", "C:\\ws");
+        assert_eq!(app.store.sessions[idx].id, fc_id);
+        assert!(!app.store.sessions[idx].is_opencode);
+        assert!(app.runtime(&fc_id).is_some());
+        assert!(app.runtime("ses_acp_should_not_hijack").is_none());
+
+        // 7. drop_last_user_turns_from_history respects <compacted_context> when reverting/editing.
+        use engine::fast_chat::SavedChatMessage;
+        let mut hist = vec![
+            SavedChatMessage::user("<compacted_context>\nPrior summary\n</compacted_context>"),
+            SavedChatMessage::user("Turn 1"),
+            SavedChatMessage::assistant("Answer 1"),
+            SavedChatMessage::user("Turn 2"),
+            SavedChatMessage::assistant("Answer 2"),
+        ];
+        drop_last_user_turns_from_history(&mut hist, 1);
+        assert_eq!(hist.len(), 3);
+        assert!(hist[0].content.starts_with("<compacted_context>"));
+        assert_eq!(hist[2].content, "Answer 1");
     }
 }

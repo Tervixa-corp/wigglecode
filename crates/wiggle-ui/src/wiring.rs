@@ -9,6 +9,127 @@ use crate::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+fn fork_fast_chat_session(
+    state: &mut App,
+    ui: &AppWindow,
+    max_turn_id: Option<i32>,
+) {
+    state.save_active_local_blocks();
+    let active_key = state.active_key.clone();
+    let chat_model = state.effective_chat_model().to_string();
+    let chat_effort = state.effective_chat_effort().to_string();
+    let approval_mode = state.settings.approval_mode.clone();
+    let known_models = state.kilo_free_models.clone();
+    let cached_models = state.cached_acp_models.clone();
+
+    let (ws, snapshot_blocks, mut fc_hist, later_user_turns) = {
+        let rt = state.active_rt();
+        let blocks: Vec<TranscriptBlock> = rt
+            .blocks
+            .iter()
+            .filter(|b| match max_turn_id {
+                Some(max_tid) => b.turn_id == 0 || b.turn_id <= max_tid,
+                None => true,
+            })
+            .cloned()
+            .collect();
+        let later = match max_turn_id {
+            Some(max_tid) => rt
+                .blocks
+                .iter()
+                .filter(|b| b.kind == 0 && b.turn_id > max_tid)
+                .count(),
+            None => 0,
+        };
+        let hist = rt
+            .fast_chat
+            .as_ref()
+            .map(|fc| fc.export_history())
+            .unwrap_or_else(|| {
+                state
+                    .store
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == active_key)
+                    .map(|s| s.fast_chat_history.clone())
+                    .unwrap_or_default()
+            });
+        (rt.cwd.clone(), blocks, hist, later)
+    };
+    if later_user_turns > 0 {
+        drop_last_user_turns_from_history(&mut fc_hist, later_user_turns);
+    }
+
+    let protected = state.protected_session_ids();
+    let ws_str = ws.display().to_string();
+    let idx = state
+        .store
+        .create_in_workspace_protected(&ws_str, &protected);
+    state.active = idx;
+    let new_id = state
+        .store
+        .sessions
+        .get(idx)
+        .map(|s| s.id.clone())
+        .unwrap_or_default();
+    state.active_key = new_id.clone();
+    state.set_session_workspace_mode(&new_id, true);
+    if let Some(sess) = state.store.sessions.iter_mut().find(|s| s.id == new_id) {
+        sess.fast_chat_history = fc_hist.clone();
+    }
+
+    state.work_seq += 1;
+    let fork_block_id = format!("fork_{}", state.work_seq);
+    let max_tid = snapshot_blocks.iter().map(|b| b.turn_id).max().unwrap_or(0);
+    let mut new_rt = SessionRuntime::new(new_id.clone(), ws, false);
+    new_rt.blocks = snapshot_blocks;
+    new_rt.current_turn_id = max_tid;
+    new_rt.ui_mode = "chat".to_string();
+    new_rt.supports_steering = false;
+    new_rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+    new_rt.config.models = cached_models;
+    new_rt.config.current_model = chat_model.clone();
+    new_rt.config.current_effort = chat_effort.clone();
+    if !fc_hist.is_empty() {
+        ensure_fast_chat_handle(
+            &mut new_rt,
+            &chat_model,
+            &chat_effort,
+            &approval_mode,
+            &known_models,
+            &fc_hist,
+        );
+    }
+    push_block_rt(
+        &mut new_rt,
+        TranscriptBlock {
+            id: fork_block_id,
+            kind: 7,
+            title: String::new(),
+            subtitle: String::new(),
+            file_path: String::new(),
+            body: match max_turn_id {
+                Some(t) => format!("Branched Fast Chat conversation at turn {t}"),
+                None => "Branched Fast Chat conversation".to_string(),
+            },
+            expanded: false,
+            running: false,
+            failed: false,
+            diff_added: 0,
+            diff_removed: 0,
+            turn_id: 0,
+        },
+    );
+    state.runtimes.insert(new_id.clone(), new_rt);
+    state.ensure_tab_open(&new_id);
+    state.record_history(&new_id);
+    state.save_active_local_blocks();
+    state.persist_sessions();
+    state.transcript_fingerprint.set(None);
+    sync_config_to_ui(ui, state);
+    sync_active_session_bar(ui, state);
+}
+
 pub fn wire_navigation(ui: &AppWindow, app: &Rc<RefCell<App>>) {
 // --- Navigation, Tabs & Code/Chat Mode ---
 {
@@ -90,11 +211,142 @@ pub fn wire_navigation(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     let weak = ui.as_weak();
     ui.on_toggle_code_chat_mode(move |mode| {
         let Some(ui) = weak.upgrade() else { return };
+        let next_mode = if mode == 1 { 1 } else { 0 };
         let mut state = app.borrow_mut();
-        state.aux_open = mode == 0;
-        ui.set_aux_open(state.aux_open);
-        ui.set_code_chat_mode(mode);
-        ui.set_status(if mode == 1 { "Chat focus mode" } else { "Code workbench mode" }.into());
+        if state.code_chat_mode == next_mode {
+            let active_key = state.active_key.clone();
+            state.set_session_workspace_mode(&active_key, next_mode == 1);
+            state.persist_sessions();
+            ui.set_code_chat_mode(next_mode);
+            return;
+        }
+        set_code_chat_mode(&mut state, &ui, next_mode, true);
+
+        if next_mode == 1 {
+            let chat_model = state.effective_chat_model().to_string();
+            let chat_effort = state.effective_chat_effort().to_string();
+            let approval_mode = state.settings.approval_mode.clone();
+            let known_models = state.kilo_free_models.clone();
+            let is_kilo = engine::fast_chat::is_kilo_free_model(&chat_model);
+            let acp_steer = state.active_rt().acp_supports_steering;
+            {
+                let rt = state.active_rt_mut();
+                rt.ui_mode = "chat".to_string();
+                rt.context_window_tokens = 0;
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.set_config("mode", "chat");
+                }
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    fc.set_workspace(rt.cwd.clone());
+                    fc.set_model(&chat_model);
+                    fc.set_effort_str(&chat_effort);
+                    fc.set_approval_mode(&approval_mode);
+                    fc.set_known_models(known_models);
+                }
+                if is_kilo {
+                    rt.supports_steering = false;
+                    rt.config.current_model = chat_model;
+                    rt.config.current_effort = chat_effort;
+                    rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+                } else {
+                    rt.supports_steering = acp_steer;
+                }
+            }
+            state.persist_sessions();
+            spawn_kilo_models_refresh(state.bg_tx.clone());
+            sync_config_to_ui(&ui, &state);
+            sync_active_session_bar(&ui, &state);
+            ui.set_status("Chat focus mode · Kilo Fast Chat".into());
+            refresh(&ui, &state);
+        } else {
+            let target_ui_mode = if state.code_ui_mode.is_empty()
+                || state.code_ui_mode.eq_ignore_ascii_case("chat")
+            {
+                "build".to_string()
+            } else {
+                state.code_ui_mode.clone()
+            };
+            let engine_mode = if target_ui_mode == "persistent" {
+                "build".to_string()
+            } else {
+                target_ui_mode.clone()
+            };
+            let restore_model = if !state.code_model.is_empty() {
+                state.code_model.clone()
+            } else if !state.settings.model.is_empty()
+                && !engine::fast_chat::is_kilo_free_model(&state.settings.model)
+            {
+                state.settings.model.clone()
+            } else {
+                DEFAULT_MODEL.to_string()
+            };
+            let restore_effort = if !state.code_effort.is_empty() {
+                state.code_effort.clone()
+            } else {
+                state.settings.effort.clone()
+            };
+            state.settings.model = restore_model.clone();
+            state.settings.effort = restore_effort.clone();
+            state.persist_settings();
+            state.persist_sessions();
+
+            let acp_steer = state.active_rt().acp_supports_steering;
+            {
+                let rt = state.active_rt_mut();
+                rt.ui_mode = target_ui_mode;
+                rt.config.current_mode = engine_mode.clone();
+                rt.context_window_tokens = 0;
+                rt.supports_steering = acp_steer;
+                if !restore_model.is_empty() {
+                    rt.config.current_model = restore_model.clone();
+                }
+                if !restore_effort.is_empty() {
+                    rt.config.current_effort = restore_effort.clone();
+                }
+                if rt.engine.is_none() {
+                    let ws = rt.cwd.clone();
+                    let init = if rt.is_remote_bound {
+                        engine::worker::InitialSession::Load {
+                            session_id: rt.session_key.clone(),
+                            workspace: ws,
+                            model: Some(restore_model.clone()),
+                        }
+                    } else {
+                        engine::worker::InitialSession::New {
+                            workspace: ws,
+                            model: Some(restore_model.clone()),
+                        }
+                    };
+                    let worker = engine::worker::EngineWorker::start_with(init);
+                    if engine_mode != "build" {
+                        worker.set_config("mode", engine_mode);
+                    }
+                    if !restore_effort.is_empty() {
+                        worker.set_config("effort", restore_effort);
+                    }
+                    rt.engine = Some(worker);
+                    rt.engine_info_label = "Wiggle ACP".to_string();
+                } else {
+                    if let Some(engine) = rt.engine.as_ref() {
+                        engine.set_config("mode", engine_mode);
+                        if !restore_model.is_empty() {
+                            engine.set_config("model", restore_model);
+                        }
+                        if !restore_effort.is_empty() {
+                            engine.set_config("effort", restore_effort);
+                        }
+                    }
+                    if rt.engine_info_label.starts_with("Fast Chat") {
+                        rt.engine_info_label = "Wiggle ACP".to_string();
+                    }
+                }
+            }
+
+            sync_config_to_ui(&ui, &state);
+            sync_active_session_bar(&ui, &state);
+            ui.set_status("Code workbench mode".into());
+            refresh(&ui, &state);
+        }
     });
 }
 
@@ -562,7 +814,23 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     let weak = ui.as_weak();
     ui.on_fork_session(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let (parent_sid, has_engine, ws, model, snapshot_blocks, summary) = {
+        let is_fast_chat = {
+            let state = app.borrow();
+            let active_key = state.active_key.clone();
+            let rt = state.active_rt();
+            state.session_uses_fast_chat(&active_key)
+                || (rt.fast_chat.is_some() && !rt.is_remote_bound)
+        };
+        if is_fast_chat {
+            {
+                let mut state = app.borrow_mut();
+                fork_fast_chat_session(&mut state, &ui, None);
+            }
+            ui.set_status("Forked Fast Chat conversation".into());
+            refresh(&ui, &app.borrow());
+            return;
+        }
+        let (parent_sid, has_engine, is_chat_mode, ws, model, snapshot_blocks, summary) = {
             let state = app.borrow();
             let rt = state.active_rt();
             let tail: Vec<String> = rt
@@ -579,11 +847,18 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                 .into_iter()
                 .rev()
                 .collect();
+            let is_chat = state.code_chat_mode == 1;
+            let m = if is_chat && !engine::fast_chat::is_kilo_free_model(state.effective_chat_model()) {
+                Some(state.effective_chat_model().to_string())
+            } else {
+                engine_model(&state.settings)
+            };
             (
                 state.active_session_id().map(|s| s.to_string()),
                 rt.engine.is_some(),
+                is_chat,
                 rt.cwd.clone(),
-                engine_model(&state.settings),
+                m,
                 rt.blocks.clone(),
                 tail.join("\n\n"),
             )
@@ -605,6 +880,7 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                 .map(|s| s.id.clone())
                 .unwrap_or_default();
             state.active_key = new_id.clone();
+            state.set_session_workspace_mode(&new_id, is_chat_mode);
             state.work_seq += 1;
             let fork_block_id = format!("fork_{}", state.work_seq);
             let mut new_rt = SessionRuntime::new(new_id.clone(), ws.clone(), false);
@@ -626,13 +902,18 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                     turn_id: 0,
                 },
             );
-            new_rt.engine = Some(engine::worker::EngineWorker::start_with(
+            let worker = engine::worker::EngineWorker::start_with(
                 engine::worker::InitialSession::Fork {
                     from_session_id: sid,
                     workspace: ws,
                     model,
                 },
-            ));
+            );
+            if is_chat_mode {
+                worker.set_config("mode", "chat");
+                new_rt.ui_mode = "chat".to_string();
+            }
+            new_rt.engine = Some(worker);
             state.runtimes.insert(new_id.clone(), new_rt);
             state.ensure_tab_open(&new_id);
             state.record_history(&new_id);
@@ -689,6 +970,7 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         }
         let state = app.borrow();
         if raw.starts_with('/') && !raw.contains(' ') {
+            MENTION_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let cmds = build_slash_commands(&state, &raw);
             ui.set_slash_commands(ModelRc::new(VecModel::from(cmds)));
             ui.set_slash_menu_open(true);
@@ -697,24 +979,15 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             let token = &raw[at_pos + 1..];
             if !token.contains(' ') {
                 let root = state.settings.workspace();
-                let matches: Vec<crate::OptionItem> =
-                    core::workspace::search_files(&root, token, 14)
-                        .into_iter()
-                        .map(|f| crate::OptionItem {
-                            value: f.clone().into(),
-                            label: f.into(),
-                            description: "".into(),
-                            selected: false,
-                        })
-                        .collect();
-                ui.set_mention_files(ModelRc::new(VecModel::from(matches)));
-                ui.set_mention_menu_open(true);
+                spawn_mention_search(state.bg_tx.clone(), root, token.to_string());
                 ui.set_slash_menu_open(false);
                 return;
             }
+            MENTION_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ui.set_mention_menu_open(false);
             ui.set_slash_menu_open(false);
         } else {
+            MENTION_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ui.set_slash_menu_open(false);
             ui.set_mention_menu_open(false);
         }
@@ -774,16 +1047,27 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             let mut state = app.borrow_mut();
             {
                 let rt = state.active_rt_mut();
-                rt.session_stopped_banner = !rt.last_user_prompt.is_empty();
-                rt.turns.active = false;
-                rt.turn_started_at = None;
-                rt.active_working_id = None;
+                rt.session_stopped_banner =
+                    !rt.last_user_prompt.is_empty() || !rt.turns.waiting.is_empty();
+                rt.cancel_requested = true;
+                rt.promoting_queued_turn = false;
+                rt.pending_fast_chat_fallback = None;
                 rt.permissions.clear();
                 if let Some(ref mut pers) = rt.persistent {
                     pers.pause();
                 }
-                if let Some(engine) = rt.engine.as_ref() {
+                let fc_busy = rt.active_turn_is_fast_chat
+                    || rt.fast_chat.as_ref().is_some_and(|fc| fc.is_busy());
+                if fc_busy {
+                    if let Some(fc) = rt.fast_chat.as_ref() {
+                        fc.cancel_turn();
+                    }
+                } else if let Some(engine) = rt.engine.as_ref() {
                     engine.cancel();
+                } else {
+                    rt.turns.active = false;
+                    rt.turn_started_at = None;
+                    rt.active_working_id = None;
                 }
                 rt.session_stopped_banner
             }
@@ -804,7 +1088,7 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         if trimmed.is_empty() {
             return;
         }
-        {
+        let steered_fc = {
             let mut state = app.borrow_mut();
             state.work_seq += 1;
             let steer_id = format!("steer_{}", state.work_seq);
@@ -829,14 +1113,33 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                     turn_id: tid,
                 },
             );
-            if let Some(engine) = rt.engine.as_ref() {
-                engine.steer(trimmed, attachments);
+            if rt.active_turn_is_fast_chat {
+                rt.turns.waiting.push_front((trimmed, attachments));
+                rt.promoting_queued_turn = true;
+                rt.cancel_requested = false;
+                rt.pending_fast_chat_fallback = None;
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    fc.cancel_turn();
+                }
+                true
+            } else {
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.steer(trimmed, attachments);
+                }
+                false
             }
-        }
+        };
         ui.set_composer("".into());
         ui.set_slash_menu_open(false);
         ui.set_mention_menu_open(false);
-        ui.set_status("Sent steering instruction".into());
+        ui.set_status(
+            if steered_fc {
+                "Queued steering update for Fast Chat…"
+            } else {
+                "Sent steering instruction"
+            }
+            .into(),
+        );
         refresh(&ui, &app.borrow());
     });
 }
@@ -926,9 +1229,12 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     let weak = ui.as_weak();
     ui.on_fork_from_turn(move |turn_id| {
         let Some(ui) = weak.upgrade() else { return };
-        let (can_acp_fork, summary) = {
+        let (is_fast_chat, can_acp_fork, summary) = {
             let state = app.borrow();
+            let active_key = state.active_key.clone();
             let rt = state.active_rt();
+            let is_fc = state.session_uses_fast_chat(&active_key)
+                || (rt.fast_chat.is_some() && !rt.is_remote_bound);
             let excerpt: Vec<String> = rt
                 .blocks
                 .iter()
@@ -944,11 +1250,19 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                 .rev()
                 .collect();
             (
+                is_fc,
                 state.active_session_id().is_some() && rt.engine.is_some(),
                 excerpt.join("\n\n"),
             )
         };
-        if can_acp_fork {
+        if is_fast_chat {
+            {
+                let mut state = app.borrow_mut();
+                fork_fast_chat_session(&mut state, &ui, Some(turn_id));
+            }
+            ui.set_status(format!("Forked Fast Chat branch at turn {turn_id}").into());
+            refresh(&ui, &app.borrow());
+        } else if can_acp_fork {
             ui.invoke_fork_session();
             ui.set_status(format!("Forked ACP branch at turn {turn_id}").into());
         } else {
@@ -989,12 +1303,32 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = app.borrow_mut();
         let idx = index as usize;
-        let rt = state.active_rt_mut();
-        if let Some(item) = rt.turns.waiting.remove(idx) {
-            rt.turns.waiting.push_front(item);
-            if let Some(engine) = rt.engine.as_ref() {
-                engine.cancel();
+        let active_key = state.active_key.clone();
+        let mut need_dispatch = false;
+        if let Some(rt) = state.runtime_mut(&active_key) {
+            if let Some(item) = rt.turns.waiting.remove(idx) {
+                rt.turns.waiting.push_front(item);
+                if rt.turns.active {
+                    rt.promoting_queued_turn = true;
+                    rt.cancel_requested = false;
+                    rt.pending_fast_chat_fallback = None;
+                    if rt.active_turn_is_fast_chat
+                        || rt.fast_chat.as_ref().is_some_and(|fc| fc.is_busy())
+                    {
+                        if let Some(fc) = rt.fast_chat.as_ref() {
+                            fc.cancel_turn();
+                        }
+                    } else if let Some(engine) = rt.engine.as_ref() {
+                        engine.cancel();
+                    }
+                } else {
+                    rt.session_stopped_banner = false;
+                    need_dispatch = true;
+                }
             }
+        }
+        if need_dispatch {
+            dispatch_next_queued_turn(&mut state, &active_key, Some(&ui));
         }
         refresh(&ui, &state);
     });
@@ -1051,16 +1385,32 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let text = body.to_string();
         ui.set_composer(text.clone().into());
         let mut state = app.borrow_mut();
-        let rt = state.active_rt_mut();
-        if let Some(pos) = rt.blocks.iter().rposition(|b| b.kind == 0 && b.body == text) {
-            let turn = rt.blocks[pos].turn_id;
-            if turn > 0 && rt.current_turn_id == turn && !rt.turns.active {
-                rt.blocks.retain(|b| b.turn_id < turn);
-                ui.set_status("Editing last prompt — modify and resend".into());
-                drop(state);
-                refresh(&ui, &app.borrow());
-                return;
+        let edited_last = {
+            let rt = state.active_rt_mut();
+            if let Some(pos) = rt.blocks.iter().rposition(|b| b.kind == 0 && b.body == text) {
+                let turn = rt.blocks[pos].turn_id;
+                if turn > 0 && rt.current_turn_id == turn && !rt.turns.active {
+                    rt.blocks.retain(|b| b.turn_id < turn);
+                    if let Some(fc) = rt.fast_chat.as_ref() {
+                        let mut hist = fc.export_history();
+                        drop_last_user_turns_from_history(&mut hist, 1);
+                        fc.set_history(hist);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        if edited_last {
+            state.save_active_local_blocks();
+            state.persist_sessions();
+            ui.set_status("Editing last prompt — modify and resend".into());
+            drop(state);
+            refresh(&ui, &app.borrow());
+            return;
         }
         drop(state);
         ui.set_status("Loaded message into composer to edit & resend".into());
@@ -1082,12 +1432,30 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             let (restored, restored_files, ws) = {
                 let rt = state.active_rt_mut();
                 if rt.turns.active {
-                    if let Some(engine) = rt.engine.as_ref() {
+                    if rt.active_turn_is_fast_chat
+                        || rt.fast_chat.as_ref().is_some_and(|fc| fc.is_busy())
+                    {
+                        if let Some(fc) = rt.fast_chat.as_ref() {
+                            fc.cancel_turn();
+                        }
+                    } else if let Some(engine) = rt.engine.as_ref() {
                         engine.cancel();
                     }
                     rt.turns.failed();
+                    rt.active_turn_is_fast_chat = false;
+                    rt.pending_fast_chat_fallback = None;
+                    rt.cancel_requested = false;
+                    rt.promoting_queued_turn = false;
                     rt.turn_started_at = None;
                     rt.active_working_id = None;
+                    for t in &mut rt.terminal_entries {
+                        if t.running {
+                            t.running = false;
+                            if t.status == "running" {
+                                t.status = "stopped".to_string();
+                            }
+                        }
+                    }
                 }
                 let ws = rt.cwd.clone();
                 let restored_files = rt.snapshots.revert_to_turn(&ws, turn_id);
@@ -1103,12 +1471,19 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                     .filter(|b| b.turn_id >= turn_id)
                     .cloned()
                     .collect();
+                let pre_revert_hist = rt.fast_chat.as_ref().map(|fc| fc.export_history());
+                let dropped_user_turns = removed_blocks.iter().filter(|b| b.kind == 0).count();
                 if !removed_blocks.is_empty() {
                     rt.undone_turns.push(UndoneTurn {
                         turn_id,
                         prompt: restored.clone(),
                         blocks: removed_blocks,
+                        fast_chat_history: pre_revert_hist.clone(),
                     });
+                }
+                if let (Some(fc), Some(mut next_hist)) = (rt.fast_chat.as_ref(), pre_revert_hist) {
+                    drop_last_user_turns_from_history(&mut next_hist, dropped_user_turns);
+                    fc.set_history(next_hist);
                 }
                 rt.blocks.retain(|b| b.turn_id == 0 || b.turn_id < turn_id);
                 let rev_msg = if restored_files > 0 {
@@ -1405,16 +1780,50 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let Some(ui) = weak.upgrade() else { return };
         let value = val.to_string();
         let mut state = app.borrow_mut();
-        state.settings.model = value.clone();
-        state.persist_settings();
-        {
-            let rt = state.active_rt_mut();
-            rt.config.current_model = value.clone();
-            if let Some(engine) = rt.engine.as_ref() {
-                engine.set_config("model", value);
+        if state.code_chat_mode == 1 {
+            state.chat_model = value.clone();
+            state.settings.chat_model = value.clone();
+            state.persist_settings();
+            let known_models = state.kilo_free_models.clone();
+            let acp_steer = state.active_rt().acp_supports_steering;
+            if engine::fast_chat::is_kilo_free_model(&value) {
+                let rt = state.active_rt_mut();
+                rt.config.current_model = value.clone();
+                rt.context_window_tokens = 0;
+                rt.supports_steering = false;
+                rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    fc.set_known_models(known_models);
+                    fc.set_model(value);
+                }
+            } else {
+                let rt = state.active_rt_mut();
+                rt.config.current_model = value.clone();
+                rt.context_window_tokens = 0;
+                rt.supports_steering = acp_steer;
+                if rt.engine.is_some() {
+                    rt.engine_info_label = "Wiggle Chat · ACP".to_string();
+                }
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.set_config("model", value);
+                    engine.set_config("mode", "chat");
+                }
+            }
+        } else {
+            state.code_model = value.clone();
+            state.settings.model = value.clone();
+            state.persist_settings();
+            {
+                let rt = state.active_rt_mut();
+                rt.config.current_model = value.clone();
+                rt.context_window_tokens = 0;
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.set_config("model", value);
+                }
             }
         }
         sync_config_to_ui(&ui, &state);
+        sync_active_session_bar(&ui, &state);
         ui.set_status("Model updated".into());
     });
 }
@@ -1426,13 +1835,31 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let Some(ui) = weak.upgrade() else { return };
         let value = val.to_string();
         let mut state = app.borrow_mut();
-        state.settings.effort = value.clone();
-        state.persist_settings();
-        {
+        if state.code_chat_mode == 1 {
+            state.chat_effort = value.clone();
+            state.settings.chat_effort = value.clone();
+            state.persist_settings();
+            let is_kilo = engine::fast_chat::is_kilo_free_model(&state.chat_model);
             let rt = state.active_rt_mut();
             rt.config.current_effort = value.clone();
-            if let Some(engine) = rt.engine.as_ref() {
-                engine.set_config("effort", value);
+            if let Some(fc) = rt.fast_chat.as_ref() {
+                fc.set_effort_str(&value);
+            }
+            if !is_kilo {
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.set_config("effort", value);
+                }
+            }
+        } else {
+            state.code_effort = value.clone();
+            state.settings.effort = value.clone();
+            state.persist_settings();
+            {
+                let rt = state.active_rt_mut();
+                rt.config.current_effort = value.clone();
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.set_config("effort", value);
+                }
             }
         }
         sync_config_to_ui(&ui, &state);
@@ -1451,6 +1878,9 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             value.clone()
         };
         let mut state = app.borrow_mut();
+        if state.code_chat_mode == 0 && !value.eq_ignore_ascii_case("chat") {
+            state.code_ui_mode = value.clone();
+        }
         {
             let rt = state.active_rt_mut();
             rt.ui_mode = value.clone();
@@ -1485,6 +1915,11 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let mut state = app.borrow_mut();
         state.settings.approval_mode = m.clone();
         state.persist_settings();
+        for rt in state.runtimes.values() {
+            if let Some(fc) = rt.fast_chat.as_ref() {
+                fc.set_approval_mode(&m);
+            }
+        }
         ui.set_approval_mode(m.clone().into());
         ui.set_status(
             match m.as_str() {
@@ -1549,10 +1984,18 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                 if pers.status.is_live() {
                     pers.pause();
                     paused_now = true;
-                    if let Some(engine) = rt.engine.as_ref() {
+                    if rt.active_turn_is_fast_chat
+                        || rt.fast_chat.as_ref().is_some_and(|fc| fc.is_busy())
+                    {
+                        if let Some(fc) = rt.fast_chat.as_ref() {
+                            fc.cancel_turn();
+                        }
+                    } else if let Some(engine) = rt.engine.as_ref() {
                         engine.cancel();
                     }
                     rt.turns.active = false;
+                    rt.active_turn_is_fast_chat = false;
+                    rt.pending_fast_chat_fallback = None;
                     rt.turn_started_at = None;
                 } else if pers.status == core::persistent::PersistentStatus::Paused {
                     pers.resume();
@@ -1590,10 +2033,18 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                 pers.stop_by_user();
             }
             if rt.turns.active {
-                if let Some(engine) = rt.engine.as_ref() {
+                if rt.active_turn_is_fast_chat
+                    || rt.fast_chat.as_ref().is_some_and(|fc| fc.is_busy())
+                {
+                    if let Some(fc) = rt.fast_chat.as_ref() {
+                        fc.cancel_turn();
+                    }
+                } else if let Some(engine) = rt.engine.as_ref() {
                     engine.cancel();
                 }
                 rt.turns.active = false;
+                rt.active_turn_is_fast_chat = false;
+                rt.pending_fast_chat_fallback = None;
                 rt.turn_started_at = None;
             }
         }
@@ -1792,6 +2243,14 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     let weak = ui.as_weak();
     ui.on_run_review(move || {
         let Some(ui) = weak.upgrade() else { return };
+        if app.borrow().code_chat_mode == 1 {
+            show_notice(
+                &ui,
+                "Code review is available in Code mode — switch to Code mode to review git diffs.",
+                false,
+            );
+            return;
+        }
         start_prompt_turn(
             &app,
             &ui,
@@ -2587,31 +3046,48 @@ ui.on_launch_auth_login(|| {
         let Some(ui) = weak.upgrade() else { return };
         let ws = {
             let mut state = app.borrow_mut();
-            let model = engine_model(&state.settings);
+            let is_chat_mode = state.code_chat_mode == 1;
+            let chat_model = state.chat_model.clone();
+            let model = if is_chat_mode && !engine::fast_chat::is_kilo_free_model(&chat_model) {
+                Some(chat_model.clone())
+            } else {
+                engine_model(&state.settings)
+            };
             let rt = state.active_rt_mut();
             let ws = rt.cwd.clone();
             let sid = rt.remote_session_id().map(|s| s.to_string());
             rt.engine = None;
+            rt.fast_chat = None;
+            rt.active_turn_is_fast_chat = false;
+            rt.pending_fast_chat_fallback = None;
             rt.turns.failed();
             rt.turn_started_at = None;
             rt.active_working_id = None;
             rt.permissions.clear();
             rt.last_error.clear();
-            let init = if let Some(session_id) = sid {
-                rt.replaying = true;
-                engine::worker::InitialSession::Load {
-                    session_id,
-                    workspace: ws.clone(),
-                    model,
-                }
+            if is_chat_mode && engine::fast_chat::is_kilo_free_model(&chat_model) {
+                rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
             } else {
-                engine::worker::InitialSession::New {
-                    workspace: ws.clone(),
-                    model,
+                let init = if let Some(session_id) = sid {
+                    rt.replaying = true;
+                    engine::worker::InitialSession::Load {
+                        session_id,
+                        workspace: ws.clone(),
+                        model,
+                    }
+                } else {
+                    engine::worker::InitialSession::New {
+                        workspace: ws.clone(),
+                        model,
+                    }
+                };
+                let worker = engine::worker::EngineWorker::start_with(init);
+                if is_chat_mode {
+                    worker.set_config("mode", "chat");
                 }
-            };
-            rt.engine = Some(engine::worker::EngineWorker::start_with(init));
-            rt.engine_info_label = "Wiggle ACP".to_string();
+                rt.engine = Some(worker);
+                rt.engine_info_label = "Wiggle ACP".to_string();
+            }
             ws
         };
         ui.set_status("Restarting active engine…".into());
@@ -2796,8 +3272,21 @@ pub fn wire_permissions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                 .find(|o| o.option_id == opt)
                 .map(|o| o.label.clone())
                 .unwrap_or_else(|| opt.clone());
-            if let Some(engine) = rt.engine.as_ref() {
-                engine.answer_permission_option(pending.request_id, opt);
+            if let Some(fc) = rt
+                .fast_chat
+                .as_ref()
+                .filter(|fc| fc.owns_permission_request(pending.request_id))
+            {
+                let choice = match opt.trim().to_ascii_lowercase().as_str() {
+                    "allow_always" | "always" => PermissionChoice::AllowAlways,
+                    "allow_once" | "allow" | "once" => PermissionChoice::AllowOnce,
+                    _ => PermissionChoice::Reject,
+                };
+                fc.answer_permission(pending.request_id, choice);
+            } else if pending.request_id < 1_000_000 {
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.answer_permission_option(pending.request_id, opt);
+                }
             }
             let tid = rt.current_turn_id;
             push_block_rt(
@@ -2840,8 +3329,25 @@ pub fn wire_permissions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             let Some(pending) = rt.permissions.pop_front() else {
                 return;
             };
-            if let Some(engine) = rt.engine.as_ref() {
-                engine.answer_permission_text(pending.request_id, trimmed.clone());
+            if let Some(fc) = rt
+                .fast_chat
+                .as_ref()
+                .filter(|fc| fc.owns_permission_request(pending.request_id))
+            {
+                let norm = trimmed.to_ascii_lowercase();
+                let choice = match norm.as_str() {
+                    "always" | "allow always" | "allow_always" | "always allow" => {
+                        PermissionChoice::AllowAlways
+                    }
+                    "allow" | "allow once" | "allow_once" | "yes" | "y" | "ok" | "approve"
+                    | "once" | "proceed" => PermissionChoice::AllowOnce,
+                    _ => PermissionChoice::Reject,
+                };
+                fc.answer_permission(pending.request_id, choice);
+            } else if pending.request_id < 1_000_000 {
+                if let Some(engine) = rt.engine.as_ref() {
+                    engine.answer_permission_text(pending.request_id, trimmed.clone());
+                }
             }
             let tid = rt.current_turn_id;
             push_block_rt(

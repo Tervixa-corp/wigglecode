@@ -1236,6 +1236,7 @@ impl AppWindow {
             "settingsQuery" | "settings_query" => set_if_diff!(d.settings_query, s(v)),
             "sidebarOpen" | "sidebar_open" => set_if_diff!(d.sidebar_open, b(v)),
             "auxOpen" | "aux_open" => set_if_diff!(d.aux_open, b(v)),
+            "codeChatMode" | "code_chat_mode" => set_if_diff!(d.code_chat_mode, i(v)),
             "rightTab" | "right_tab" => set_if_diff!(d.right_tab, i(v)),
             "settingsOpen" | "settings_open" => set_if_diff!(d.settings_open, b(v)),
             "settingsSection" | "settings_section" => set_if_diff!(d.settings_section, i(v)),
@@ -1285,7 +1286,9 @@ impl AppWindow {
             "close_tab" | "closeTab" => self.invoke_close_tab(i32_arg(0)),
             "close_active_tab" | "closeActiveTab" => self.invoke_close_active_tab(),
             "new_tab" | "newTab" => self.invoke_new_tab(),
-            "switch_right_tab" | "switchRightTab" => self.invoke_switch_right_tab(i32_arg(0)),
+            "select_right_tab" | "selectRightTab" | "switch_right_tab" | "switchRightTab" => {
+                self.invoke_switch_right_tab(i32_arg(0))
+            }
             "close_right_tab" | "closeRightTab" => self.invoke_close_right_tab(i32_arg(0)),
             "toggle_aux_panel" | "toggleAuxPanel" => self.invoke_toggle_aux_panel(),
             "new_session" | "newSession" => self.invoke_new_session(),
@@ -1758,5 +1761,12 @@ mod tests {
         ui.dispatch_ipc_json(r#"{"type":"call","name":"send_composer","args":["hello world"]}"#)
             .expect("call cb");
         assert!(called.get());
+
+        let switched_tab = Rc::new(std::cell::Cell::new(-1));
+        let switched_clone = switched_tab.clone();
+        ui.on_switch_right_tab(move |t| switched_clone.set(t));
+        ui.dispatch_ipc_json(r#"{"type":"call","name":"select_right_tab","args":[4]}"#)
+            .expect("select_right_tab");
+        assert_eq!(switched_tab.get(), 4);
     }
 }

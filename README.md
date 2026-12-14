@@ -1,19 +1,19 @@
-# Wiggle — Local-First AI Coding Workstation & Autonomous Agent
+# wigglecode — Local-First AI Coding Workstation & Autonomous Agent
 
-[![Release](https://img.shields.io/github/v/release/Tervixa-corp/Wiggle?style=flat-square&color=6366f1)](https://github.com/Tervixa-corp/Wiggle/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Tervixa-corp/wigglecode?style=flat-square&color=6366f1)](https://github.com/Tervixa-corp/wigglecode/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-10b981?style=flat-square)](https://github.com/Tervixa-corp/Wiggle/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-10b981?style=flat-square)](https://github.com/Tervixa-corp/wigglecode/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20WebView2%2FWebKit-f97316?style=flat-square)](https://www.rust-lang.org/)
 
-**Wiggle** is a fast, local-first **AI coding workstation** and **autonomous software engineering agent** built by **Tervixa Corporation** ([tervixa.in](https://tervixa.in)).
+**wigglecode** is a fast, local-first **AI coding workstation** and **autonomous software engineering agent** built by **Tervixa Corporation** ([tervixa.in](https://tervixa.in)).
 
-Wiggle wraps an isolated, bundled AI coding engine inside a sleek native desktop workbench (Rust + `tao` + `wry` WebView2 / WebKit) with **no exposed local HTTP listener**, built-in **MCP server** wiring, an **embedded live browser**, interactive **terminal**, **git diff review**, **Persistent 48h+ autonomous mode**, **per-model official thinking effort levels**, and an **Antigravity-inspired collapsible timeline** paired with a **Claude Code-style starburst spinner**.
+wigglecode wraps an isolated, bundled AI coding engine inside a sleek native desktop workbench (Rust + `tao` + `wry` WebView2 / WebKit) with **no exposed local HTTP listener**, built-in **MCP server** wiring, an **embedded live browser**, interactive **terminal**, **git diff review**, **Persistent 48h+ autonomous mode**, **per-model official thinking effort levels**, and an **Antigravity-inspired collapsible timeline** paired with a **Claude Code-style starburst spinner**.
 
 ---
 
 ## Download Latest Release (`v1.1.0`)
 
-Grab the right installer or archive for your PC from [**GitHub Releases**](https://github.com/Tervixa-corp/Wiggle/releases/latest):
+Grab the right installer or archive for your PC from [**GitHub Releases**](https://github.com/Tervixa-corp/wigglecode/releases/latest):
 
 | Platform | Architecture | Package |
 |---|---|---|
@@ -29,9 +29,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete list of changes between `v1.0.
 
 ## Key Features
 
-- **Standalone & Isolated Engine (`engine_env.rs`)** — Bundles the OpenCode CLI engine cleanly under Wiggle's own runtime config and system prompts; works out of the box without needing a separate global OpenCode install.
+- **Standalone & Isolated Engine (`engine_env.rs`)** — Bundles the OpenCode CLI engine cleanly under wigglecode's own runtime config and system prompts; works out of the box without needing a separate global OpenCode install.
 - **Built-in MCP Server & Live Browser (`mcp_server.rs`, `ui_bridge.rs`)** — Embedded WebView2/WebKit browser pane right beside the chat with DOM/accessibility inspection and interactive actions wired directly to the AI agent.
-- **Autonomous Persistent Mode (`persistent.rs`)** — Select `Build`, `Plan`, or `Persistent` to let Wiggle analyze, invent, edit, build, and verify continuously across cycles (48+ hours) with pause/resume/stop controls and a journal/ledger.
+- **Autonomous Persistent Mode (`persistent.rs`)** — Select `Build`, `Plan`, or `Persistent` to let wigglecode analyze, invent, edit, build, and verify continuously across cycles (48+ hours) with pause/resume/stop controls and a journal/ledger.
 - **Real Per-Model Thinking Effort Levels** — Dynamically queries exact supported thinking efforts directly from OpenCode ACP (`low`, `medium`, `high`, `max`, `none`, `default`) per model. Hover any model row to pick its thinking effort and switch models in one click.
 - **Enforced Local Permissions** — Three wired ACP permission modes right in the chat box:
   - **Request Review**: Auto-approves strictly read-only operations and prompts before edits, writes, deletes, or shell commands.

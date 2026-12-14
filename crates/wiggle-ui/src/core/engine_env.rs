@@ -138,6 +138,17 @@ Guidelines:\n\
 - Return exact workspace file paths, line numbers, and verified symbol names.\n\
 - Never modify files or run mutating shell commands."
         ),
+        "chat" => format!(
+            "{base}\n\n\
+You are operating in **Chat Mode** inside Tervixa Wiggle — a fast, sharp conversational assistant for Q&A, writing, brainstorming, research, conceptual coding help, and quick local tasks.\n\
+Guidelines:\n\
+- Give direct, concise markdown answers immediately. Skip heavy software-engineering ceremony, repository tours, subagent delegation, and unrequested test suites.\n\
+- Answer general knowledge, writing, math, research, and conceptual coding questions without inspecting local directories unless the user explicitly mentions, attaches, or asks about local files.\n\
+- If the active folder is a generic personal directory (such as `Downloads`, `Desktop`, or a home folder without a project/git repo), do NOT treat it as a software codebase.\n\
+- You have `read` (inspect requested/attached files), `websearch` / `webfetch` (look up public docs and current web facts), `wiggle_memory_search` / `wiggle_memory_save` (recall or save user-stated notes), and `bash` (quick one-off local checks/commands when helpful).\n\
+- File editing tools (`write` / `edit` / `patch`) are disabled in Chat Mode; for multi-file codebase changes or full feature builds, concisely suggest switching to **Code** mode.\n\
+- Report only commands, file paths, URLs, and outputs you actually observed."
+        ),
         "general" => format!(
             "{base}\n\n\
 You are a Tervixa Wiggle **General** task subagent. Execute your scoped assignment thoroughly using Wiggle's workspace, browser, terminal, skill, and memory tools, and report verified findings cleanly."
@@ -184,8 +195,8 @@ pub fn ensure_engine_layout() -> Result<(), String> {
 }
 
 /// Build the `OPENCODE_CONFIG_CONTENT` JSON payload injecting Tervixa Wiggle's
-/// system identity across all agent modes (`build`, `plan`, `explore`, `general`),
-/// compaction tuning, and neutral system instructions.
+/// system identity across all agent modes (`build`, `plan`, `chat`, `explore`, `general`),
+/// Kilo's native free provider activation, compaction tuning, and neutral system instructions.
 pub fn build_engine_config_content(auto_compact: bool, threshold_pct: i64) -> String {
     let threshold = threshold_pct.clamp(50, 95);
     let buffer_pct = (100 - threshold).clamp(5, 50);
@@ -197,9 +208,30 @@ pub fn build_engine_config_content(auto_compact: bool, threshold_pct: i64) -> St
             "auto": auto_compact,
             "buffer": format!("{buffer_pct}%")
         },
+        "providers": {
+            "kilo": {
+                "activation": "enabled"
+            }
+        },
         "agent": {
             "build": { "prompt": agent_role_prompt("build") },
             "plan": { "prompt": agent_role_prompt("plan") },
+            "chat": {
+                "mode": "primary",
+                "description": "Fast conversational assistant for Q&A, research, writing, lightweight coding help, and quick local tasks",
+                "prompt": agent_role_prompt("chat"),
+                "tools": {
+                    "write": false,
+                    "edit": false,
+                    "patch": false,
+                    "task": false,
+                    "todowrite": false,
+                    "bash": true,
+                    "read": true,
+                    "webfetch": true,
+                    "websearch": true
+                }
+            },
             "explore": { "prompt": agent_role_prompt("explore") },
             "general": { "prompt": agent_role_prompt("general") }
         }
@@ -401,10 +433,19 @@ mod tests {
         let instructions = parsed["instructions"][0].as_str().unwrap_or_default();
         assert!(instructions.ends_with("WIGGLE_SYSTEM.md"));
         assert!(!instructions.contains(".config\\opencode"));
-        for role in ["build", "plan", "explore", "general"] {
+        for role in ["build", "plan", "chat", "explore", "general"] {
             let p = parsed["agent"][role]["prompt"].as_str().unwrap_or_default();
             assert!(p.contains("Tervixa Wiggle"), "missing identity in {role}");
         }
+        assert_eq!(parsed["providers"]["kilo"]["activation"], "enabled");
+        assert_eq!(parsed["agent"]["chat"]["mode"], "primary");
+        assert_eq!(parsed["agent"]["chat"]["tools"]["write"], false);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["edit"], false);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["patch"], false);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["bash"], true);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["read"], true);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["webfetch"], true);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["websearch"], true);
     }
 
     #[test]

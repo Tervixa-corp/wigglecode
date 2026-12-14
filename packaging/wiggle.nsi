@@ -14,7 +14,7 @@ SetCompressorDictSize 64
 !include "LogicLib.nsh"
 !include "TextFunc.nsh"
 
-!define APP_NAME        "Wiggle"
+!define APP_NAME        "wigglecode"
 !ifndef APP_VERSION
   !define APP_VERSION   "1.1.0"
 !endif

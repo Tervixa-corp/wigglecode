@@ -100,8 +100,8 @@ jobs:
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
-            <key>CFBundleName</key><string>Wiggle</string>
-            <key>CFBundleDisplayName</key><string>Wiggle</string>
+            <key>CFBundleName</key><string>wigglecode</string>
+            <key>CFBundleDisplayName</key><string>wigglecode</string>
             <key>CFBundleIdentifier</key><string>in.tervixa.wiggle</string>
             <key>CFBundleVersion</key><string>${VER}</string>
             <key>CFBundleShortVersionString</key><string>${VER}</string>
@@ -112,7 +112,7 @@ jobs:
           EOF
 
           tar -czf "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.tar.gz" -C dist Wiggle.app
-          hdiutil create -volname "Wiggle" -srcfolder "$APP_DIR" -ov -format UDZO "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.dmg" || true
+          hdiutil create -volname "wigglecode" -srcfolder "$APP_DIR" -ov -format UDZO "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.dmg" || true
       - uses: actions/upload-artifact@v4
         with:
           name: wiggle-macos-${{ matrix.arch }}

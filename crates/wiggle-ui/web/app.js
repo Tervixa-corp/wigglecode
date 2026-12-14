@@ -1,5 +1,5 @@
 import { icon, logoMarkSvg, wiggleHeroSvg, wiggleBrandLockupHtml } from './icons.js';
-import { esc, renderTranscriptBlocks } from './markdown.js';
+import { esc, renderTranscriptBlocks, renderFollowUpChips } from './markdown.js';
 import { renderExplorerBody, renderLocalBrowserSitesHtml, renderLocalBrowserHomeHtml } from './explorer.js';
 import { renderSettingsOverlay, renderSettingsNav, renderSettingsContentInner, renderModals } from './overlays.js';
 import {
@@ -33,8 +33,103 @@ let recentToggleKey = '';
 let recentToggleAt = 0;
 let lastSettingsOpen = null;
 let pendingHomeComposerTop = null;
+let composerHintText = '';
+let composerHintTimer = null;
+
+const INLINE_SLASH_CMDS = new Set([
+  '/new',
+  '/clear',
+  '/model',
+  '/help',
+  '/compact',
+  '/review',
+  '/undo',
+  '/redo',
+  '/persistent',
+]);
+
+function isInlineComposerCommand(rawText) {
+  const t = String(rawText || '').trim();
+  if (!t) return false;
+  if (t.startsWith('!')) return true;
+  if (!t.startsWith('/')) return false;
+  const cmd = t.split(/\s+/)[0].toLowerCase();
+  return INLINE_SLASH_CMDS.has(cmd);
+}
+
+function formatModelDisplayLabel(raw) {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+  const stripped = input.replace(/^(?:(?:kilo|opencode)\s*[\/·]\s*)+/i, '').trim();
+  return stripped || input;
+}
+
+function isKiloModelId(rawId) {
+  const norm = String(rawId || '')
+    .trim()
+    .replace(/^kilo\//i, '')
+    .toLowerCase();
+  if (!norm) return false;
+  return (
+    norm === 'kilo-auto/free' ||
+    norm === 'openrouter/free' ||
+    norm === 'reflection/beam-contributor' ||
+    norm === 'stealth/glyph-cluster' ||
+    norm.endsWith(':free')
+  );
+}
+
+function showComposerHint(msg, ms = 3600) {
+  composerHintText = String(msg || '');
+  if (composerHintTimer) {
+    clearTimeout(composerHintTimer);
+    composerHintTimer = null;
+  }
+  if (composerHintText && ms > 0) {
+    composerHintTimer = setTimeout(() => {
+      composerHintText = '';
+      composerHintTimer = null;
+      if (currentState) updateComposerStatusSlot(currentState);
+    }, ms);
+  }
+  if (currentState) updateComposerStatusSlot(currentState);
+}
+
+function prefillComposerAndFocus(text) {
+  const val = String(text ?? '');
+  const inp = document.getElementById('composer-input');
+  if (inp) {
+    inp.value = val;
+    inp.focus();
+    const len = val.length;
+    try {
+      inp.setSelectionRange(len, len);
+    } catch {}
+    autoResizeComposer(inp);
+  }
+  lastSyncedComposer = val;
+  setProp('composer', val, true);
+  callRust('composer_edited', [val]);
+}
+
+function submitComposerValue(rawVal) {
+  const val = String(rawVal ?? '');
+  if (val.trim() === '!') {
+    prefillComposerAndFocus('! ');
+    showComposerHint('Enter a command after ! (e.g. ! git status or ! dir)');
+    return;
+  }
+  composerHistoryMode = false;
+  showComposerHint('');
+  if (!isInlineComposerCommand(val)) {
+    playSendTransition(val);
+    document.querySelectorAll('.composer-box').forEach((b) => b.classList.add('is-glow-off'));
+  }
+  callRust('send_composer', [val]);
+}
 
 function playSendTransition(rawText) {
+  if (isInlineComposerCommand(rawText)) return;
   const text = String(rawText || '').trim();
   const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (reduced) return;
@@ -665,18 +760,25 @@ function closeMenus() {
 
 function buildCmdkItems(s, query = '') {
   if (!s) return [];
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
   const items = [
     { group: 'Actions', id: 'act:new-chat', label: 'New chat session', ico: 'pencil', kbd: 'Ctrl+N', run: () => callRust('new_session') },
-    { group: 'Actions', id: 'act:browser', label: 'Open Local Browser & Google Search', ico: 'globe', kbd: 'Panel', run: () => { if (!s.auxOpen) callRust('toggle_aux_panel'); callRust('select_right_tab', [0]); } },
-    { group: 'Actions', id: 'act:files', label: 'Open Workspace Files', ico: 'folder', kbd: 'Panel', run: () => { if (!s.auxOpen) callRust('toggle_aux_panel'); callRust('select_right_tab', [1]); } },
-    { group: 'Actions', id: 'act:terminal', label: 'Open Interactive Terminal', ico: 'terminal', kbd: 'Panel', run: () => { if (!s.auxOpen) callRust('toggle_aux_panel'); callRust('select_right_tab', [2]); } },
-    { group: 'Actions', id: 'act:changes', label: 'Open Git Changes & Diff', ico: 'gitBranch', kbd: 'Panel', run: () => { if (!s.auxOpen) callRust('toggle_aux_panel'); callRust('select_right_tab', [3]); } },
+    { group: 'Actions', id: 'act:browser', label: 'Open Local Browser & Google Search', ico: 'globe', kbd: 'Panel', run: () => callRust('switch_right_tab', [0]) },
+    { group: 'Actions', id: 'act:files', label: 'Open Workspace Files', ico: 'folder', kbd: 'Panel', run: () => callRust('switch_right_tab', [1]) },
+    ...(!isChatMode
+      ? [
+          { group: 'Actions', id: 'act:terminal', label: 'Open Interactive Terminal', ico: 'terminal', kbd: 'Panel', run: () => callRust('switch_right_tab', [2]) },
+          { group: 'Actions', id: 'act:changes', label: 'Open Git Changes & Diff', ico: 'gitBranch', kbd: 'Panel', run: () => callRust('switch_right_tab', [3]) },
+        ]
+      : []),
+    { group: 'Actions', id: 'act:usage', label: 'Open Usage & Quota', ico: 'barChart', kbd: 'Panel', run: () => callRust('switch_right_tab', [4]) },
     { group: 'Actions', id: 'act:theme', label: s.isLight ? 'Switch to Obsidian Dark theme' : 'Switch to Porcelain Light theme', ico: s.isLight ? 'moon' : 'sun', kbd: 'Theme', run: () => callRust('select_palette', [s.isLight ? 'wiggle' : 'wiggle-light']) },
     { group: 'Actions', id: 'act:project', label: 'Switch workspace folder...', ico: 'folderOpen', kbd: 'Ctrl+O', run: () => setProp('projectPickerOpen', true) },
     { group: 'Actions', id: 'act:compact', label: 'Compact conversation context', ico: 'sparkles', kbd: '/compact', run: () => callRust('compact_context') },
+    { group: 'Actions', id: 'act:clear', label: 'Clear current conversation', ico: 'trash2', kbd: '/clear', run: () => callRust('send_composer', ['/clear']) },
     { group: 'Actions', id: 'act:settings', label: 'Open Settings', ico: 'settings', kbd: 'Prefs', run: () => setProp('settingsOpen', true) },
     { group: 'Actions', id: 'act:replay-splash', label: 'Replay startup splash screen', ico: 'sparkles', kbd: 'Intro', run: () => { if (typeof window.__wigglePlaySplash === 'function') window.__wigglePlaySplash({ replay: true }); } },
-    { group: 'Actions', id: 'act:restart', label: 'Restart Wiggle Engine', ico: 'refreshCw', kbd: 'ACP', run: () => callRust('restart_engine') },
+    { group: 'Actions', id: 'act:restart', label: 'Restart Wiggle Engine', ico: 'refreshCw', kbd: isChatMode ? 'Engine' : 'ACP', run: () => callRust('restart_engine') },
   ];
   for (const sess of (s.sessions || []).slice(0, 12)) {
     items.push({
@@ -693,7 +795,7 @@ function buildCmdkItems(s, query = '') {
     items.push({
       group: 'Models',
       id: `model:${m.value}`,
-      label: m.label || m.value,
+      label: formatModelDisplayLabel(m.label || m.value),
       sub: m.description || 'Model',
       ico: 'sparkles',
       kbd: m.selected ? 'Active' : '',
@@ -1211,7 +1313,7 @@ function getLivePrimitiveRole(el) {
   if (el.classList.contains('acts-label')) return 'label:acts';
   if (el.classList.contains('acts-toggle')) return 'acts:toggle';
   if (el.classList.contains('acts-caret')) return 'acts:caret';
-  if (el.classList.contains('acts-elapsed')) return 'acts:elapsed';
+  if (el.classList.contains('acts-elapsed') || el.classList.contains('acts-live-elapsed')) return 'acts:elapsed';
   return '';
 }
 
@@ -1799,9 +1901,11 @@ function patchTopBar(s) {
       ${localPop.manageMenu ? `<div class="header-menu" data-pop-key="manageMenu" style="top:calc(100% + 6px);right:0;min-width:210px">
         <button type="button" class="header-menu-item" data-action="fork-session">${icon('gitFork')} <span>Fork thread</span></button>
         <button type="button" class="header-menu-item" data-action="compact-context">${icon('sparkles')} <span>Compact context</span></button>
-        <button type="button" class="header-menu-item" data-action="run-review">${icon('fileDiff')} <span>Run code review</span></button>
+        ${codeMode
+          ? `<button type="button" class="header-menu-item" data-action="run-review">${icon('fileDiff')} <span>Run code review</span></button>`
+          : `<button type="button" class="header-menu-item" data-action="clear-chat">${icon('trash2')} <span>Clear chat</span></button>`}
         <div class="header-menu-sep"></div>
-        <button type="button" class="header-menu-item" data-action="open-external-terminal">${icon('terminal')} <span>Open external shell</span></button>
+        ${codeMode ? `<button type="button" class="header-menu-item" data-action="open-external-terminal">${icon('terminal')} <span>Open external shell</span></button>` : ''}
         <button type="button" class="header-menu-item" data-action="restart-engine">${icon('refreshCw')} <span>Restart engine</span></button>
       </div>` : ''}
     </div>`);
@@ -2044,16 +2148,25 @@ function patchComposerSection(s, isHome) {
     { value: 'persistent', label: 'Persistent' },
   ];
 
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
+  const intentPrompts = isChatMode
+    ? [
+        ['sparkles', 'Brainstorm & clarify', 'Help me brainstorm and structure ideas for...'],
+        ['terminal', 'Run a quick command', '! '],
+        ['messageSquare', 'Draft or summarize', 'Draft a concise summary or message for...'],
+        ['sliders', 'Compare options', 'Compare the trade-offs between these options...'],
+      ]
+    : [
+        ['folderOpen', 'Map repository', 'Explore this repository architecture, entry points, and modules'],
+        ['fileDiff', 'Review diff', 'Inspect git status and uncommitted changes for bugs or regressions'],
+        ['terminal', 'Run build & tests', 'Detect test suite, run tests, and diagnose any failures'],
+        ['key', 'Inspect providers & MCP', 'Explain available model providers and configured MCP servers'],
+      ];
   const recentThreads = (s.sessions || []).filter((x) => !x.active).slice(0, 3);
   const suggested = isHome
     ? `<div style="display:flex;flex-direction:column;gap:14px">
         <div class="studio-intent-pills">
-          ${[
-            ['folderOpen', 'Map repository', 'Explore this repository architecture, entry points, and modules'],
-            ['fileDiff', 'Review diff', 'Inspect git status and uncommitted changes for bugs or regressions'],
-            ['terminal', 'Run build & tests', 'Detect test suite, run tests, and diagnose any failures'],
-            ['key', 'Inspect providers & MCP', 'Explain available model providers and configured MCP servers'],
-          ].map(([ico, lbl, prm]) => `<button type="button" class="studio-intent-pill" data-action="send-prompt" data-prompt="${esc(prm)}">
+          ${intentPrompts.map(([ico, lbl, prm]) => `<button type="button" class="studio-intent-pill" data-action="send-prompt" data-prompt="${esc(prm)}">
             ${icon(ico)}
             <span>${esc(lbl)}</span>
           </button>`).join('')}
@@ -2228,6 +2341,12 @@ function modelBrandIcon(val, label) {
   if (/perplexity|sonar/.test(s)) {
     return `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="#22d3ee" stroke-width="1.3" d="M8 1.8v12.4M2.5 5.2h11v5.6h-11V5.2Zm1.4-3L8 5.2l4.1-3M3.9 13.8 8 10.8l4.1 3"/></svg>`;
   }
+  if (/kilo/.test(s)) {
+    return `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="3.2" fill="#facc15"/><path fill="#18181b" d="M5.1 4.4h1.6v3.1l3-3.1h2L8.3 7.9l3.6 3.7h-2.1L6.7 8.4v3.2H5.1V4.4Z"/></svg>`;
+  }
+  if (/nvidia|nemotron/.test(s)) {
+    return `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="#76b900" d="M2.2 8.2C3.4 5.4 6 3.8 8.9 3.8c2.2 0 4 .9 4.9 2.3-1.1-.4-2.3-.5-3.5-.3-2 .3-3.6 1.5-4.4 3.2.9-.8 2.1-1.3 3.4-1.3 1.7 0 3.2.8 4.1 2.1-1 1.4-2.7 2.4-4.7 2.4-2.9 0-5.4-1.7-6.5-4Z"/></svg>`;
+  }
   if (/cohere|command/.test(s)) {
     return `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="2" y="3" width="12" height="5" rx="2.5" fill="#f472b6"/><circle cx="5.2" cy="11.2" r="2.2" fill="#fb7185"/></svg>`;
   }
@@ -2238,7 +2357,7 @@ function modelBrandIcon(val, label) {
     try { return JSON.parse(s.modelEffortsJson || '{}') || {}; } catch { return {}; }
   })();
   const modelPop = s.modelPickerOpen
-    ? `<div class="agent-menu model-picker-ref" data-pop-key="modelPicker" style="left:0;right:auto;bottom:calc(100% + 8px);top:auto;width:min(340px, calc(100vw - 88px))">
+    ? `<div id="model-picker-el" class="agent-menu model-picker-ref" data-pop-key="modelPicker" style="left:0;right:auto;bottom:calc(100% + 8px);top:auto;width:min(340px, calc(100vw - 88px))">
         <div class="model-picker-header">
           <span class="model-picker-heading">Model</span>
           <button type="button" class="model-free-chip${s.freeOnly ? ' active' : ''}" data-action="toggle-free-only">Free</button>
@@ -2252,9 +2371,10 @@ function modelBrandIcon(val, label) {
               ? modelEffortsMap[m.value]
               : (m.selected ? efforts : null);
             const hasEff = Array.isArray(known) && known.length > 0;
+            const displayLabel = formatModelDisplayLabel(m.label || m.value);
             return `<button type="button" class="model-ref-row${m.selected ? ' active' : ''}" data-action="select-model" data-val="${esc(m.value)}">
               <span class="model-ref-ico">${modelBrandIcon(m.value, m.label)}</span>
-              <span class="model-ref-name">${esc((m.label || '').replace(/opencode\s*[\/·]\s*/gi, '').replace(/\s*\(?\bfree\b\)?/gi, '').trim())}${m.selected && hasEff && s.effortLabel ? ` <span class="model-ref-effort">${esc(s.effortLabel)}</span>` : ''}</span>
+              <span class="model-ref-name">${esc(displayLabel)}${m.selected && hasEff && s.effortLabel ? ` <span class="model-ref-effort">${esc(s.effortLabel)}</span>` : ''}</span>
               ${hasEff ? `<span class="model-ref-chev">${icon('chevronRight')}</span>` : ''}
             </button>`;
           }).join('')}
@@ -2341,7 +2461,7 @@ function modelBrandIcon(val, label) {
       <div id="composer-box-el" class="composer-box">
         <div id="composer-chips-slot"></div>
         <div id="composer-shell-pill-slot"></div>
-        <textarea id="composer-input" rows="2" placeholder="Ask Wiggle anything... (@ file, / command, ! shell, Shift+Enter newline)"></textarea>
+        <textarea id="composer-input" rows="2" placeholder="${isChatMode ? 'Chat freely, ask anything, or ! command...' : 'Ask Wiggle anything... (@ file, / command, ! shell, Shift+Enter newline)'}"></textarea>
         <div class="composer-row">
           <div class="composer-context">
             <div id="composer-agent-slot" class="composer-context-agent"></div>
@@ -2410,11 +2530,17 @@ function modelBrandIcon(val, label) {
     boxEl.classList.toggle('persistent-mode', (s.modeId || 'build') === 'persistent');
   }
   patchRegion('composer-chips-slot', chipsHtml);
-  patchRegion('composer-shell-pill-slot', isShellCmd ? `<div style="padding:6px 12px 0"><span class="shell-mode-pill">${icon('terminal')} ConPTY shell command (!)</span></div>` : '');
+  patchRegion('composer-shell-pill-slot', isShellCmd ? `<div style="padding:6px 12px 0"><span class="shell-mode-pill">${icon('terminal')} ${isChatMode ? 'Quick shell command (!)' : 'ConPTY shell command (!)'}</span></div>` : '');
 
   const inp = document.getElementById('composer-input');
   const nextComposer = s.composer || '';
   if (inp) {
+    const targetPlaceholder = isChatMode
+      ? 'Chat freely, ask anything, or ! command...'
+      : 'Ask Wiggle anything... (@ file, / command, ! shell, Shift+Enter newline)';
+    if (inp.getAttribute('placeholder') !== targetPlaceholder) {
+      inp.setAttribute('placeholder', targetPlaceholder);
+    }
     const clearedByRust = nextComposer === '' && lastSyncedComposer !== '';
     if ((inp !== document.activeElement || clearedByRust) && inp.value !== nextComposer) {
       inp.value = nextComposer;
@@ -2424,6 +2550,14 @@ function modelBrandIcon(val, label) {
   lastSyncedComposer = nextComposer;
 
   const activeModelObj = (s.models || []).find((m) => m.selected) || {};
+  const activeModelId = activeModelObj.value || '';
+  const isKiloChat = activeModelId
+    ? isKiloModelId(activeModelId)
+    : (String(s.activeProvider || '').toLowerCase() === 'kilo' || /kilo.*free/i.test(s.engineInfo || ''));
+  const chatModeBadgeHtml = isKiloChat
+    ? `<span class="chat-mode-badge" title="Fast Chat via Kilo AI Gateway · Free models reset hourly (200 req/hr per IP)"><span class="chat-mode-badge-dot"></span>Fast Chat · Hourly Free</span>`
+    : `<span class="chat-mode-badge is-light-mode" title="Fast Chat Light Mode · Conversational assistant without coding ceremony"><span class="chat-mode-badge-dot"></span>Fast Chat · Light Mode</span>`;
+  const activeModelDisplay = formatModelDisplayLabel(s.modelLabel || activeModelObj.label || activeModelObj.value || '');
   const activeModelHasEff = (() => {
     const known = Object.prototype.hasOwnProperty.call(modelEffortsMap, activeModelObj.value || '')
       ? modelEffortsMap[activeModelObj.value || '']
@@ -2431,17 +2565,22 @@ function modelBrandIcon(val, label) {
     return Array.isArray(known) && known.length > 0;
   })();
   patchRegion('composer-agent-slot', `<button type="button" class="icon-button" data-action="pick-attachment" title="Attach file or image">${icon('paperclip')}</button>
-    <div class="mode-pills">
+    ${isChatMode
+      ? chatModeBadgeHtml
+      : `<div class="mode-pills">
       ${modes.map((m) => `<button type="button" class="mode-pill${(s.modeId || 'build') === m.value ? ' active' : ''}" data-action="select-mode" data-val="${esc(m.value)}">${esc(m.label)}</button>`).join('')}
-    </div>
+    </div>`}
     <div class="context-group" style="position:relative">
       <button type="button" class="agent-trigger" data-action="toggle-model-picker">
         <span class="model-ref-ico">${modelBrandIcon(activeModelObj.value || '', s.modelLabel || '')}</span>
-        <span class="agent-name">${esc((s.modelLabel || '').replace(/opencode\s*[\/·]\s*/gi, '').replace(/\s*\(?\bfree\b\)?/gi, '').trim())}${activeModelHasEff && s.effortLabel ? ` <span class="model-ref-effort">${esc(s.effortLabel)}</span>` : ''}</span>
+        <span class="agent-name">${esc(activeModelDisplay)}${activeModelHasEff && s.effortLabel ? ` <span class="model-ref-effort">${esc(s.effortLabel)}</span>` : ''}</span>
         ${icon('chevronDown')}
       </button>
       ${modelPop}
     </div>`);
+  if (s.modelPickerOpen) {
+    wireModelPickerHover(document.getElementById('model-picker-el'));
+  }
 
   patchRegion('composer-local-slot', `<button type="button" class="picker-trigger" data-action="toggle-local-menu">
       ${permMode === 'turbo' ? icon('shieldCheck') : (permMode === 'auto' ? icon('shield') : icon('lock'))}
@@ -2481,13 +2620,16 @@ function modelBrandIcon(val, label) {
 
 function patchHomeHero(s) {
   const { hm, meridiem, period } = getHubClockInfo();
-  const hasErr = Boolean(s.noticeIsError) || /error|failed/i.test(s.status || '');
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
+  const greetingHtml = isChatMode
+    ? `Good ${period} — ready to chat &amp; explore`
+    : `Good ${period} — ready to build in <strong>${esc(s.workspace || 'your workspace')}</strong>`;
   patchRegion('home-hero-slot', `<div class="studio-hub-header">
       <div class="studio-hub-clock-row">
         <span id="studio-clock-hm" class="studio-hub-clock">${hm}</span>
         <span id="studio-clock-ampm" class="studio-hub-meridiem">${meridiem}</span>
       </div>
-      <p class="studio-hub-greeting">Good ${period} — ready to build in <strong>${esc(s.workspace || 'your workspace')}</strong></p>
+      <p class="studio-hub-greeting">${greetingHtml}</p>
     </div>`);
 }
 
@@ -2495,9 +2637,21 @@ function updateComposerStatusSlot(_s) {
   const wrap = document.getElementById('composer-status-slot');
   const left = document.getElementById('composer-status-left');
   const right = document.getElementById('composer-status-right');
+  if (composerHintText) {
+    if (left) left.textContent = composerHintText;
+    if (right) right.textContent = '';
+    if (wrap) {
+      wrap.classList.add('is-hint');
+      wrap.style.display = 'flex';
+    }
+    return;
+  }
   if (left) left.textContent = '';
   if (right) right.textContent = '';
-  if (wrap) wrap.style.display = 'none';
+  if (wrap) {
+    wrap.classList.remove('is-hint');
+    wrap.style.display = 'none';
+  }
 }
 
 function patchThreadRibbon(s) {
@@ -2599,9 +2753,9 @@ function patchChatPane(s, { animateNewMsgs = false } = {}) {
     : '';
   patchRegion('scroll-bottom-slot', scrollBottomHtml);
 
-  const followupsHtml = !s.isBusy && (s.followups || []).length
-    ? `<div class="followup-chips">${s.followups.map((f) => `<button type="button" class="followup-chip" data-action="send-prompt" data-prompt="${esc(f.prompt)}">${icon('sparkles')}<span>${esc(f.label)}</span></button>`).join('')}</div>`
-    : '';
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
+  const hadErr = Boolean(s.lastError) || (s.items || []).some((it) => it.failed);
+  const followupsHtml = !s.isBusy ? renderFollowUpChips(s.followups, isChatMode, hadErr) : '';
   patchRegion('followup-chips-slot', followupsHtml);
 
   patchComposerSection(s, false);
@@ -2666,6 +2820,97 @@ function captureClosingPopGhosts(nextPops) {
   }
 }
 
+function wireModelPickerHover(pickerEl) {
+  if (!pickerEl || pickerEl._hoverWired) return;
+  pickerEl._hoverWired = true;
+  const sub = pickerEl.querySelector('.model-effort-submenu');
+  if (!sub) return;
+
+  let hideTimer = null;
+  const clearHide = () => {
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+  };
+  const hideSub = () => {
+    clearHide();
+    hideTimer = setTimeout(() => {
+      if (!sub.isConnected) return;
+      sub.style.display = 'none';
+      sub.dataset.targetModel = '';
+    }, 140);
+  };
+  const showSubForRow = (row) => {
+    clearHide();
+    const rowVal = row.getAttribute('data-val') || '';
+    if (!rowVal) return;
+    let map = {};
+    try { map = JSON.parse(currentState?.modelEffortsJson || '{}') || {}; } catch { map = {}; }
+    const activeModel = (currentState?.models || []).find((m) => m.selected)?.value || '';
+    const activeEfforts = currentState?.efforts || [];
+    const rowEfforts = Object.prototype.hasOwnProperty.call(map, rowVal)
+      ? map[rowVal]
+      : (rowVal === activeModel ? activeEfforts : null);
+    if (!Array.isArray(rowEfforts) || rowEfforts.length === 0) {
+      sub.style.display = 'none';
+      sub.dataset.targetModel = '';
+      return;
+    }
+    const activeEffVal = (activeEfforts.find((e) => e.selected) || {}).value || '';
+    const sameModelOpen = sub.dataset.targetModel === rowVal && sub.style.display !== 'none';
+    if (!sameModelOpen) {
+      sub.dataset.targetModel = rowVal;
+      sub.innerHTML = `<div class="model-picker-heading" style="padding:6px 10px 4px">Thinking effort</div>` +
+        rowEfforts.map((ef) => {
+          const isSelected = rowVal === activeModel && (ef.selected || ef.value === activeEffVal);
+          return `<button type="button" class="model-ref-row${isSelected ? ' active' : ''}" data-action="select-effort" data-val="${esc(ef.value)}">
+            <span class="model-ref-name">${esc(ef.label)}</span>
+            ${isSelected ? `<span class="model-ref-check">${icon('check')}</span>` : ''}
+          </button>`;
+        }).join('');
+    }
+    const rowRect = row.getBoundingClientRect();
+    const popRect = pickerEl.getBoundingClientRect();
+    const topOffset = Math.max(8, Math.min(rowRect.top - popRect.top, Math.max(8, popRect.height - 140)));
+    sub.style.top = `${topOffset}px`;
+    sub.style.bottom = 'auto';
+    if (sub.style.display === 'none') {
+      sub.style.display = '';
+      playEnterMorph(sub, 'popover');
+    }
+  };
+
+  pickerEl.addEventListener('mouseover', (e) => {
+    if (e.target.closest('.model-effort-submenu')) {
+      clearHide();
+      return;
+    }
+    const row = e.target.closest('.model-ref-row[data-action="select-model"]');
+    if (row && pickerEl.contains(row)) {
+      showSubForRow(row);
+    } else {
+      hideSub();
+    }
+  });
+  pickerEl.addEventListener('focusin', (e) => {
+    const row = e.target.closest('.model-ref-row[data-action="select-model"]');
+    if (row && pickerEl.contains(row)) {
+      showSubForRow(row);
+    }
+  });
+  pickerEl.addEventListener('mouseout', (e) => {
+    const to = e.relatedTarget;
+    if (to && pickerEl.contains(to)) {
+      if (to.closest('.model-effort-submenu') || to.closest('.model-ref-row[data-action="select-model"]')) {
+        return;
+      }
+    }
+    hideSub();
+  });
+  pickerEl.addEventListener('mouseleave', hideSub);
+}
+
 function animateOpenedPops(nextPops) {
   for (const [key, isOpen] of Object.entries(nextPops)) {
     const wasOpen = Boolean(prevPopMap.get(key));
@@ -2680,61 +2925,6 @@ function animateOpenedPops(nextPops) {
           16,
           8
         );
-        if (key === 'modelPicker') {
-          const sub = el.querySelector('.model-effort-submenu');
-          const rows = el.querySelectorAll('.model-ref-row[data-action="select-model"]');
-          if (sub && rows.length) {
-            let hideTimer = null;
-            const showSubForRow = (row) => {
-              clearTimeout(hideTimer);
-              const rowVal = row.getAttribute('data-val') || '';
-              let map = {};
-              try { map = JSON.parse(currentState?.modelEffortsJson || '{}') || {}; } catch { map = {}; }
-              const activeModel = (currentState?.models || []).find((m) => m.selected)?.value || '';
-              const activeEfforts = currentState?.efforts || [];
-              const rowEfforts = Object.prototype.hasOwnProperty.call(map, rowVal)
-                ? map[rowVal]
-                : (rowVal === activeModel ? activeEfforts : null);
-              if (!Array.isArray(rowEfforts) || rowEfforts.length === 0) {
-                sub.style.display = 'none';
-                return;
-              }
-              const activeEffVal = (activeEfforts.find((e) => e.selected) || {}).value || '';
-              sub.dataset.targetModel = rowVal;
-              sub.innerHTML = `<div class="model-picker-heading" style="padding:6px 10px 4px">Thinking effort</div>` +
-                rowEfforts.map((ef) => {
-                  const isSelected = rowVal === activeModel && (ef.selected || ef.value === activeEffVal);
-                  return `<button type="button" class="model-ref-row${isSelected ? ' active' : ''}" data-action="select-effort" data-val="${esc(ef.value)}">
-                    <span class="model-ref-name">${esc(ef.label)}</span>
-                    ${isSelected ? `<span class="model-ref-check">${icon('check')}</span>` : ''}
-                  </button>`;
-                }).join('');
-              const rowRect = row.getBoundingClientRect();
-              const popRect = el.getBoundingClientRect();
-              const topOffset = Math.max(8, Math.min(rowRect.top - popRect.top, Math.max(8, popRect.height - 140)));
-              sub.style.top = `${topOffset}px`;
-              sub.style.bottom = 'auto';
-              if (sub.style.display === 'none') {
-                sub.style.display = '';
-                playEnterMorph(sub, 'popover');
-              }
-            };
-            const hideSub = () => {
-              clearTimeout(hideTimer);
-              hideTimer = setTimeout(() => {
-                sub.style.display = 'none';
-              }, 140);
-            };
-            rows.forEach((row) => {
-              row.addEventListener('mouseenter', () => showSubForRow(row));
-              row.addEventListener('focus', () => showSubForRow(row));
-              row.addEventListener('mouseleave', hideSub);
-            });
-            sub.addEventListener('mouseenter', () => clearTimeout(hideTimer));
-            sub.addEventListener('mouseleave', hideSub);
-            el.addEventListener('mouseleave', hideSub);
-          }
-        }
       }
     }
     prevPopMap.set(key, isOpen);
@@ -3184,6 +3374,7 @@ document.addEventListener('click', (e) => {
       const nextId = Number(btn.getAttribute('data-id'));
       const isDockToggle = btn.hasAttribute('data-dock-toggle');
       closeMenus();
+      if (currentState?.modelPickerOpen) setProp('modelPickerOpen', false);
       setProp('settingsOpen', false);
       if (isDockToggle && currentState?.auxOpen && currentState.rightTab === nextId) {
         callRust('toggle_aux_panel');
@@ -3318,6 +3509,7 @@ document.addEventListener('click', (e) => {
       break;
     case 'fork-session': closeMenus(); callRust('fork_session'); break;
     case 'compact-context': closeMenus(); callRust('compact_context'); break;
+    case 'clear-chat': closeMenus(); callRust('send_composer', ['/clear']); break;
     case 'run-review': closeMenus(); callRust('run_review'); break;
     case 'restart-engine': closeMenus(); callRust('restart_engine'); break;
     case 'open-external-terminal': closeMenus(); callRust('open_external_terminal'); break;
@@ -3341,18 +3533,22 @@ document.addEventListener('click', (e) => {
     }
     case 'send-prompt': {
       const promptText = btn.getAttribute('data-prompt') || '';
-      playSendTransition(promptText);
-      document.querySelectorAll('.composer-box').forEach((b) => b.classList.add('is-glow-off'));
+      if (/\s$/.test(promptText)) {
+        prefillComposerAndFocus(promptText);
+        break;
+      }
+      showComposerHint('');
+      if (!isInlineComposerCommand(promptText)) {
+        playSendTransition(promptText);
+        document.querySelectorAll('.composer-box').forEach((b) => b.classList.add('is-glow-off'));
+      }
       callRust('send_prompt', [promptText]);
       break;
     }
     case 'send-composer': {
       const box = document.getElementById('composer-input');
       const val = box ? box.value : (currentState?.composer || '');
-      composerHistoryMode = false;
-      playSendTransition(val);
-      document.querySelectorAll('.composer-box').forEach((b) => b.classList.add('is-glow-off'));
-      callRust('send_composer', [val]);
+      submitComposerValue(val);
       break;
     }
     case 'steer-turn': {
@@ -3377,6 +3573,7 @@ document.addEventListener('click', (e) => {
       const targetModel = btn.closest('.model-effort-submenu')?.dataset?.targetModel || '';
       const activeModel = (currentState?.models || []).find((m) => m.selected)?.value || '';
       closeMenus();
+      setProp('modelPickerOpen', false);
       if (targetModel && targetModel !== activeModel) {
         callRust('select_model', [targetModel]);
       }
@@ -3670,6 +3867,9 @@ document.addEventListener('input', (e) => {
   switch (el.id) {
     case 'composer-input':
       composerHistoryMode = false;
+      if (composerHintText && el.value.trim() !== '!') {
+        showComposerHint('');
+      }
       autoResizeComposer(el);
       callRust('composer_edited', [el.value]);
       break;
@@ -3896,10 +4096,7 @@ document.addEventListener('keydown', (e) => {
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      composerHistoryMode = false;
-      playSendTransition(el.value);
-      document.querySelectorAll('.composer-box').forEach((b) => b.classList.add('is-glow-off'));
-      callRust('send_composer', [el.value]);
+      submitComposerValue(el.value);
       return;
     }
     const atTop = el.selectionStart === 0 && el.selectionEnd === 0;

@@ -108,11 +108,33 @@ pub struct Session {
     pub is_opencode: bool,
     #[serde(default)]
     pub archived: bool,
+    /// Per-session mode: `""` (unset), `"code"`, or `"chat"`.
+    #[serde(default)]
+    pub workspace_mode: String,
+    /// Serialized Fast Chat turn history for session/restart persistence.
+    #[serde(default)]
+    pub fast_chat_history: Vec<crate::engine::fast_chat::SavedChatMessage>,
     #[serde(default)]
     pub messages: Vec<Value>,
 }
 
 impl Session {
+    /// Resolve whether this session belongs to Chat mode (`Some(true)`),
+    /// Code mode (`Some(false)`), or is an untouched placeholder (`None`).
+    pub fn resolved_workspace_mode(&self) -> Option<bool> {
+        if self.workspace_mode.eq_ignore_ascii_case("chat") {
+            Some(true)
+        } else if self.workspace_mode.eq_ignore_ascii_case("code") {
+            Some(false)
+        } else if !self.fast_chat_history.is_empty() {
+            Some(true)
+        } else if self.is_opencode || !self.messages.is_empty() {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     pub fn store_blocks(&mut self, blocks: &[StoredBlock]) {
         self.messages = blocks
             .iter()
@@ -159,7 +181,9 @@ fn is_named_auto_clutter(title: &str) -> bool {
 }
 
 fn is_untouched_placeholder(session: &Session) -> bool {
-    session.messages.is_empty() && is_auto_placeholder_title(&session.name)
+    session.messages.is_empty()
+        && session.fast_chat_history.is_empty()
+        && is_auto_placeholder_title(&session.name)
 }
 
 fn dedup_untouched_placeholders(mut sessions: Vec<Session>) -> Vec<Session> {
@@ -187,10 +211,12 @@ impl SessionStore {
                     .filter(|session| {
                         (session.is_opencode
                             || !session.messages.is_empty()
+                            || !session.fast_chat_history.is_empty()
                             || session.updated_at > session.created_at)
-                            && !( !session.archived
+                            && !(!session.archived
                                 && session.messages.is_empty()
-                                && is_named_auto_clutter(&session.name) )
+                                && session.fast_chat_history.is_empty()
+                                && is_named_auto_clutter(&session.name))
                     })
                     .collect();
                 let sessions = dedup_untouched_placeholders(sessions);
@@ -208,6 +234,7 @@ impl SessionStore {
             keep_ids.contains(&s.id)
                 || s.archived
                 || !s.messages.is_empty()
+                || !s.fast_chat_history.is_empty()
                 || !is_named_auto_clutter(&s.name)
         });
         let mut seen_empty_cwds = std::collections::HashSet::new();
@@ -280,6 +307,8 @@ impl SessionStore {
             cwd: cwd.to_string(),
             is_opencode: true,
             archived: false,
+            workspace_mode: String::new(),
+            fast_chat_history: Vec::new(),
             messages: Vec::new(),
         });
         self.sessions.len() - 1
@@ -315,6 +344,8 @@ impl SessionStore {
             cwd: cwd.to_string(),
             is_opencode: false,
             archived: false,
+            workspace_mode: String::new(),
+            fast_chat_history: Vec::new(),
             messages: Vec::new(),
         });
         self.sessions.len() - 1
@@ -426,6 +457,8 @@ mod tests {
                 cwd: String::new(),
                 is_opencode: false,
                 archived: false,
+                workspace_mode: String::new(),
+                fast_chat_history: Vec::new(),
                 messages: Vec::new(),
             }],
         );
@@ -463,6 +496,8 @@ mod tests {
                 cwd: String::new(),
                 is_opencode: false,
                 archived: false,
+                workspace_mode: String::new(),
+                fast_chat_history: Vec::new(),
                 messages: Vec::new(),
             })
             .collect();
@@ -493,6 +528,8 @@ mod tests {
             cwd: cwd.into(),
             is_opencode: true,
             archived: false,
+            workspace_mode: String::new(),
+            fast_chat_history: Vec::new(),
             messages: Vec::new(),
         };
         let cleaned = dedup_untouched_placeholders(vec![
@@ -515,6 +552,8 @@ mod tests {
             cwd: "C:/ws".into(),
             is_opencode: true,
             archived: false,
+            workspace_mode: String::new(),
+            fast_chat_history: Vec::new(),
             messages: Vec::new(),
         };
         let mut store = SessionStore {

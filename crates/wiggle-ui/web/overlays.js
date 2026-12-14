@@ -18,6 +18,9 @@ const SETTINGS_CATEGORIES = [
 ];
 
 function renderSettingsBody(s, sec) {
+  const isKiloActive = String(s.activeProvider || '').toLowerCase() === 'kilo' || /kilo/i.test(s.engineInfo || '');
+  const activeProviderLabel = isKiloActive ? 'Kilo AI Gateway (Hourly Free)' : (s.activeProvider || 'Built-in');
+  const permMode = s.approvalMode === 'turbo' ? 'turbo' : (s.approvalMode === 'auto' ? 'auto' : 'suggest');
   const switchRow = (title, desc, checked, action) => `<div class="settings-card-row settings-card-split">
     <div class="settings-card-copy">
       <div class="settings-section-title">${esc(title)}</div>
@@ -43,11 +46,12 @@ function renderSettingsBody(s, sec) {
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
           <div class="settings-section-title">Tool & Command Approval Policy</div>
-          <div class="settings-section-description">Choose whether Wiggle asks before modifying files or auto-approves within your workspace.</div>
+          <div class="settings-section-description">Request Review asks before sensitive operations; Auto decides on safe commands; Turbo runs without prompts.</div>
         </div>
-        <div style="display:flex;gap:8px;flex-shrink:0">
-          <button type="button" class="btn${s.approvalMode === 'suggest' ? ' primary' : ''}" style="margin:0" data-action="set-approval" data-mode="suggest">Ask (Suggest)</button>
-          <button type="button" class="btn${s.approvalMode === 'auto' ? ' primary' : ''}" style="margin:0" data-action="set-approval" data-mode="auto">Auto (Mission)</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0">
+          <button type="button" class="btn${permMode === 'suggest' ? ' primary' : ''}" style="margin:0" data-action="set-approval" data-mode="suggest" title="Ask before sensitive operations">Request Review</button>
+          <button type="button" class="btn${permMode === 'auto' ? ' primary' : ''}" style="margin:0" data-action="set-approval" data-mode="auto" title="Automatically decide if commands run">Auto</button>
+          <button type="button" class="btn${permMode === 'turbo' ? ' primary' : ''}" style="margin:0" data-action="set-approval" data-mode="turbo" title="Run all commands without restrictions">Turbo</button>
         </div>
       </div>
     </div>
@@ -113,7 +117,7 @@ function renderSettingsBody(s, sec) {
       </div>
       <div class="settings-card-row settings-card-split">
         <div class="settings-section-title">Environment</div>
-        <strong style="font-size:var(--font-size-ui)">Local Wiggle Engine (ACP)</strong>
+        <strong style="font-size:var(--font-size-ui)">${isKiloActive ? 'Fast Chat (Kilo AI Gateway) + ACP' : 'Local Wiggle Engine (ACP)'}</strong>
       </div>
       <div class="settings-card-row settings-card-split">
         <div class="settings-section-title">Engine Status</div>
@@ -199,11 +203,18 @@ function renderSettingsBody(s, sec) {
       </div>
       <div class="settings-card-row">
         <div style="display:flex;justify-content:space-between;font-size:var(--font-size-ui);margin-bottom:6px">
-          <span>Daily Free Quota</span>
+          <span>OpenCode Daily Free Quota</span>
           <strong style="font-variant-numeric:tabular-nums">${s.usageRemaining >= 0 ? s.usageRemaining + '%' : 'Unlimited'} (${s.usageUsed || 0} / ${s.usageLimit || 200})</strong>
         </div>
         <div class="quota-progress"><span style="width:${s.usageRemaining >= 0 ? s.usageRemaining : 100}%"></span></div>
         <div style="font-size:var(--font-size-label);color:var(--muted);margin-top:6px">${esc(s.usageTip)} · Finished runs: ${s.finishedRuns || 0}</div>
+      </div>
+      <div class="settings-card-row settings-card-split">
+        <div class="settings-card-copy">
+          <div class="settings-section-title">Kilo AI Gateway Free Tier</div>
+          <div class="settings-section-description">Anonymous Fast Chat models include up to 200 req/hr per IP with automatic hourly reset.</div>
+        </div>
+        <span class="tab-badge" style="color:${isKiloActive ? 'var(--ok,#4ade80)' : 'var(--muted)'}">200 req/hr · Hourly reset</span>
       </div>
     </div>
     <h3 class="settings-card-heading">${icon('barChart')} <span>Weekly Activity & Active Context</span></h3>
@@ -233,14 +244,14 @@ function renderSettingsBody(s, sec) {
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
           <div class="settings-section-title">Included Free Allowance</div>
-          <div class="settings-section-description">${s.usageUsed || 0} of ${s.usageLimit || 200} free requests used today · ${esc(s.usageTip)}</div>
+          <div class="settings-section-description">OpenCode: ${s.usageUsed || 0} of ${s.usageLimit || 200} daily requests (${esc(s.usageTip)}) · Kilo AI Gateway: 200 req/hr per IP (resets hourly).</div>
         </div>
-        <strong>${s.usageRemaining >= 0 ? s.usageRemaining + '% left' : 'Unlimited'}</strong>
+        <strong>${isKiloActive ? '200 req/hr' : (s.usageRemaining >= 0 ? s.usageRemaining + '% left' : 'Unlimited')}</strong>
       </div>
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
           <div class="settings-section-title">Connected BYOK / OAuth Providers</div>
-          <div class="settings-section-description">${storedCount} saved credential(s) · Active: ${esc(s.activeProvider || 'Built-in')} ${s.usageCostLabel ? '· Last turn: ' + esc(s.usageCostLabel) : ''}</div>
+          <div class="settings-section-description">${storedCount} saved credential(s) · Active: ${esc(activeProviderLabel)} ${s.usageCostLabel ? '· Last turn: ' + esc(s.usageCostLabel) : ''}</div>
         </div>
         <button type="button" class="btn primary" style="margin:0" data-action="select-settings-section" data-sec="6">Configure Keys</button>
       </div>
@@ -265,6 +276,13 @@ function renderSettingsBody(s, sec) {
     </div>
     <h3 class="settings-card-heading">${icon('key')} <span>Connected Providers</span></h3>
     <div class="settings-card">
+      <div class="settings-card-row settings-card-split">
+        <div>
+          <strong>Kilo AI Gateway</strong>
+          <span style="margin-left:8px;color:var(--muted);font-size:var(--font-size-ui)">Anonymous Fast Chat · 200 req/hr · resets hourly</span>
+        </div>
+        <span class="byok-badge" style="color:${isKiloActive ? 'var(--ok)' : 'var(--muted)'}">${isKiloActive ? 'Active (Hourly Free)' : 'Built-in Free'}</span>
+      </div>
       ${(s.providers || []).map((p) => `<div class="settings-card-row settings-card-split">
         <div>
           <strong>${esc(p.name)}</strong>
@@ -573,7 +591,7 @@ export function renderModals(s) {
             <span>Toggle workbench drawer</span><kbd class="wiggle-kbd">Ctrl + \\</kbd>
             <span>Command Palette</span><kbd class="wiggle-kbd">Ctrl + K</kbd>
             <span>Mention workspace file</span><kbd class="wiggle-kbd">@file</kbd>
-            <span>Run slash command</span><kbd class="wiggle-kbd">/compact · /review · /model</kbd>
+            <span>Run slash command</span><kbd class="wiggle-kbd">${(s.codeChatMode ?? 0) === 1 ? '/compact · /clear · /model' : '/compact · /review · /model'}</kbd>
           </div>
         </div>
         <div class="modal-foot">

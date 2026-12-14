@@ -31,7 +31,7 @@ pub struct Settings {
     pub contrast: String,
     pub ui_zoom: i64,
     pub ui_font: String,
-    /// `suggest` (ask per policy) or `auto` (auto-approve safe/session requests).
+    /// `suggest` (ask per policy), `auto` (auto-approve safe/session requests), or `turbo` (auto-approve commands).
     pub approval_mode: String,
     /// Enable automatic early compaction before hitting full model context limit.
     pub auto_compact: bool,
@@ -50,6 +50,8 @@ pub struct Settings {
     pub provider_id: String,
     pub model: String,
     pub effort: String,
+    pub chat_model: String,
+    pub chat_effort: String,
     pub notifications_badge: bool,
     pub desktop_notifications: bool,
     pub diff_split_view: bool,
@@ -84,6 +86,8 @@ impl Default for Settings {
             provider_id: String::new(),
             model: String::new(),
             effort: String::new(),
+            chat_model: String::new(),
+            chat_effort: String::new(),
             notifications_badge: true,
             desktop_notifications: false,
             diff_split_view: false,
@@ -155,6 +159,8 @@ impl Settings {
         root.insert("uiZoom".into(), Value::Number(self.ui_zoom.into()));
         root.insert("model".into(), Value::String(self.model.clone()));
         root.insert("effort".into(), Value::String(self.effort.clone()));
+        root.insert("chatModel".into(), Value::String(self.chat_model.clone()));
+        root.insert("chatEffort".into(), Value::String(self.chat_effort.clone()));
         root.insert(
             "notificationsBadge".into(),
             Value::Bool(self.notifications_badge),
@@ -204,7 +210,14 @@ impl Settings {
             text(value, "interfaceLayout").unwrap_or(self.interface_layout.clone());
         self.contrast = text(value, "contrast").unwrap_or(self.contrast.clone());
         self.ui_font = text(value, "uiFont").unwrap_or(self.ui_font.clone());
-        self.approval_mode = text(value, "approvalMode").unwrap_or(self.approval_mode.clone());
+        if let Some(am) = text(value, "approvalMode") {
+            let norm = am.trim().to_ascii_lowercase();
+            self.approval_mode = match norm.as_str() {
+                "turbo" => "turbo".into(),
+                "auto" => "auto".into(),
+                _ => "suggest".into(),
+            };
+        }
         if let Some(ac) = value.get("autoCompact").and_then(Value::as_bool) {
             self.auto_compact = ac;
         }
@@ -237,6 +250,8 @@ impl Settings {
         self.provider_id = text(value, "providerId").unwrap_or_default();
         self.model = text(value, "model").unwrap_or_default();
         self.effort = text(value, "effort").unwrap_or_default();
+        self.chat_model = text(value, "chatModel").unwrap_or_default();
+        self.chat_effort = text(value, "chatEffort").unwrap_or_default();
         if let Some(nb) = value.get("notificationsBadge").and_then(Value::as_bool) {
             self.notifications_badge = nb;
         }
@@ -416,5 +431,22 @@ mod tests {
         assert!(is_system_workspace(Path::new(r"C:\WINDOWS\system32")));
         assert!(is_system_workspace(Path::new(r"C:\Windows\SysWOW64")));
         assert!(!is_system_workspace(Path::new(r"C:\Users\Remya\Downloads\wiggle-ai")));
+    }
+
+    #[test]
+    fn chat_prefs_and_approval_modes_roundtrip() {
+        let mut s = Settings::default();
+        let v = serde_json::json!({
+            "approvalMode": "TURBO",
+            "chatModel": "kilo-auto/free",
+            "chatEffort": "low"
+        });
+        s.read_from(&v);
+        assert_eq!(s.approval_mode, "turbo");
+        assert_eq!(s.chat_model, "kilo-auto/free");
+        assert_eq!(s.chat_effort, "low");
+
+        s.read_from(&serde_json::json!({ "approvalMode": "unknown" }));
+        assert_eq!(s.approval_mode, "suggest");
     }
 }

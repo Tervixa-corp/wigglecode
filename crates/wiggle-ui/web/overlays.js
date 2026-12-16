@@ -545,6 +545,39 @@ export function renderSettingsOverlay(s, settingsQuery = '') {
 }
 
 export function renderModals(s) {
+  if (s.newProjectOpen) {
+    const tab = s.newProjectTab ?? 0;
+    return `<div class="modal-backdrop" data-action="close-new-project">
+      <div class="modal modal-panel" style="max-width:460px">
+        <div class="modal-head">
+          <div class="modal-heading"><h3 class="modal-title">New project</h3></div>
+          <button type="button" class="icon-button" data-action="close-new-project" aria-label="Close">${icon('x')}</button>
+        </div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn ${tab === 0 ? 'primary' : ''}" data-action="new-project-tab" data-tab="0" style="flex:1;margin:0">From scratch</button>
+            <button type="button" class="btn" data-action="new-project-tab" data-tab="1" style="flex:1;margin:0" disabled>Template</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <label style="font-size:var(--font-size-label);color:var(--muted)">Project name</label>
+            <input id="new-project-name" class="control-input" type="text" placeholder="Project name" value="${esc(s.newProjectName || '')}" />
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <label style="font-size:var(--font-size-label);color:var(--muted)">Choose folder</label>
+            <button type="button" class="btn" data-action="pick-new-project-folder" style="display:flex;align-items:center;gap:8px;justify-content:flex-start;margin:0;width:100%">
+              ${icon('folderOpen')}
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.newProjectFolder || 'Choose folder')}</span>
+            </button>
+          </div>
+        </div>
+        <div class="modal-foot" style="display:flex;justify-content:flex-end;gap:8px">
+          <button type="button" class="btn" data-action="close-new-project" style="margin:0">Cancel</button>
+          <button type="button" class="btn primary" data-action="create-new-project" style="margin:0">Create project</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
   if (s.projectPickerOpen) {
     return `<div class="modal-backdrop" data-action="close-modals">
       <div class="modal modal-panel">

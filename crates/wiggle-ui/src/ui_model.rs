@@ -656,6 +656,10 @@ pub struct UiSnapshot {
     pub settings_open: bool,
     pub settings_section: i32,
     pub project_picker_open: bool,
+    pub new_project_open: bool,
+    pub new_project_name: SharedString,
+    pub new_project_folder: SharedString,
+    pub new_project_tab: i32,
     pub help_modal_open: bool,
     pub search_focus_tick: i32,
     pub composer_focus_tick: i32,
@@ -825,6 +829,10 @@ impl Default for UiSnapshot {
             settings_open: false,
             settings_section: 0,
             project_picker_open: false,
+            new_project_open: false,
+            new_project_name: SharedString::default(),
+            new_project_folder: SharedString::default(),
+            new_project_tab: 0,
             help_modal_open: false,
             search_focus_tick: 0,
             composer_focus_tick: 0,
@@ -917,6 +925,9 @@ struct CallbackRegistry {
     toggle_project_expand: CbStr,
     select_project: CbStr,
     pick_project: Cb0,
+    create_new_project: CbStrStr,
+    pick_new_project_folder: Cb0,
+    cancel_new_project: Cb0,
     select_session: CbI32,
     query_changed: CbStr,
     begin_rename: CbI32,
@@ -1241,6 +1252,10 @@ impl AppWindow {
             "settingsOpen" | "settings_open" => set_if_diff!(d.settings_open, b(v)),
             "settingsSection" | "settings_section" => set_if_diff!(d.settings_section, i(v)),
             "projectPickerOpen" | "project_picker_open" => set_if_diff!(d.project_picker_open, b(v)),
+            "newProjectOpen" | "new_project_open" => set_if_diff!(d.new_project_open, b(v)),
+            "newProjectName" | "new_project_name" => set_if_diff!(d.new_project_name, s(v)),
+            "newProjectFolder" | "new_project_folder" => set_if_diff!(d.new_project_folder, s(v)),
+            "newProjectTab" | "new_project_tab" => set_if_diff!(d.new_project_tab, i(v)),
             "helpModalOpen" | "help_modal_open" => set_if_diff!(d.help_modal_open, b(v)),
             "slashMenuOpen" | "slash_menu_open" => set_if_diff!(d.slash_menu_open, b(v)),
             "mentionMenuOpen" | "mention_menu_open" => set_if_diff!(d.mention_menu_open, b(v)),
@@ -1296,6 +1311,9 @@ impl AppWindow {
             "toggle_project_expand" | "toggleProjectExpand" => self.invoke_toggle_project_expand(str_arg(0)),
             "select_project" | "selectProject" => self.invoke_select_project(str_arg(0)),
             "pick_project" | "pickProject" => self.invoke_pick_project(),
+            "create_new_project" | "createNewProject" => self.invoke_create_new_project(str_arg(0), str_arg(1)),
+            "pick_new_project_folder" | "pickNewProjectFolder" => self.invoke_pick_new_project_folder(),
+            "cancel_new_project" | "cancelNewProject" => self.invoke_cancel_new_project(),
             "select_session" | "selectSession" => self.invoke_select_session(i32_arg(0)),
             "query_changed" | "queryChanged" => self.invoke_query_changed(str_arg(0)),
             "begin_rename" | "beginRename" => self.invoke_begin_rename(i32_arg(0)),
@@ -1538,6 +1556,10 @@ impl AppWindow {
     prop_acc!(get_settings_open, set_settings_open, settings_open, bool);
     prop_acc!(get_settings_section, set_settings_section, settings_section, i32);
     prop_acc!(get_project_picker_open, set_project_picker_open, project_picker_open, bool);
+    prop_acc!(get_new_project_open, set_new_project_open, new_project_open, bool);
+    prop_acc!(get_new_project_name, set_new_project_name, new_project_name, SharedString);
+    prop_acc!(get_new_project_folder, set_new_project_folder, new_project_folder, SharedString);
+    prop_acc!(get_new_project_tab, set_new_project_tab, new_project_tab, i32);
     prop_acc!(get_help_modal_open, set_help_modal_open, help_modal_open, bool);
     prop_acc!(get_search_focus_tick, set_search_focus_tick, search_focus_tick, i32);
     prop_acc!(get_composer_focus_tick, set_composer_focus_tick, composer_focus_tick, i32);
@@ -1616,6 +1638,9 @@ impl AppWindow {
     cb_1!(on_toggle_project_expand, invoke_toggle_project_expand, toggle_project_expand, SharedString);
     cb_1!(on_select_project, invoke_select_project, select_project, SharedString);
     cb_0!(on_pick_project, invoke_pick_project, pick_project);
+    cb_2!(on_create_new_project, invoke_create_new_project, create_new_project, SharedString, SharedString);
+    cb_0!(on_pick_new_project_folder, invoke_pick_new_project_folder, pick_new_project_folder);
+    cb_0!(on_cancel_new_project, invoke_cancel_new_project, cancel_new_project);
     cb_1!(on_select_session, invoke_select_session, select_session, i32);
     cb_1!(on_query_changed, invoke_query_changed, query_changed, SharedString);
     cb_1!(on_begin_rename, invoke_begin_rename, begin_rename, i32);

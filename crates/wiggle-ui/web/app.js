@@ -3176,7 +3176,7 @@ function render(s) {
     lastSettingsOpen = Boolean(s.settingsOpen);
   }
 
-  const currModalKey = s.projectPickerOpen ? 'project' : s.helpModalOpen ? 'help' : localPop.cmdk ? 'cmdk' : '';
+  const currModalKey = s.newProjectOpen ? 'newproject' : s.projectPickerOpen ? 'project' : s.helpModalOpen ? 'help' : localPop.cmdk ? 'cmdk' : '';
   const modalsSlot = document.getElementById('modals-slot');
   if (prevModalKey && prevModalKey !== currModalKey && modalsSlot) {
     const ghosted = spawnExitGhost(modalsSlot.querySelector('.modal-backdrop'), 'modal-backdrop');
@@ -3502,6 +3502,15 @@ document.addEventListener('click', (e) => {
     case 'toggle-project-expand': callRust('toggle_project_expand', [btn.getAttribute('data-path') || '']); break;
     case 'select-project': setProp('projectPickerOpen', false); callRust('select_project', [btn.getAttribute('data-path') || '']); break;
     case 'pick-project': setProp('projectPickerOpen', false); callRust('pick_project'); break;
+    case 'close-new-project': setProp('newProjectOpen', false); callRust('cancel_new_project'); break;
+    case 'pick-new-project-folder': callRust('pick_new_project_folder'); break;
+    case 'new-project-tab': setProp('newProjectTab', Number(btn.getAttribute('data-tab'))); break;
+    case 'create-new-project': {
+      const name = document.getElementById('new-project-name')?.value || currentState?.newProjectName || '';
+      const folder = currentState?.newProjectFolder || '';
+      callRust('create_new_project', [name, folder]);
+      break;
+    }
     case 'select-session': setProp('settingsOpen', false); callRust('select_session', [Number(btn.getAttribute('data-id'))]); break;
     case 'begin-rename': callRust('begin_rename', [Number(btn.getAttribute('data-id'))]); break;
     case 'archive-session': case 'restore-session': callRust('toggle_archive_session', [Number(btn.getAttribute('data-id'))]); break;
@@ -3929,6 +3938,9 @@ document.addEventListener('input', (e) => {
     case 'new-file-input':
       setProp('newFileName', el.value, true);
       break;
+    case 'new-project-name':
+      setProp('newProjectName', el.value, true);
+      break;
     case 'diff-comment-draft-input':
       setProp('diffCommentDraft', el.value, true);
       break;
@@ -4264,6 +4276,8 @@ document.addEventListener('keydown', (e) => {
     setProp('settingsOpen', false);
     setProp('projectPickerOpen', false);
     setProp('helpModalOpen', false);
+    setProp('newProjectOpen', false);
+    callRust('cancel_new_project');
     setProp('modelPickerOpen', false);
     setProp('slashMenuOpen', false);
     setProp('mentionMenuOpen', false);

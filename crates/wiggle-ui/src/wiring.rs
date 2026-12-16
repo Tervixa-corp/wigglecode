@@ -572,6 +572,85 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
 
 {
     let app = app.clone();
+    ui.on_pick_new_project_folder(move || {
+        let (tx, ws) = {
+            let s = app.borrow();
+            (s.bg_tx.clone(), s.settings.workspace())
+        };
+        std::thread::spawn(move || {
+            if let Some(folder) = core::workspace::pick_folder(&ws) {
+                let _ = tx.send(BgTaskEvent::PickedNewProjectFolder(folder));
+            }
+        });
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_cancel_new_project(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_new_project_open(false);
+            let mut state = app.borrow_mut();
+            state.pending_new_project_prompt = None;
+            drop(state);
+            refresh(&ui, &app.borrow());
+        }
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_create_new_project(move |name, folder| {
+        let Some(ui) = weak.upgrade() else { return };
+        let name = name.to_string().trim().to_string();
+        if name.is_empty() {
+            show_notice(&ui, "Project name is required", true);
+            return;
+        }
+        let parent = if folder.to_string().trim().is_empty() {
+            app.borrow().settings.workspace()
+        } else {
+            PathBuf::from(folder.to_string())
+        };
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '-' })
+            .collect();
+        let project_path = parent.join(safe_name.trim());
+        let _ = std::fs::create_dir_all(&project_path);
+        {
+            let mut state = app.borrow_mut();
+            let active_idx = state.active;
+            let active_key = state.active_key.clone();
+            if let Some(sess) = state.store.sessions.get_mut(active_idx) {
+                sess.cwd = project_path.display().to_string();
+            }
+            if let Some(rt) = state.runtimes.get_mut(&active_key) {
+                rt.cwd = project_path.clone();
+            }
+            let folder_str = project_path.display().to_string();
+            state.settings.last_workspace = folder_str.clone();
+            state.settings.recent_workspaces.retain(|w| !w.eq_ignore_ascii_case(&folder_str));
+            state.settings.recent_workspaces.insert(0, folder_str);
+            state.settings.recent_workspaces.truncate(10);
+            state.persist_settings();
+            state.persist_sessions();
+            ui.set_new_project_open(false);
+            ui.set_new_project_name("".into());
+            ui.set_new_project_folder("".into());
+        }
+        let pending = app.borrow_mut().pending_new_project_prompt.take();
+        refresh(&ui, &app.borrow());
+        if let Some(msg) = pending {
+            start_prompt_turn(&app, &ui, &msg);
+        }
+    });
+}
+
+{
+    let app = app.clone();
     let weak = ui.as_weak();
     ui.on_select_session(move |id| {
         let Some(ui) = weak.upgrade() else { return };

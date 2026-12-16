@@ -124,6 +124,7 @@ impl TurnQueue {
 
 enum BgTaskEvent {
     PickedFolder(PathBuf),
+    PickedNewProjectFolder(PathBuf),
     PickedFile(PathBuf),
     ShellChunk {
         id: String,
@@ -414,6 +415,7 @@ struct App {
     shell_hist_idx: usize,
     prompt_history: Vec<String>,
     prompt_hist_idx: usize,
+    pending_new_project_prompt: Option<String>,
     pty_session: Option<core::pty::PtySession>,
     pty_rx: Option<Receiver<core::pty::PtyEvent>>,
     pty_output: String,
@@ -3055,6 +3057,37 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     if trimmed.is_empty() {
         return;
     }
+    // If this is the first message in a chat with no chosen project, prompt
+    // the user to create a project first instead of sending right away.
+    {
+        let state = app.borrow();
+        let sess = state.store.sessions.get(state.active);
+        let untouched = sess
+            .map(|s| s.messages.is_empty() && s.fast_chat_history.is_empty())
+            .unwrap_or(true);
+        let cwd = sess.map(|s| s.cwd.clone()).unwrap_or_default();
+        let chosen = !cwd.trim().is_empty()
+            && (state
+                .settings
+                .recent_workspaces
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&cwd))
+                || (!state.settings.last_workspace.is_empty()
+                    && state.settings.last_workspace.eq_ignore_ascii_case(&cwd)));
+        if untouched && !chosen {
+            drop(state);
+            let mut state = app.borrow_mut();
+            state.pending_new_project_prompt = Some(trimmed.clone());
+            drop(state);
+            ui.set_new_project_open(true);
+            ui.set_new_project_name(SharedString::default());
+            ui.set_new_project_folder(SharedString::default());
+            ui.set_new_project_tab(0);
+            ui.set_status("Create a project to start chatting".into());
+            refresh(ui, &app.borrow());
+            return;
+        }
+    }
     if trimmed == "/new" {
         ui.set_composer("".into());
         ui.set_slash_menu_open(false);
@@ -4696,6 +4729,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shell_hist_idx: 0,
         prompt_history: Vec::new(),
         prompt_hist_idx: 0,
+        pending_new_project_prompt: None,
         pty_session: None,
         pty_rx: None,
         pty_output: String::new(),
@@ -5033,6 +5067,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         BgTaskEvent::PickedFolder(folder) => {
                             let mut state = app.borrow_mut();
                             open_new_session_in(&mut state, &ui, folder, "Switched workspace");
+                        }
+                        BgTaskEvent::PickedNewProjectFolder(folder) => {
+                            ui.set_new_project_folder(folder.display().to_string().into());
                         }
                         BgTaskEvent::PickedFile(file) => {
                             let mut state = app.borrow_mut();
@@ -6857,6 +6894,7 @@ mod tests {
             shell_hist_idx: 0,
             prompt_history: Vec::new(),
             prompt_hist_idx: 0,
+            pending_new_project_prompt: None,
             pty_session: None,
             pty_rx: None,
             pty_output: String::new(),

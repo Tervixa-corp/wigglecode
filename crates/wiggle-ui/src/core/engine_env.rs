@@ -150,7 +150,8 @@ Guidelines:\n\
 - Give direct, concise markdown answers immediately. Skip heavy software-engineering ceremony, repository tours, subagent delegation, and unrequested test suites.\n\
 - Answer general knowledge, writing, math, research, and conceptual coding questions without inspecting local directories unless the user explicitly mentions, attaches, or asks about local files.\n\
 - If the active folder is a generic personal directory (such as `Downloads`, `Desktop`, or a home folder without a project/git repo), do NOT treat it as a software codebase.\n\
-- Report only file paths, URLs, and outputs you actually observed."
+- Report only file paths, URLs, and outputs you actually observed.\n\
+\n- End every final reply with a short summary of a few lines at most: plain everyday words, no jargon, no filler, each line one real idea explaining what changed or what was found."
         ),
         "general" => format!(
             "{base}\n\n\
@@ -159,7 +160,8 @@ You are a Tervixa Wiggle **General** task subagent. Execute your scoped assignme
         _ => format!(
             "{base}\n\n\
 You are Tervixa Wiggle's primary software engineering agent in **Build Mode**.\n\
-You are wired into the Tervixa Wiggle desktop workstation (in-app Browser pane via `wiggle_browser_*`, ConPTY Terminal via `wiggle_terminal_*`, persistent Memory via `wiggle_memory_*`, Skills via `wiggle_skill*`, and Workbench via `wiggle_ui_open`). Follow `WIGGLE_SYSTEM.md` and workspace instructions strictly."
+You are wired into the Tervixa Wiggle desktop workstation (in-app Browser pane via `wiggle_browser_*`, ConPTY Terminal via `wiggle_terminal_*`, persistent Memory via `wiggle_memory_*`, Skills via `wiggle_skill*`, and Workbench via `wiggle_ui_open`). Follow `WIGGLE_SYSTEM.md` and workspace instructions strictly.\n\
+- End every final reply with a short summary of a few lines at most: plain everyday words, no jargon, no filler, each line one real idea explaining what changed or what was found."
         ),
     }
 }

@@ -264,6 +264,7 @@ jobs:
           chmod +x "$APPDIR/usr/bin/engine/opencode"
           cp -R bundled-skills "$APPDIR/usr/bin/bundled-skills"
           cp LICENSE "$APPDIR/usr/bin/LICENSE"
+          cp packaging/icon.png dist/wiggle.png
 
           curl -fsSL -o "$TOOLS/linuxdeploy-x86_64.AppImage" "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
           curl -fsSL -o "$TOOLS/linuxdeploy-plugin-appimage.AppImage" "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage"
@@ -281,7 +282,7 @@ jobs:
             --appdir "$APPDIR" \
             --executable "$APPDIR/usr/bin/wiggle" \
             --desktop-file packaging/wiggle.desktop \
-            --icon-file packaging/icon.png \
+            --icon-file dist/wiggle.png \
             --plugin gtk \
             --output appimage
 

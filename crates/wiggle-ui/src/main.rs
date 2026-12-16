@@ -2843,113 +2843,8 @@ fn build_enriched_engine_prompt(
         return base;
     }
 
-    let mut sections: Vec<String> = Vec::new();
-    let rt = state.active_rt();
-    let is_first_user_turn = !rt.blocks.iter().any(|b| b.kind == 0);
-    let is_chat_mode = state.code_chat_mode == 1;
-
-    // 1. Workspace instructions on the first user turn (Code mode only; Chat mode skips heavy repo ceremony).
-    if !is_chat_mode && is_first_user_turn && !state.repo_instructions_text.trim().is_empty() {
-        let instr_body: String = state.repo_instructions_text.trim().chars().take(3500).collect();
-        let fname = if state.repo_instructions_file.trim().is_empty() {
-            "WIGGLE.md"
-        } else {
-            state.repo_instructions_file.trim()
-        };
-        sections.push(format!(
-            "<workspace_instructions file=\"{fname}\">\n{instr_body}\n</workspace_instructions>"
-        ));
-    }
-
-    // 2. Auto-matched Wiggle skills (Code mode only; Chat mode stays lean unless explicitly invoking skills).
-    if !is_chat_mode {
-        let q_words: Vec<String> = user_trimmed
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
-            .filter(|w| w.len() >= 3)
-            .map(ToString::to_string)
-            .collect();
-        if !q_words.is_empty() && !state.skills.is_empty() {
-            let mut matched: Vec<String> = Vec::new();
-            let q_lower = user_trimmed.to_lowercase();
-            for sk in &state.skills {
-                let name_l = sk.name.to_lowercase();
-                let desc_l = sk.description.to_lowercase();
-                if q_lower.contains(&name_l)
-                    || q_words
-                        .iter()
-                        .any(|w| name_l.contains(w) || desc_l.split_whitespace().any(|dw| dw.trim_matches(|c: char| !c.is_alphanumeric()) == w))
-                {
-                    matched.push(format!("- `{}` [{}]: {}", sk.name, sk.scope, sk.description));
-                    if matched.len() >= 4 {
-                        break;
-                    }
-                }
-            }
-            if !matched.is_empty() {
-                sections.push(format!(
-                    "<matched_skills>\nRelevant skills (call `wiggle_skill_read` to inspect instructions):\n{}\n</matched_skills>",
-                    matched.join("\n")
-                ));
-            }
-        }
-    }
-
-    // 3. Persistent hybrid memory hits from ~/.wiggle/memory.db (Code mode only; Chat mode stays lean).
-    if !is_chat_mode {
-        if let Ok(store) = wiggle_memory::MemoryStore::open(core::engine_env::memory_db_path()) {
-            if let Ok(hits) = store.query_relevant_context(user_trimmed, 4) {
-                let lines: Vec<String> = hits
-                    .into_iter()
-                    .filter(|h| h.score >= 0.48 || h.entry.pinned)
-                    .take(4)
-                    .map(|h| format!("- ({}) {}", h.entry.category.as_str(), h.entry.content))
-                    .collect();
-                if !lines.is_empty() {
-                    sections.push(format!(
-                        "<recalled_memory>\n{}\n</recalled_memory>",
-                        lines.join("\n")
-                    ));
-                }
-            }
-        }
-    }
-
-    // 4. Recent inline `!cmd` terminal outputs in Chat mode (for ACP `"chat"` fallback/non-Kilo models).
-    if is_chat_mode && !rt.pending_bash_commands.is_empty() {
-        let mut cmd_parts = Vec::with_capacity(rt.pending_bash_commands.len());
-        for (cmd, out) in &rt.pending_bash_commands {
-            let trimmed_out: String = out.trim().chars().take(4000).collect();
-            cmd_parts.push(format!("$ {cmd}\n{trimmed_out}"));
-        }
-        sections.push(format!(
-            "<user_terminal_commands>\n{}\n</user_terminal_commands>",
-            cmd_parts.join("\n\n")
-        ));
-    }
-
-    // 4. Compact live workbench awareness (Code mode only; Chat mode omits heavy repo boilerplate).
-    if !is_chat_mode {
-        let mut wb_parts: Vec<String> = Vec::new();
-        if !state.branch.trim().is_empty() {
-            wb_parts.push(format!("branch={}", state.branch.trim()));
-        }
-        if !browser_url.trim().is_empty() && browser_url != "about:blank" {
-            wb_parts.push(format!("browser_url={}", browser_url.trim()));
-        }
-        if !state.selected_file_path.trim().is_empty() {
-            wb_parts.push(format!("open_file={}", state.selected_file_path.trim()));
-        }
-        if !wb_parts.is_empty() {
-            sections.push(format!("<workbench {} />", wb_parts.join(" ")));
-        }
-    }
-
-    if sections.is_empty() {
-        base
-    } else {
-        format!("<wiggle_context>\n{}\n</wiggle_context>\n\n{}", sections.join("\n"), base)
-    }
+    let _ = (state, browser_url);
+    base
 }
 
 pub(crate) fn perform_redo(app: &Rc<RefCell<App>>, ui: &AppWindow) {
@@ -7354,7 +7249,7 @@ mod tests {
     }
 
     #[test]
-    fn enriched_prompt_injects_workspace_instructions_skills_and_workbench() {
+    fn enriched_prompt_sends_only_user_prompt() {
         let mut app = test_app();
         app.branch = "main".to_string();
         app.repo_instructions_file = "WIGGLE.md".to_string();
@@ -7373,12 +7268,12 @@ mod tests {
             "Check localhost in browser for console errors",
             &[],
         );
-        assert!(out.contains("<workspace_instructions file=\"WIGGLE.md\">"));
-        assert!(out.contains("Always run cargo clippy."));
-        assert!(out.contains("browser-qa"));
-        assert!(out.contains("browser_url=http://localhost:3000"));
+        assert!(!out.contains("<wiggle_context"));
+        assert!(!out.contains("<workspace_instructions"));
+        assert!(!out.contains("<matched_skills"));
+        assert!(!out.contains("<recalled_memory"));
+        assert!(!out.contains("<workbench"));
         assert!(out.contains("Check localhost in browser for console errors"));
-        assert!(!out.contains("Hritvik"));
     }
 
     #[test]
@@ -7494,10 +7389,11 @@ mod tests {
             .pending_bash_commands
             .push(("git status -s".to_string(), "M src/main.rs".to_string()));
         let chat_prompt = build_enriched_engine_prompt(&app, "", "Explain this diff", &[]);
+        assert!(!chat_prompt.contains("<wiggle_context"));
         assert!(!chat_prompt.contains("<recalled_memory"));
         assert!(!chat_prompt.contains("<workspace_instructions"));
-        assert!(chat_prompt.contains("<user_terminal_commands>"));
-        assert!(chat_prompt.contains("$ git status -s"));
+        assert!(!chat_prompt.contains("<user_terminal_commands>"));
+        assert!(chat_prompt.contains("Explain this diff"));
 
         // 4. sync_config_to_ui exposes clean Chat efforts & effort_label for openrouter/free & kilo-auto/free.
         app.chat_model = "kilo-auto/free".to_string();

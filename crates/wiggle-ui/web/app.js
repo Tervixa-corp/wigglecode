@@ -823,6 +823,8 @@ function openSidebarCtxMenu(type, target, x, y) {
   if (top + rect.height > window.innerHeight - 8) top = window.innerHeight - rect.height - 8;
   el.style.left = Math.max(8, left) + 'px';
   el.style.top = Math.max(8, top) + 'px';
+  el.tabIndex = -1;
+  el.focus();
   el.querySelectorAll('[data-ctx-action]').forEach((btn) => {
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();

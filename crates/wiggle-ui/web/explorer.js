@@ -409,6 +409,8 @@ function renderLocalBrowser(s, browserState = {}) {
 
 export function renderExplorerBody(s, recentToggleKey = '', browserState = {}) {
   if (!s.auxOpen) return '';
+  // Chat mode has no file tree, terminal output, diff view, or checkpoints.
+  if ((s.codeChatMode ?? 0) === 1 && [1, 2, 3].includes(s.rightTab)) return '';
   switch (s.rightTab) {
     case 0: return renderLocalBrowser(s, browserState);
     case 1: return renderFiles(s);

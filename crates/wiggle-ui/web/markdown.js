@@ -292,6 +292,14 @@ function cleanActionRowParts(item) {
 }
 
 function renderActivityRow(item, diffState = {}) {
+  if (diffState?.isChatMode && item.kind !== 2) {
+    // Chat mode: tool steps are one thin text line, never raw JSON or a diff.
+    const { verb, target } = cleanActionRowParts(item);
+    return `<div class="tool-row chat-tool-line"><div class="tool-row-head">
+      ${verb ? `<span class="act-verb">${esc(verb)}</span>` : ''}
+      <span class="act-name">${esc(target)}</span>
+    </div></div>`;
+  }
   if (item.kind === 2) {
     const justOpened = diffState.recentToggleKey === `block:${item.id}` ? ' just-opened' : '';
     return `<div class="reasoning${item.running ? ' live' : ''}">
@@ -466,19 +474,20 @@ function extractElapsedShort(diffState) {
 }
 
 export function renderFollowUpChips(followups, isChatMode = false, hadErrors = false) {
-  if (!Array.isArray(followups) || followups.length === 0) return '';
-  let chips = followups;
+  const list = Array.isArray(followups) ? followups : [];
+  if (!isChatMode && list.length === 0) return '';
+  let chips = list;
   if (isChatMode) {
     const isDevLabel = (lbl) =>
       /^(diagnose\s*&\s*fix errors|review changes|run tests|explain next steps|check architecture|brainstorm follow-ups)$/i.test(
         String(lbl || '').trim()
       );
-    const customChips = followups.filter((f) => !isDevLabel(f?.label));
+    const customChips = list.filter((f) => !isDevLabel(f?.label));
     if (customChips.length > 0) {
       chips = customChips;
     } else {
       const hasErrChip =
-        hadErrors || followups.some((f) => /diagnose\s*&\s*fix errors/i.test(String(f?.label || '')));
+        hadErrors || list.some((f) => /diagnose\s*&\s*fix errors/i.test(String(f?.label || '')));
       chips = hasErrChip
         ? [
             { label: 'Explain what went wrong', prompt: 'Explain what went wrong above and suggest an alternative way forward.' },
@@ -533,6 +542,10 @@ function formatAntigravityBatchLabel(expandedBatch) {
 function renderSubgroup(rawBatch, turnId, idx, diffState) {
   const expanded = rawBatch.flatMap(expandRustGroupItem);
   const label = formatAntigravityBatchLabel(expanded);
+  if (diffState?.isChatMode) {
+    // Chat mode: collapsed to one thin line ("Read 2 files"), never raw JSON.
+    return `<div class="act-subgroup chat-tool-line" data-chat-tool-step="1"><span class="act-subgroup-label">${esc(label)}</span></div>`;
+  }
   const firstId = rawBatch[0]?.id || `idx_${idx}`;
   const subgroupKey = `${turnId}:batch:${firstId}`;
   return `<details class="act-subgroup" data-subgroup-key="${esc(subgroupKey)}">
@@ -582,18 +595,20 @@ function renderProgressTimeline(timeline, turnId, diffState) {
   return out.join('');
 }
 
-function renderAssistantArticle(segs) {
+function renderAssistantArticle(segs, diffState = {}) {
   const nonEmptySegs = segs.filter(isNonEmptyProseSeg);
   if (!nonEmptySegs.length) return '';
+  const isChatMode = Boolean(diffState?.isChatMode);
   const fullText = nonEmptySegs.map((s) => s.codeBody || s.body).filter(Boolean).join('\n\n');
   const lastSeg = nonEmptySegs[nonEmptySegs.length - 1];
   const fb = lastSeg.feedback || 0;
   const turnId = nonEmptySegs[0].turnId || 0;
-  return `<article class="msg assistant" role="article" tabindex="0">
+  return `<article class="msg assistant" role="article" tabindex="0"${isChatMode ? ' data-chat-mode="1"' : ''}>
     <div class="prose">${nonEmptySegs.map(renderProseSegment).join('')}</div>
     <div class="msg-footer">
       <div class="msg-actions msg-feedback-pill">
         <button type="button" class="msg-copy" title="Copy response" data-action="copy-text" data-text="${esc(fullText)}">${icon('copy')}</button>
+        ${isChatMode ? `<button type="button" class="msg-copy chat-to-code-btn" title="Send this plan to a Code mode chat" data-action="send-plan-to-code" data-text="${esc(fullText)}">${icon('code')}<span>Send this plan to a code chat</span></button>` : ''}
         <button type="button" class="msg-feedback${fb === 1 ? ' active' : ''}" title="Helpful" data-action="thumbs" data-id="${esc(lastSeg.id)}" data-vote="1">${icon('thumbsUp')}</button>
         <button type="button" class="msg-feedback${fb === -1 ? ' active' : ''}" title="Needs work" data-action="thumbs" data-id="${esc(lastSeg.id)}" data-vote="-1">${icon('thumbsDown')}</button>
         ${turnId > 0 ? `<button type="button" class="msg-copy msg-fork" title="Fork session from here" data-action="fork-turn" data-turn="${turnId}">${icon('gitFork')}</button>` : ''}
@@ -670,7 +685,7 @@ function renderTurnGroup(turnItems, diffState, html) {
     </div>`);
   }
 
-  const replyHtml = renderAssistantArticle(finalReplySegs);
+  const replyHtml = renderAssistantArticle(finalReplySegs, diffState);
   if (replyHtml) {
     html.push(replyHtml);
   }
@@ -679,7 +694,7 @@ function renderTurnGroup(turnItems, diffState, html) {
     html.push(`<div class="acts-live-foot">${ccStarburstSvg()}<span class="cc-shimmer-word ai-whimsy-word" data-text="Cogitating…">Cogitating…</span>${liveElapsedHtml}</div>`);
   }
 
-  if (!isTurnRunning) {
+  if (!isTurnRunning && !diffState?.isChatMode) {
     const editItems = bodyItems.filter((x) => x.kind === 5);
     const editedFiles = new Set(editItems.map((x) => String(x.filePath || '').trim()).filter(Boolean));
     const filesChangedCount = editedFiles.size || editItems.length;
@@ -741,7 +756,7 @@ export function renderTranscriptBlocks(items, diffState = {}) {
           <div class="msg-actions">
             <button type="button" class="msg-copy" title="Copy prompt" data-action="copy-text" data-text="${esc(it.body)}">${icon('copy')}</button>
             <button type="button" class="msg-copy" title="Edit in composer" data-action="edit-user" data-text="${esc(it.body)}">${icon('pencil')}</button>
-            ${it.turnId > 0 ? `<button type="button" class="msg-copy msg-revert" title="Revert files to before this turn" data-action="revert-turn" data-turn="${it.turnId}">${icon('rotateCcw')}</button>` : ''}
+            ${it.turnId > 0 && !diffState?.isChatMode ? `<button type="button" class="msg-copy msg-revert" title="Revert files to before this turn" data-action="revert-turn" data-turn="${it.turnId}">${icon('rotateCcw')}</button>` : ''}
           </div>
         </div>
       </article>`);
@@ -778,7 +793,7 @@ export function renderTranscriptBlocks(items, diffState = {}) {
         segs.push(allItems[j]);
         j += 1;
       }
-      const replyHtml = renderAssistantArticle(segs);
+      const replyHtml = renderAssistantArticle(segs, diffState);
       if (replyHtml) html.push(replyHtml);
       i = j;
       continue;

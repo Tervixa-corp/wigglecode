@@ -114,6 +114,10 @@ function prefillComposerAndFocus(text) {
 
 function submitComposerValue(rawVal) {
   const val = String(rawVal ?? '');
+  if ((currentState?.codeChatMode ?? 0) === 1 && val.trim().startsWith('!')) {
+    showComposerHint('Chat mode cannot change files or run commands. Switch to Code mode.');
+    return;
+  }
   if (val.trim() === '!') {
     prefillComposerAndFocus('! ');
     showComposerHint('Enter a command after ! (e.g. ! git status or ! dir)');
@@ -861,6 +865,7 @@ function applyRootAttributes(s) {
   html.setAttribute('data-theme', s.isLight ? 'light' : 'dark');
   html.setAttribute('data-density', s.isCompact ? 'compact' : 'comfortable');
   html.setAttribute('data-contrast', s.isHighContrast ? 'strong' : 'default');
+  html.setAttribute('data-wiggle-mode', (s.codeChatMode ?? 0) === 1 ? 'chat' : 'code');
   html.removeAttribute('data-wallpaper');
   html.removeAttribute('data-wallpaper-backdrop');
   html.removeAttribute('data-wallpaper-raw');
@@ -1910,7 +1915,7 @@ function patchTopBar(s) {
         <button type="button" class="header-menu-item" data-action="restart-engine">${icon('refreshCw')} <span>Restart engine</span></button>
       </div>` : ''}
     </div>
-    <button type="button" class="icon-button quiet${s.auxOpen ? ' is-active' : ''}" data-action="toggle-aux" title="${s.auxOpen ? 'Collapse right sidebar (Ctrl+\\)' : 'Expand right sidebar (Ctrl+\\)'}" aria-label="${s.auxOpen ? 'Collapse right sidebar' : 'Expand right sidebar'}" aria-pressed="${s.auxOpen ? 'true' : 'false'}">${icon('panelRight')}</button>`);
+    ${codeMode ? `<button type="button" class="icon-button quiet${s.auxOpen ? ' is-active' : ''}" data-action="toggle-aux" title="${s.auxOpen ? 'Collapse right sidebar (Ctrl+\\)' : 'Expand right sidebar (Ctrl+\\)'}" aria-label="${s.auxOpen ? 'Collapse right sidebar' : 'Expand right sidebar'}" aria-pressed="${s.auxOpen ? 'true' : 'false'}">${icon('panelRight')}</button>` : ''}`);
 
   patchRegion('tb-win-slot', `<button type="button" class="window-control window-control-min" data-action="win-min" title="Minimize" aria-label="Minimize"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.6 6h6.8"/></svg></button>
     <button type="button" class="window-control window-control-max" data-action="win-max" title="${s.isMaximized ? 'Restore' : 'Maximize'}" aria-label="${s.isMaximized ? 'Restore' : 'Maximize'}"><svg viewBox="0 0 12 12" fill="currentColor"><path d="M3.2 8.8V4.6l4.2 4.2H3.2zm5.6-5.6v4.2L4.6 3.2h4.2z"/></svg></button>
@@ -1918,6 +1923,7 @@ function patchTopBar(s) {
 }
 
 function renderRail(s) {
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
   const isHomeActive = !s.settingsOpen && (!s.items || s.items.length === 0);
   const diffCount = (s.changedFiles || []).length;
   const unread = s.unreadCount || 0;
@@ -1928,7 +1934,7 @@ function renderRail(s) {
     { id: 3, ico: 'fileDiff', label: 'Changes & Git Diff', badge: diffCount ? (diffCount > 99 ? '99+' : String(diffCount)) : '' },
     { id: 4, ico: 'barChart', label: 'Usage & Quota', badge: '' },
     { id: 5, ico: 'bookOpen', label: 'Workspace Skills', badge: '' },
-  ];
+  ].filter((t) => !isChatMode || ![1, 2, 3].includes(t.id));
   return `<aside class="studio-dock" aria-label="Activity dock">
     <div class="studio-dock-group" data-morph-group="dock-top">
       <button type="button" class="studio-dock-btn${isHomeActive ? ' is-active' : ''}" data-action="go-home" title="Studio Home">${icon('home')}</button>
@@ -2154,7 +2160,7 @@ function patchComposerSection(s, isHome) {
   const intentPrompts = isChatMode
     ? [
         ['sparkles', 'Brainstorm & clarify', 'Help me brainstorm and structure ideas for...'],
-        ['terminal', 'Run a quick command', '! '],
+        ['bookOpen', 'Explain a concept', 'Explain how this works in simple terms: '],
         ['messageSquare', 'Draft or summarize', 'Draft a concise summary or message for...'],
         ['sliders', 'Compare options', 'Compare the trade-offs between these options...'],
       ]
@@ -2183,7 +2189,7 @@ function patchComposerSection(s, isHome) {
       </div>`
     : '';
 
-  const todosHtml = (s.todos || []).length
+  const todosHtml = !isChatMode && (s.todos || []).length
     ? (() => {
         const doneCount = s.todos.filter((t) => t.status === 'completed').length;
         const pct = Math.round((doneCount / s.todos.length) * 100);
@@ -2216,7 +2222,7 @@ function patchComposerSection(s, isHome) {
   );
   const permOpts = s.permissionOptions || [];
   const questionTitle = (s.permissionDetail || s.permissionText || 'Question').trim();
-  const permHtml = s.permissionPending
+  const permHtml = !isChatMode && s.permissionPending
     ? (isQuestionPerm
         ? `<div class="question-dock question-card-ref">
             <div class="question-card-head">
@@ -2262,7 +2268,7 @@ function patchComposerSection(s, isHome) {
   const chipsHtml = (s.attachments && s.attachments.length) || (s.diffComments && s.diffComments.length)
     ? `<div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px 12px 0">
         ${(s.attachments || []).map((a) => `<span class="attachment-chip" style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:var(--radius-round);background:var(--raised);border:1px solid var(--border);font-size:var(--font-size-label)">
-          ${esc(a.label)}
+          ${esc(a.label)}${isChatMode ? ' <span class="attachment-copy-tag" title="Chat mode uses a copy, not the live file">copy, not the live file</span>' : ''}
           <button type="button" style="border:0;background:none;color:var(--faint);cursor:pointer;padding:0" data-action="remove-attachment" data-val="${esc(a.value)}">✕</button>
         </span>`).join('')}
         ${(s.diffComments || []).map((dc) => `<span class="comment-chip" style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:var(--radius-round);background:var(--raised);border:1px solid var(--border);font-size:var(--font-size-label)">
@@ -2435,8 +2441,8 @@ function modelBrandIcon(val, label) {
     : '';
 
   const trimmedComposer = (s.composer || '').trim();
-  const isShellCmd = trimmedComposer.startsWith('!');
-  const contextPopHtml = localPop.contextMenu
+  const isShellCmd = !isChatMode && trimmedComposer.startsWith('!');
+  const contextPopHtml = !isChatMode && localPop.contextMenu
     ? `<div class="header-menu context-popover" data-pop-key="contextMenu">
         <div class="header-menu-label">Context Window (${s.contextPercent || 0}%)</div>
         <div style="padding:4px 8px 8px">
@@ -2463,7 +2469,7 @@ function modelBrandIcon(val, label) {
       <div id="composer-box-el" class="composer-box">
         <div id="composer-chips-slot"></div>
         <div id="composer-shell-pill-slot"></div>
-        <textarea id="composer-input" rows="2" placeholder="${isChatMode ? 'Chat freely, ask anything, or ! command...' : 'Ask Wiggle anything... (@ file, / command, ! shell, Shift+Enter newline)'}"></textarea>
+        <textarea id="composer-input" rows="2" placeholder="${isChatMode ? 'Message Wiggle... (Enter sends, Shift+Enter for a new line)' : 'Ask Wiggle anything... (@ file, / command, ! shell, Shift+Enter newline)'}"></textarea>
         <div class="composer-row">
           <div class="composer-context">
             <div id="composer-agent-slot" class="composer-context-agent"></div>
@@ -2538,7 +2544,7 @@ function modelBrandIcon(val, label) {
   const nextComposer = s.composer || '';
   if (inp) {
     const targetPlaceholder = isChatMode
-      ? 'Chat freely, ask anything, or ! command...'
+      ? 'Message Wiggle... (Enter sends, Shift+Enter for a new line)'
       : 'Ask Wiggle anything... (@ file, / command, ! shell, Shift+Enter newline)';
     if (inp.getAttribute('placeholder') !== targetPlaceholder) {
       inp.setAttribute('placeholder', targetPlaceholder);
@@ -2584,7 +2590,7 @@ function modelBrandIcon(val, label) {
     wireModelPickerHover(document.getElementById('model-picker-el'));
   }
 
-  patchRegion('composer-local-slot', `<button type="button" class="picker-trigger" data-action="toggle-local-menu">
+  patchRegion('composer-local-slot', isChatMode ? '' : `<button type="button" class="picker-trigger" data-action="toggle-local-menu">
       ${permMode === 'turbo' ? icon('shieldCheck') : (permMode === 'auto' ? icon('shield') : icon('lock'))}
       <span>${esc(permLabel)}</span>
       ${icon('chevronDown')}
@@ -2737,6 +2743,7 @@ function patchChatPane(s, { animateNewMsgs = false } = {}) {
 
   patchThreadRibbon(s);
 
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
   const blocks = renderTranscriptBlocks(s.items, {
     diffComments: s.diffComments,
     diffCommentTarget: s.diffCommentTarget,
@@ -2745,6 +2752,7 @@ function patchChatPane(s, { animateNewMsgs = false } = {}) {
     recentToggleKey: freshToggle,
     elapsedLabel: s.elapsedLabel || '',
     isBusy: Boolean(s.isBusy),
+    isChatMode,
   });
   const msgContainer = document.getElementById('transcript-messages');
   const hadMessagesBefore = Boolean(msgContainer && msgContainer.children.length > 0);
@@ -2755,7 +2763,6 @@ function patchChatPane(s, { animateNewMsgs = false } = {}) {
     : '';
   patchRegion('scroll-bottom-slot', scrollBottomHtml);
 
-  const isChatMode = (s.codeChatMode ?? 0) === 1;
   const hadErr = Boolean(s.lastError) || (s.items || []).some((it) => it.failed);
   const followupsHtml = !s.isBusy ? renderFollowUpChips(s.followups, isChatMode, hadErr) : '';
   patchRegion('followup-chips-slot', followupsHtml);
@@ -3531,6 +3538,17 @@ document.addEventListener('click', (e) => {
       localDrafts['local-new-branch-input'] = '';
       closeMenus();
       callRust('checkout_new_branch', [b]);
+      break;
+    }
+    case 'send-plan-to-code': {
+      const planText = (btn.getAttribute('data-text') || '').trim();
+      closeMenus();
+      callRust('toggle_code_chat_mode', [0]);
+      if (planText) {
+        const handed = `Plan from Chat mode — please review and implement it:\n\n${planText}`;
+        setTimeout(() => prefillComposerAndFocus(handed), 80);
+        showComposerHint('Plan moved to Code mode. Review it and press Enter to implement.');
+      }
       break;
     }
     case 'send-prompt': {

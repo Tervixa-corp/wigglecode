@@ -3255,6 +3255,18 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
         return;
     }
     if let Some(shell_cmd) = trimmed.strip_prefix('!') {
+        // Chat mode is text-only: never run shell commands from Chat mode.
+        if app.borrow().code_chat_mode == 1 {
+            ui.set_composer("".into());
+            ui.set_slash_menu_open(false);
+            show_notice(
+                ui,
+                "Chat mode cannot change files or run commands. Switch to Code mode.",
+                true,
+            );
+            ui.set_status("Chat mode cannot run commands".into());
+            return;
+        }
         let cmd = shell_cmd.trim().to_string();
         ui.set_slash_menu_open(false);
         if cmd.is_empty() {

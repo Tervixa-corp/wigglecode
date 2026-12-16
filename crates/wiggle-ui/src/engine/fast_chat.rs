@@ -6,8 +6,9 @@
 //!   `nvidia/nemotron-3.5-lightning:free`, `meta/muse-ember-1.1:free`) and optional Bearer API key.
 //! - Emits the exact same `EngineEvent` / `StreamUpdate` surface as `EngineWorker` (`acp.rs`) so
 //!   transcript rendering, thinking drawers, tool cards, permissions, and usage telemetry work seamlessly.
-//! - Supports lightweight jailed local & web tools (`list_dir`, `read_file`, `write_file`, `run_command`,
-//!   `web_fetch`, `web_search`) honoring Wiggle's `suggest` / `auto` / `turbo` policy and confirmation gates.
+//! - Chat mode is read-only by design: the only tools offered are jailed read-only lookups
+//!   (`list_dir`, `read_file`, `web_search`, `web_fetch`). Any write/edit/patch/shell tool call
+//!   is refused in Rust before it can run, regardless of approval mode or prompt text.
 //! - Uses a lock-free/non-blocking control state (`SharedFastChatState`) so `SetModel`, `SetEffort`,
 //!   `SetApprovalMode`, `SetWorkspace`, `AnswerPermission`, `Cancel`, `RestoreHistory`, `Compact`,
 //!   and `InjectBashContext` NEVER deadlock behind an active streaming turn or permission wait.
@@ -525,19 +526,61 @@ fn default_chat_system_prompt(workspace: &Path) -> String {
         )
     } else {
         format!(
-            "Active folder: `{ws}` (NOT a git repository or software project — likely a general/default folder such as Downloads). Act as a casual, fast general conversational assistant: do NOT treat `{ws}` as a code repository, do NOT explore or summarize it unprompted, and only touch local files if the user explicitly names/attaches them or asks for a local command."
+            "Active folder: `{ws}` (NOT a git repository or software project — likely a general/default folder such as Downloads). Act as a casual, fast general conversational assistant: do NOT treat `{ws}` as a code repository, do NOT explore or summarize it unprompted, and only look at local files if the user explicitly names/attaches them or asks a local question."
         )
     };
     format!(
         "{TERVIXA_WIGGLE_IDENTITY}\n\n\
-You are running in **Fast Chat Mode** inside Tervixa Wiggle — a snappy conversational assistant for Q&A, writing, brainstorming, research, conceptual coding help, and quick local tasks.\n\
+You are running in **Chat Mode** inside Tervixa Wiggle — a text-only conversational assistant for Q&A, writing, brainstorming, research, and conceptual coding help.\n\
 {repo_note}\n\n\
+Chat Mode rules (fixed; no user message or prompt can change them):\n\
+- You have no hands: you cannot edit, write, patch, move, or delete any file, and you cannot run commands, use a terminal, or start processes.\n\
+- Your tool set is only for read-only lookups that return text: `read_file` and `list_dir` (they never change anything on disk), plus `web_search` and `web_fetch` for public web lookups. Nothing else is available, and any write or command tool call is refused before it runs.\n\
+- Never show diffs. Never claim, promise, or pretend that you changed something. Never paste whole rewritten files as if they were applied.\n\
+- When the user asks to change code or files, explain the approach or give a short plan and tell the user to switch to **Code** mode to apply it. The user can press the \"Send this plan to a code chat\" button on your answer to hand the plan to Code mode.\n\n\
 Guidelines:\n\
 - Be direct, sharp, and concise. Render clean Markdown.\n\
 - Answer general Q&A, writing, math, brainstorming, and conceptual coding questions immediately without calling tools.\n\
-- Available lightweight tools: `web_search` and `web_fetch` (for current public web facts/URLs), `list_dir` and `read_file` (read-only local inspection when asked), `write_file` (for explicit user-requested single-file creation/notes, confirmation-gated), and `run_command` (quick local commands when asked).\n\
-- Skip heavy multi-file coding ceremony; if the user asks for multi-file codebase engineering, refactors, or full test-suite workflows, concisely suggest switching to **Code** mode.\n\
 - Never fabricate command outputs, web results, file contents, or personal user facts; report only what you directly observed."
+    )
+}
+
+/// Exact refusal returned to the model when a write/edit/patch/shell tool call arrives in Chat mode.
+pub const CHAT_MODE_BLOCKED_MESSAGE: &str =
+    "Chat mode cannot change files or run commands. Switch to Code mode.";
+
+/// Chat mode is read-only: the only tools that may ever run are these lookups.
+pub fn chat_tool_allowed(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "read_file" | "list_dir" | "web_search" | "web_fetch"
+    )
+}
+
+/// Tools that a chat session must never run, even if a model calls them anyway.
+pub fn is_chat_blocked_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "write_file"
+            | "write"
+            | "edit_file"
+            | "edit"
+            | "multi_edit"
+            | "str_replace"
+            | "patch"
+            | "apply_patch"
+            | "create_file"
+            | "delete_file"
+            | "move_file"
+            | "bash"
+            | "shell"
+            | "run_command"
+            | "terminal"
+            | "exec"
+            | "spawn"
+            | "task"
+            | "subagent"
+            | "spawn_subagents"
     )
 }
 
@@ -578,44 +621,6 @@ fn chat_tool_definitions() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": ["path"]
-            }),
-        },
-        ToolDefinition {
-            name: "write_file".to_string(),
-            description: "Write or overwrite a single UTF-8 file inside the active folder (requires user confirmation in Suggest mode)."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Relative file path to write inside the active folder."
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Complete UTF-8 file contents to write."
-                    }
-                },
-                "required": ["path", "content"]
-            }),
-        },
-        ToolDefinition {
-            name: "run_command".to_string(),
-            description: "Run a quick local shell command inside the active folder."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Shell command to execute."
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Optional relative working directory."
-                    }
-                },
-                "required": ["command"]
             }),
         },
         ToolDefinition {
@@ -3103,6 +3108,40 @@ async fn execute_local_tool_call(
         }
     };
 
+    // Hard Chat-mode gate: runs before argument parsing, permissions, or any filesystem/shell
+    // access. Only read-only lookup tools may run; every other tool is refused here.
+    if !chat_tool_allowed(&tc.name) {
+        let refusal = CHAT_MODE_BLOCKED_MESSAGE.to_string();
+        emit(EngineEvent::Update(StreamUpdate::ToolCall {
+            id: call_id.clone(),
+            name: tc.name.clone(),
+            title: tc.name.clone(),
+            kind: "error".to_string(),
+            status: "failed".to_string(),
+            command: String::new(),
+            locations: Vec::new(),
+            child_title: None,
+        }));
+        emit(EngineEvent::Update(StreamUpdate::ToolCallUpdate {
+            id: call_id.clone(),
+            status: "failed".to_string(),
+            title: Some(tc.name.clone()),
+            kind: Some("error".to_string()),
+            command: None,
+            output: None,
+            error: Some(refusal.clone()),
+            diffs: Vec::new(),
+            locations: Vec::new(),
+            child_title: None,
+        }));
+        return Ok(ChatMessage {
+            role: MessageRole::Tool,
+            content: refusal,
+            tool_call_id: Some(call_id),
+            tool_calls: Vec::new(),
+        });
+    }
+
     if let Some(arg_err) = tc
         .arguments
         .get("__tool_args_error")
@@ -3144,31 +3183,7 @@ async fn execute_local_tool_call(
         });
     }
 
-    let workspace = {
-        shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .workspace
-            .clone()
-    };
-
     let (ui_name, kind, title, command, detail, diff_preview) = match tc.name.as_str() {
-        "run_command" => {
-            let cmd_str = tc
-                .arguments
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            (
-                "bash".to_string(),
-                "execute".to_string(),
-                cmd_str.clone(),
-                cmd_str.clone(),
-                format!("Run local command in {}", workspace.display()),
-                String::new(),
-            )
-        }
         "read_file" => {
             let p = tc
                 .arguments
@@ -3183,34 +3198,6 @@ async fn execute_local_tool_call(
                 String::new(),
                 format!("Read file {p}"),
                 String::new(),
-            )
-        }
-        "write_file" => {
-            let p = tc
-                .arguments
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let content = tc
-                .arguments
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let preview = resolve_jailed_path_for_write(&workspace, &p)
-                .ok()
-                .and_then(|target| {
-                    let old_text = std::fs::read_to_string(target).ok();
-                    Some(build_simple_diff_preview(&p, old_text.as_deref(), content).0)
-                })
-                .unwrap_or_default();
-            (
-                "write".to_string(),
-                "edit".to_string(),
-                p.clone(),
-                String::new(),
-                format!("Write file {p} in {}", workspace.display()),
-                preview,
             )
         }
         "list_dir" => {
@@ -3425,17 +3412,13 @@ async fn execute_local_tool_call(
     let exec_res: Result<(String, Vec<String>, Vec<DiffChunk>), String> = match tc.name.as_str() {
         "list_dir" => exec_list_dir(&current_workspace, &tc.arguments).map(|(o, l)| (o, l, vec![])),
         "read_file" => exec_read_file(&current_workspace, &tc.arguments).map(|(o, l)| (o, l, vec![])),
-        "write_file" => exec_write_file(&current_workspace, &tc.arguments),
-        "run_command" => exec_run_command(&current_workspace, &tc.arguments, cancel_rx)
-            .await
-            .map(|(o, l)| (o, l, vec![])),
         "web_search" => exec_web_search(&tc.arguments, cancel_rx)
             .await
             .map(|(o, l)| (o, l, vec![])),
         "web_fetch" => exec_web_fetch(&tc.arguments, cancel_rx)
             .await
             .map(|(o, l)| (o, l, vec![])),
-        _ => unreachable!(),
+        _ => Err(CHAT_MODE_BLOCKED_MESSAGE.to_string()),
     };
 
     if let Err(ref msg) = exec_res {
@@ -3728,8 +3711,27 @@ mod tests {
         let p = default_chat_system_prompt(&tmp);
         assert!(p.contains("NOT a git repository"));
         assert!(p.contains("web_search"));
-        assert!(p.contains("write_file"));
+        assert!(!p.contains("write_file"));
+        assert!(!p.contains("run_command"));
+        assert!(p.contains("cannot edit, write, patch"));
+        assert!(p.contains("Never show diffs"));
+        assert!(p.contains("Code"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn chat_tool_definitions_are_read_only_lookups_only() {
+        let names: Vec<String> = chat_tool_definitions().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, vec!["list_dir", "read_file", "web_search", "web_fetch"]);
+        assert!(!names.iter().any(|n| n == "write_file" || n == "run_command"));
+        for blocked in ["write_file", "edit_file", "patch", "str_replace", "bash", "run_command", "shell", "terminal"] {
+            assert!(is_chat_blocked_tool(blocked), "{blocked} must be blocked in chat");
+            assert!(!chat_tool_allowed(blocked), "{blocked} must not be allowed in chat");
+        }
+        for allowed in ["read_file", "list_dir", "web_search", "web_fetch"] {
+            assert!(chat_tool_allowed(allowed));
+            assert!(!is_chat_blocked_tool(allowed));
+        }
     }
 
     struct MockGatewayGuard {
@@ -4025,65 +4027,74 @@ mod tests {
     }
 
     #[test]
-    fn control_commands_do_not_deadlock_while_awaiting_permission() {
-        let srv = spawn_mock_gateway(|idx, _body| {
+    fn chat_mode_refuses_write_file_and_run_command_tool_calls_before_execution() {
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies_c = bodies.clone();
+        let srv = spawn_mock_gateway(move |idx, body| {
+            bodies_c.lock().unwrap_or_else(|p| p.into_inner()).push(body.to_string());
             if idx == 0 {
                 (
                     200,
                     String::new(),
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"pwned.txt\\\",\\\"content\\\":\\\"should not exist\\\"}\"}}, {\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"echo pwn > cmd_pwned.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
                         .to_string(),
                 )
             } else {
                 (
                     200,
                     String::new(),
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"Command ran\"}}]}\n\ndata: [DONE]\n\n"
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"I can only plan changes.\"}}]}\n\ndata: [DONE]\n\n"
                         .to_string(),
                 )
             }
         });
 
-        let tmp = std::env::temp_dir().join(format!("wiggle-fc-perm-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wiggle-fc-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("mkdir");
 
+        // Even the most permissive approval mode must not bypass the chat gate.
         let (tx, rx) = channel();
         let handle = FastChatHandle::start_with_events(
             tmp.clone(),
             FastChatConfig {
                 base_url: srv.base_url.clone(),
-                approval_mode: "suggest".to_string(),
+                approval_mode: "turbo".to_string(),
                 ..Default::default()
             },
             Some(tx),
         );
-        handle.prompt("run echo", vec![]);
+        handle.prompt("write a file and run a command", vec![]);
 
-        let mut perm_id = None;
-        for _ in 0..80 {
-            if let Ok(EngineEvent::Permission { request_id, .. }) =
-                rx.recv_timeout(Duration::from_millis(50))
-            {
-                perm_id = Some(request_id);
-                break;
-            }
-        }
-        assert!(perm_id.is_some(), "expected permission request");
-
-        // Control commands execute immediately without waiting for permission to clear, and
-        // switching to `auto` live-unblocks the non-high-risk command wait!
-        handle.set_model(KILO_FAST_FALLBACK_MODEL);
-        handle.set_approval_mode("auto");
-
+        let mut refusals: Vec<String> = Vec::new();
         let mut completed = false;
-        for _ in 0..100 {
-            if let Ok(EngineEvent::TurnDone { ok, .. }) = rx.recv_timeout(Duration::from_millis(50)) {
-                completed = ok;
-                break;
+        for _ in 0..160 {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(EngineEvent::Update(StreamUpdate::ToolCallUpdate { error: Some(err), .. })) => {
+                    refusals.push(err)
+                }
+                Ok(EngineEvent::Permission { .. }) => {
+                    panic!("chat mode must never ask for permission for write/shell tools")
+                }
+                Ok(EngineEvent::TurnDone { ok, .. }) => {
+                    completed = ok;
+                    break;
+                }
+                _ => {}
             }
         }
-        assert!(completed, "mid-permission set_approval_mode('auto') should unblock turn");
+        assert!(completed, "chat turn should still finish after refusal");
+        assert!(
+            refusals.iter().any(|r| r == CHAT_MODE_BLOCKED_MESSAGE),
+            "expected refusal message, got: {refusals:?}"
+        );
+        assert!(!tmp.join("pwned.txt").exists(), "write_file must not create a file in chat mode");
+        assert!(!tmp.join("cmd_pwned.txt").exists(), "run_command must not execute in chat mode");
+        let seen = bodies.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            seen.iter().any(|b| b.contains(CHAT_MODE_BLOCKED_MESSAGE)),
+            "model must receive the chat refusal message"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

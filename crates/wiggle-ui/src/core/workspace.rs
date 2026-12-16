@@ -759,23 +759,17 @@ pub fn is_worktree_path(path: &Path) -> bool {
 }
 
 pub fn read_repo_instructions(root: &Path) -> Option<(String, String)> {
-    for name in ["WIGGLE.md", "AGENTS.md", "CLAUDE.md"] {
-        let p = root.join(name);
-        if p.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                return Some((name.to_string(), text));
-            }
+    let p = root.join("WIGGLE.md");
+    if p.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            return Some(("WIGGLE.md".to_string(), text));
         }
     }
     None
 }
 
-pub fn write_repo_instructions(root: &Path, filename: &str, content: &str) -> Result<(), String> {
-    let clean = match filename.trim() {
-        "WIGGLE.md" | "AGENTS.md" | "CLAUDE.md" => filename.trim(),
-        _ => "WIGGLE.md",
-    };
-    let Some(full) = safe_join(root, clean) else {
+pub fn write_repo_instructions(root: &Path, _filename: &str, content: &str) -> Result<(), String> {
+    let Some(full) = safe_join(root, "WIGGLE.md") else {
         return Err("Invalid instructions filename".into());
     };
     std::fs::write(&full, content).map_err(|e| e.to_string())

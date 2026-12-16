@@ -1854,6 +1854,7 @@ function patchTopBar(s) {
   patchRegion('tb-leading-slot', `<button type="button" class="studio-brand-pill" data-action="go-home" title="Wiggle Studio Home" aria-label="Wiggle Studio Home">
       ${wiggleBrandLockupHtml(19)}
     </button>
+    <button type="button" class="icon-button quiet${s.sidebarOpen ? ' is-active' : ''}" data-action="toggle-sidebar" title="${s.sidebarOpen ? 'Collapse left sidebar (Ctrl+B)' : 'Expand left sidebar (Ctrl+B)'}" aria-label="${s.sidebarOpen ? 'Collapse left sidebar' : 'Expand left sidebar'}" aria-pressed="${s.sidebarOpen ? 'true' : 'false'}">${icon('panelLeft')}</button>
     <button type="button" class="icon-button quiet" data-action="nav-back" ${s.canGoBack ? '' : 'disabled'} title="Back">${icon('arrowLeft')}</button>
     <button type="button" class="icon-button quiet" data-action="nav-forward" ${s.canGoForward ? '' : 'disabled'} title="Forward">${icon('arrowRight')}</button>
     <button type="button" class="studio-breadcrumb-pill" data-action="pick-project" title="${esc(s.workspaceFull || s.workspace)} · Switch workspace">
@@ -1908,7 +1909,8 @@ function patchTopBar(s) {
         ${codeMode ? `<button type="button" class="header-menu-item" data-action="open-external-terminal">${icon('terminal')} <span>Open external shell</span></button>` : ''}
         <button type="button" class="header-menu-item" data-action="restart-engine">${icon('refreshCw')} <span>Restart engine</span></button>
       </div>` : ''}
-    </div>`);
+    </div>
+    <button type="button" class="icon-button quiet${s.auxOpen ? ' is-active' : ''}" data-action="toggle-aux" title="${s.auxOpen ? 'Collapse right sidebar (Ctrl+\\)' : 'Expand right sidebar (Ctrl+\\)'}" aria-label="${s.auxOpen ? 'Collapse right sidebar' : 'Expand right sidebar'}" aria-pressed="${s.auxOpen ? 'true' : 'false'}">${icon('panelRight')}</button>`);
 
   patchRegion('tb-win-slot', `<button type="button" class="window-control window-control-min" data-action="win-min" title="Minimize" aria-label="Minimize"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.6 6h6.8"/></svg></button>
     <button type="button" class="window-control window-control-max" data-action="win-max" title="${s.isMaximized ? 'Restore' : 'Maximize'}" aria-label="${s.isMaximized ? 'Restore' : 'Maximize'}"><svg viewBox="0 0 12 12" fill="currentColor"><path d="M3.2 8.8V4.6l4.2 4.2H3.2zm5.6-5.6v4.2L4.6 3.2h4.2z"/></svg></button>

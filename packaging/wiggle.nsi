@@ -112,31 +112,32 @@ SectionEnd
 
 Section "Uninstall"
   !insertmacro KILL_RUNNING
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "opencode.exe" /T /F'
+  Pop $0
+  ClearErrors
 
+  Delete "$DESKTOP\Wiggle.lnk"
+  Delete "$DESKTOP\wigglecode.lnk"
   Delete "$DESKTOP\Tervixa Wiggle.lnk"
-  Delete "$SMPROGRAMS\Tervixa Wiggle\Tervixa Wiggle.lnk"
-  Delete "$SMPROGRAMS\Tervixa Wiggle\Uninstall Tervixa Wiggle.lnk"
-  RMDir "$SMPROGRAMS\Tervixa Wiggle"
+  RMDir /r "$SMPROGRAMS\Wiggle"
+  RMDir /r "$SMPROGRAMS\wigglecode"
+  RMDir /r "$SMPROGRAMS\Tervixa Wiggle"
 
   RMDir /r "$INSTDIR"
   Delete "$INSTDIR\Uninstall.exe"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "${UNINST_DATA}"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\wigglecode"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Tervixa Wiggle"
+  DeleteRegKey HKCU "Software\Tervixa\Wiggle"
 
-  IfSilent userDataDone
-  MessageBox MB_YESNO|MB_ICONQUESTION "Also delete your Tervixa Wiggle settings, installed plugins and remembered memory?$\r$\n$\r$\nChoose No to keep them for a future install." IDYES deleteUserData
-  Goto userDataDone
-
-  deleteUserData:
-    RMDir /r "$LOCALAPPDATA\Tervixa Wiggle"
-    Delete "$PROFILE\.wiggle\settings.json"
-    Delete "$PROFILE\.wiggle\memory.json"
-    Delete "$PROFILE\.wiggle\state.json"
-    RMDir /r "$PROFILE\.wiggle\plugins"
-    RMDir /r "$PROFILE\.wiggle\snapshots"
-    RMDir /r "$PROFILE\.wiggle\blobs"
-    RMDir "$PROFILE\.wiggle"
-
-  userDataDone:
+  ; Delete all user app data (settings, chat history, sessions, memory, engine data, caches)
+  RMDir /r "$PROFILE\.wiggle"
+  RMDir /r "$LOCALAPPDATA\Wiggle"
+  RMDir /r "$LOCALAPPDATA\wigglecode"
+  RMDir /r "$LOCALAPPDATA\Tervixa Wiggle"
+  RMDir /r "$APPDATA\Wiggle"
+  RMDir /r "$APPDATA\wigglecode"
+  RMDir /r "$APPDATA\Tervixa Wiggle"
 SectionEnd

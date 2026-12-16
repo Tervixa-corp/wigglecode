@@ -98,7 +98,7 @@ pub fn build_system_instructions(os: &str) -> String {
 - Never claim to be any third-party CLI tool, IDE, or assistant.\n\
 - Never assume or fabricate personal user information (names, companies, devices, domains, or accounts). Rely strictly on what the current user shares in this conversation, files inside the active workspace, or entries saved in Wiggle's local memory store.\n\n\
 ## Wiggle Workspace & Config Layout\n\
-- Project instructions: `WIGGLE.md` (and workspace-local `AGENTS.md` / `CLAUDE.md` when present).\n\
+- Project instructions: `WIGGLE.md` (workspace-local only).\n\
 - Skills directories: `<workspace>/.wiggle/skills/`, `<workspace>/.agents/skills/`, `~/.wiggle/skills/`, and Wiggle bundled skills.\n\
 - MCP configuration: `<workspace>/.wiggle/mcp.json` and Wiggle's managed engine settings.\n\
 - Turn snapshots for `/undo` and `/redo` are stored in `<workspace>/.wiggle/snapshots/`.\n\n\

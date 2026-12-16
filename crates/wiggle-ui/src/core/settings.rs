@@ -361,11 +361,32 @@ impl Settings {
 fn is_system_workspace(p: &Path) -> bool {
     let lower = p.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
     let trimmed = lower.trim_end_matches('\\');
-    trimmed == "c:\\windows"
+    if trimmed == "c:\\windows"
         || trimmed.starts_with("c:\\windows\\")
         || trimmed.contains("\\system32")
         || trimmed.contains("\\syswow64")
         || trimmed.starts_with("c:\\program files")
+        || trimmed.ends_with("\\appdata\\local\\programs\\tervixa wiggle")
+        || trimmed.contains("\\appdata\\local\\programs\\tervixa wiggle\\")
+        || trimmed.ends_with("\\appdata\\local\\programs\\wiggle")
+        || trimmed.contains("\\appdata\\local\\programs\\wiggle\\")
+        || trimmed.ends_with("\\appdata\\local\\programs\\wigglecode")
+        || trimmed.contains("\\appdata\\local\\programs\\wigglecode\\")
+    {
+        return true;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let exe_dir = dir.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+            let exe_trimmed = exe_dir.trim_end_matches('\\');
+            if exe_trimmed.contains("\\programs\\")
+                && (trimmed == exe_trimmed || trimmed.starts_with(&format!("{exe_trimmed}\\")))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -430,6 +451,9 @@ mod tests {
     fn rejects_windows_system32_as_workspace() {
         assert!(is_system_workspace(Path::new(r"C:\WINDOWS\system32")));
         assert!(is_system_workspace(Path::new(r"C:\Windows\SysWOW64")));
+        assert!(is_system_workspace(Path::new(r"C:\Users\Remya\AppData\Local\Programs\Tervixa Wiggle")));
+        assert!(is_system_workspace(Path::new(r"C:\Users\Remya\AppData\Local\Programs\Wiggle")));
+        assert!(is_system_workspace(Path::new(r"C:\Users\Remya\AppData\Local\Programs\wigglecode")));
         assert!(!is_system_workspace(Path::new(r"C:\Users\Remya\Downloads\wiggle-ai")));
     }
 

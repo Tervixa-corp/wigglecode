@@ -855,10 +855,21 @@ impl App {
         let active_ws = self.settings.workspace().display().to_string();
         let needle = self.query.trim().to_lowercase();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        counts.entry(active_ws.clone()).or_insert(0);
+        let has_explicit_ws = !self.settings.last_workspace.trim().is_empty()
+            || self
+                .settings
+                .recent_workspaces
+                .iter()
+                .any(|w| w.trim().eq_ignore_ascii_case(&active_ws));
+        if has_explicit_ws {
+            counts.entry(active_ws.clone()).or_insert(0);
+        }
 
         for session in &self.store.sessions {
             if session.archived {
+                continue;
+            }
+            if session.messages.is_empty() && session.fast_chat_history.is_empty() {
                 continue;
             }
             if !needle.is_empty() && !session.name.to_lowercase().contains(&needle) {
@@ -2060,7 +2071,12 @@ fn sync_workspace_views(ui: &AppWindow, app: &App) {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let active_str = root.display().to_string();
-        for p in std::iter::once(&active_str).chain(app.settings.recent_workspaces.iter()) {
+        let explicit_last = app.settings.last_workspace.trim();
+        let candidates = (!explicit_last.is_empty())
+            .then_some(explicit_last)
+            .into_iter()
+            .chain(app.settings.recent_workspaces.iter().map(|s| s.as_str()));
+        for p in candidates {
             let trimmed = p.trim();
             if trimmed.is_empty() || !seen.insert(trimmed.to_lowercase()) {
                 continue;

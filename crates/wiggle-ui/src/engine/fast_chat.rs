@@ -513,7 +513,6 @@ fn workspace_has_project_repo(workspace: &Path) -> bool {
         "deno.json",
         "tsconfig.json",
         "WIGGLE.md",
-        "AGENTS.md",
     ];
     PROJECT_MARKERS.iter().any(|m| workspace.join(m).exists())
 }

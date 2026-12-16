@@ -791,6 +791,9 @@ impl App {
     }
 
     fn persist_sessions(&mut self) {
+        for sess in &mut self.store.sessions {
+            sess.unread = self.unread_sessions.contains(&sess.id);
+        }
         if let Err(err) = self.store.save() {
             self.active_rt_mut().last_error = format!("Could not save sessions: {err}");
         }
@@ -4628,6 +4631,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings.ui_theme = "modern".to_string();
     }
     let mut store = core::sessions::SessionStore::load();
+    let unread_init: std::collections::HashSet<String> =
+        store.sessions.iter().filter(|s| s.unread).map(|s| s.id.clone()).collect();
+    let collapsed_init: std::collections::HashSet<String> =
+        settings.collapsed_projects.iter().cloned().collect();
     let (bg_tx, bg_rx) = channel::<BgTaskEvent>();
     let today = today_date_str();
     let restored_daily_secs = if settings.daily_date == today {
@@ -4684,7 +4691,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         open_tab_ids: initial_tab_ids,
         nav_history: initial_history,
         nav_cursor: 0,
-        collapsed_projects: HashSet::new(),
+        collapsed_projects: collapsed_init,
         query: String::new(),
         renaming: -1,
         work_seq: 0,
@@ -4739,7 +4746,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pty_running: false,
         stderr_log: VecDeque::new(),
         notifications: VecDeque::new(),
-        unread_sessions: HashSet::new(),
+        unread_sessions: unread_init,
         git_worktrees: Vec::new(),
         is_worktree: false,
         git_author: String::new(),

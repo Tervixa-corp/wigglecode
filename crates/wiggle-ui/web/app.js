@@ -763,27 +763,47 @@ function closeMenus() {
   localPop = { threadMenu: false, manageMenu: false, localMenu: false, effortMenu: false, bellMenu: false, accountMenu: false, homeBranchMenu: false, contextMenu: false, cmdk: false };
 }
 
-function buildCtxMenuHtml(type) {
+function ctxSession(target) {
+  const id = Number(target);
+  const list = (currentState?.sessions || []).concat(currentState?.archivedSessions || []);
+  return list.find((x) => Number(x.id) === id) || null;
+}
+function ctxProjectPinned(target) {
+  const p = (currentState?.projects || []).find((x) => x.path === target);
+  if (p) return !!p.pinned;
+  return (currentState?.settings?.pinnedProjects || []).some((x) => x === target);
+}
+function ctxProjectExpanded(target) {
+  const p = (currentState?.projects || []).find((x) => x.path === target);
+  return p ? !!p.expanded : true;
+}
+
+function buildCtxMenuHtml(type, target) {
   const item = (action, ico, label, key, danger = false) =>
     `<button type="button" class="ctx-item${danger ? ' danger' : ''}" data-ctx-action="${action}" data-ctx-key="${key || ''}">${icon(ico)}<span class="ctx-label">${label}</span>${key ? `<span class="ctx-key">${key}</span>` : ''}</button>`;
   if (type === 'session') {
+    const sess = ctxSession(target);
+    const pinned = !!sess?.pinned;
+    const archived = !!sess?.archived;
     return [
       item('settle', 'check', 'Settle', 'E'),
-      item('pin', 'pin', 'Pin', 'P'),
+      item('pin', 'pin', pinned ? 'Unpin' : 'Pin', 'P'),
       item('rename', 'pencil', 'Rename', 'R'),
       item('markUnread', 'messageSquare', 'Mark unread', 'X'),
-      item('archive', 'archive', 'Archive', 'A'),
+      item('archive', 'archive', archived ? 'Unarchive' : 'Archive', 'A'),
       '<div class="ctx-sep"></div>',
       item('delete', 'trash2', 'Delete', 'D', true),
     ].join('');
   }
+  const pinned = ctxProjectPinned(target);
+  const expanded = ctxProjectExpanded(target);
   return [
     item('newThread', 'plus', 'New thread', 'N'),
-    item('pinProject', 'pin', 'Pin project', 'P'),
+    item('pinProject', 'pin', pinned ? 'Unpin project' : 'Pin project', 'P'),
     item('renameProject', 'pencil', 'Rename project', 'R'),
     item('reveal', 'folderOpen', 'Reveal folder', 'O'),
     item('copyPath', 'copy', 'Copy path', 'C'),
-    item('collapse', 'chevronDown', 'Collapse', 'L'),
+    item('collapse', 'chevronDown', expanded ? 'Collapse' : 'Expand', 'L'),
     '<div class="ctx-sep"></div>',
     item('deleteProject', 'trash2', 'Delete project', 'D', true),
   ].join('');
@@ -795,7 +815,7 @@ function openSidebarCtxMenu(type, target, x, y) {
   const el = document.createElement('div');
   el.id = 'sidebar-ctx-menu';
   el.className = 'ctx-menu';
-  el.innerHTML = buildCtxMenuHtml(type);
+  el.innerHTML = buildCtxMenuHtml(type, target);
   document.body.appendChild(el);
   const rect = el.getBoundingClientRect();
   let left = x, top = y;
@@ -851,6 +871,8 @@ function handleCtxAction(type, target, action) {
 
 function ctxKeydown(e) {
   if (!sidebarCtxMenu) return;
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return;
   if (e.key === 'Escape') { closeSidebarCtxMenu(); return; }
   const key = (e.key || '').toUpperCase();
   const btn = document.querySelector(`#sidebar-ctx-menu [data-ctx-key="${key}"]`);

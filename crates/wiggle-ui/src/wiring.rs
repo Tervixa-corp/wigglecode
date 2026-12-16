@@ -534,8 +534,10 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let key = path.to_string();
         let mut state = app.borrow_mut();
         if !state.collapsed_projects.remove(&key) {
-            state.collapsed_projects.insert(key);
+            state.collapsed_projects.insert(key.clone());
         }
+        state.settings.collapsed_projects = state.collapsed_projects.iter().cloned().collect();
+        state.persist_settings();
         refresh(&ui, &state);
     });
 }

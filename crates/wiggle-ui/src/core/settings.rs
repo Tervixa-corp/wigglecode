@@ -48,6 +48,7 @@ pub struct Settings {
     pub show_changed_files: bool,
     pub recent_workspaces: Vec<String>,
     pub pinned_projects: Vec<String>,
+    pub collapsed_projects: Vec<String>,
     pub provider_id: String,
     pub model: String,
     pub effort: String,
@@ -85,6 +86,7 @@ impl Default for Settings {
             show_changed_files: true,
             recent_workspaces: Vec::new(),
             pinned_projects: Vec::new(),
+            collapsed_projects: Vec::new(),
             provider_id: String::new(),
             model: String::new(),
             effort: String::new(),
@@ -195,6 +197,15 @@ impl Settings {
                     .collect(),
             ),
         );
+        root.insert(
+            "collapsedProjects".into(),
+            Value::Array(
+                self.collapsed_projects
+                    .iter()
+                    .map(|w| Value::String(w.clone()))
+                    .collect(),
+            ),
+        );
         let body = serde_json::to_vec_pretty(&Value::Object(root))
             .map_err(std::io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
@@ -260,6 +271,13 @@ impl Settings {
         }
         if let Some(arr) = value.get("pinnedProjects").and_then(Value::as_array) {
             self.pinned_projects = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .filter(|p| !p.is_empty())
+                .collect();
+        }
+        if let Some(arr) = value.get("collapsedProjects").and_then(Value::as_array) {
+            self.collapsed_projects = arr
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .filter(|p| !p.is_empty())

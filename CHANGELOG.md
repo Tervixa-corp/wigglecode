@@ -47,7 +47,7 @@ Full comparison vs. `v1.0.0` (`0c1ff0a`): **25 modified core files** (`+7,851 / 
 - **Sidebar Session Hover Sweep**: Added smooth `translateX(4px)` glide and animated left accent bar on `.sidebar-thread`.
 
 ### Packaging & Multi-Platform Release
-- Upgraded `.github/workflows/release.yml` to build and publish releases for **Windows x64** (NSIS Setup `.exe` + Portable `.zip`), **macOS Apple Silicon (`arm64`)** (`.dmg` + `.tar.gz`), **macOS Intel (`x64`)** (`.dmg` + `.tar.gz`), and **Linux x64** (`.tar.gz`), each bundling the matching official OpenCode engine binary.
+- Upgraded `.github/workflows/release.yml` to build and publish releases for **Windows x64** (NSIS Setup `.exe` + Portable `.zip`), **macOS Apple Silicon (`arm64`)** (`.dmg` + `.zip`), **macOS Intel (`x64`)** (`.dmg` + `.zip`), and **Linux x64** (`.tar.gz`, `.deb` + `.AppImage`), each bundling the matching official OpenCode engine binary. One shared version input drives every job, and the release is published only when all platforms succeed.
 
 ## [1.0.0] - Initial Release
 - Initial standalone Windows desktop release (`Tervixa-Wiggle-1.0.0-Setup.exe`) with Rust + WebView2 UI, ConPTY terminal, workspace explorer, git diffs, settings, and bundled `opencode.exe`.

@@ -41,7 +41,8 @@ pub async fn run_tui(workspace: &Path) -> anyhow::Result<()> {
     let mut transcript: Vec<(String, String)> = vec![(
         "Wiggle".into(),
         format!(
-            "Tervixa Wiggle v1.0.0 ready in {}. Provider: {} ({}). Type a prompt or /undo, /redo, /skills, /quit.",
+            "Tervixa Wiggle v{} ready in {}. Provider: {} ({}). Type a prompt or /undo, /redo, /skills, /quit.",
+            env!("CARGO_PKG_VERSION"),
             workspace.display(),
             cfg.active_provider,
             cfg.active_model

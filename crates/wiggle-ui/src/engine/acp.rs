@@ -752,20 +752,31 @@ pub fn engine_binary() -> PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok();
     let resolved = resolve_engine(
         exe_dir.as_deref(),
         custom.as_deref(),
-        std::env::var("USERPROFILE").ok().as_deref(),
+        home.as_deref(),
     );
     if resolved != Path::new("opencode") {
         return resolved;
     }
     if let Some(dir) = exe_dir.as_deref() {
-        for anc in dir.ancestors() {
-            for rel in [
+        let dev_relatives: &[&str] = if cfg!(windows) {
+            &[
                 "packaging/stage/engine/opencode.exe",
                 "packaging/stage/opencode.exe",
-            ] {
+            ]
+        } else {
+            &[
+                "packaging/stage/engine/opencode",
+                "packaging/stage/opencode",
+            ]
+        };
+        for anc in dir.ancestors() {
+            for rel in dev_relatives {
                 let candidate = anc.join(rel);
                 if candidate.is_file() {
                     return candidate;
@@ -781,13 +792,17 @@ pub fn resolve_engine(
     custom: Option<&str>,
     home: Option<&str>,
 ) -> PathBuf {
+    let binary_names: &[&str] = if cfg!(windows) {
+        &["opencode.exe"]
+    } else {
+        &["opencode"]
+    };
     if let Some(dir) = app_dir {
-        for candidate in [
-            dir.join("engine").join("opencode.exe"),
-            dir.join("opencode.exe"),
-        ] {
-            if candidate.is_file() {
-                return candidate;
+        for name in binary_names {
+            for candidate in [dir.join("engine").join(name), dir.join(name)] {
+                if candidate.is_file() {
+                    return candidate;
+                }
             }
         }
     }
@@ -797,12 +812,11 @@ pub fn resolve_engine(
         }
     }
     if let Some(home) = home {
-        let installed = Path::new(home)
-            .join(".opencode")
-            .join("bin")
-            .join("opencode.exe");
-        if installed.is_file() {
-            return installed;
+        for name in binary_names {
+            let installed = Path::new(home).join(".opencode").join("bin").join(name);
+            if installed.is_file() {
+                return installed;
+            }
         }
     }
     PathBuf::from("opencode")
@@ -2099,28 +2113,30 @@ mod tests {
 
     #[test]
     fn bundled_engine_wins_over_the_machine_copy() {
+        let bin_name = if cfg!(windows) { "opencode.exe" } else { "opencode" };
         let dir = std::env::temp_dir().join(format!("wiggle-engine-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("engine")).expect("mkdir");
-        let bundled = dir.join("engine").join("opencode.exe");
+        let bundled = dir.join("engine").join(bin_name);
         std::fs::write(&bundled, b"stub").expect("write bundled");
 
         let home = dir.join("home");
         std::fs::create_dir_all(home.join(".opencode").join("bin")).expect("mkdir home");
-        std::fs::write(home.join(".opencode").join("bin").join("opencode.exe"), b"stub")
+        std::fs::write(home.join(".opencode").join("bin").join(bin_name), b"stub")
             .expect("write home copy");
         let home = home.to_str().map(|s| s.to_string());
+        let custom = if cfg!(windows) { r"C:\elsewhere\opencode.exe" } else { "/elsewhere/opencode" };
 
         assert_eq!(
-            resolve_engine(Some(&dir), Some(r"C:\elsewhere\opencode.exe"), home.as_deref()),
+            resolve_engine(Some(&dir), Some(custom), home.as_deref()),
             bundled
         );
 
         let app = dir.join("app");
         std::fs::create_dir_all(&app).expect("mkdir app");
         assert_eq!(
-            resolve_engine(Some(&app), Some(r"C:\elsewhere\opencode.exe"), home.as_deref()),
-            PathBuf::from(r"C:\elsewhere\opencode.exe")
+            resolve_engine(Some(&app), Some(custom), home.as_deref()),
+            PathBuf::from(custom)
         );
 
         assert_eq!(
@@ -2128,7 +2144,7 @@ mod tests {
             Path::new(home.as_deref().unwrap())
                 .join(".opencode")
                 .join("bin")
-                .join("opencode.exe")
+                .join(bin_name)
         );
 
         assert_eq!(resolve_engine(Some(&app), None, None), PathBuf::from("opencode"));

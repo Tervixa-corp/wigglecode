@@ -17,7 +17,7 @@ use wiggle_memory::{MemoryCategory, MemoryStore};
 #[derive(Parser)]
 #[command(
     name = "wiggle",
-    version = "1.0.0",
+    version,
     about = "Tervixa Wiggle CLI & TUI — Autonomous AI Software Engineering Agent by Tervixa Corporation"
 )]
 struct Cli {

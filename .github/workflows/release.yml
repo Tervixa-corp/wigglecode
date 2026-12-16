@@ -4,12 +4,39 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without the leading v (for example 1.1.0)'
+        required: true
+        default: '1.1.0'
+        type: string
 
 permissions:
   contents: write
 
 jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - id: release
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          fi
+          VERSION="${VERSION:-1.1.0}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$VERSION"
+
   build-windows:
+    needs: meta
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,10 +45,12 @@ jobs:
         run: choco install nsis --no-progress -y
       - name: Build Windows x64 Installer & Portable ZIP
         shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "1.0.0" }
+          $ver = "$env:APP_VERSION"
           $env:PATH = "C:\Program Files (x86)\NSIS;C:\Program Files\NSIS;$env:PATH"
-          cargo build --release --manifest-path crates/wiggle-ui/Cargo.toml
+          cargo build --release --locked --manifest-path crates/wiggle-ui/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Path packaging/stage/engine -Force | Out-Null
@@ -53,6 +82,8 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    name: build-macos (${{ matrix.arch }})
+    needs: meta
     strategy:
       fail-fast: false
       matrix:
@@ -66,62 +97,86 @@ jobs:
             arch: x64
             oc_asset: opencode-darwin-x64.zip
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
+    env:
+      APP_VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Build macOS (${{ matrix.arch }}) Bundle & DMG
+      - name: Build macOS (${{ matrix.arch }}) App, ZIP & DMG
         shell: bash
         run: |
           set -euo pipefail
-          VER="${GITHUB_REF_NAME#v}"
-          [[ "$GITHUB_REF_NAME" == v* ]] || VER="1.0.0"
-
-          cargo build --release --target "${{ matrix.target }}" --manifest-path crates/wiggle-ui/Cargo.toml
+          VER="$APP_VERSION"
+          TARGET="${{ matrix.target }}"
+          cargo build --release --locked --target "$TARGET" --manifest-path crates/wiggle-ui/Cargo.toml
 
           APP_DIR="dist/Wiggle.app"
+          rm -rf dist
           mkdir -p "$APP_DIR/Contents/MacOS/engine" "$APP_DIR/Contents/Resources" releases
-          cp "crates/wiggle-ui/target/${{ matrix.target }}/release/wiggle-ui" "$APP_DIR/Contents/MacOS/Wiggle"
+          cp "crates/wiggle-ui/target/$TARGET/release/wiggle-ui" "$APP_DIR/Contents/MacOS/Wiggle"
           chmod +x "$APP_DIR/Contents/MacOS/Wiggle"
-          cp -r bundled-skills "$APP_DIR/Contents/Resources/bundled-skills"
+          cp -R bundled-skills "$APP_DIR/Contents/Resources/bundled-skills"
           cp LICENSE "$APP_DIR/Contents/Resources/LICENSE"
+          cp packaging/icon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 
           curl -fsSL "https://github.com/anomalyco/opencode/releases/latest/download/${{ matrix.oc_asset }}" -o /tmp/opencode.zip
+          rm -rf /tmp/opencode-mac
+          mkdir -p /tmp/opencode-mac
           unzip -q /tmp/opencode.zip -d /tmp/opencode-mac
           OC_BIN="$(find /tmp/opencode-mac -type f -name 'opencode' | head -n 1)"
-          if [ -n "$OC_BIN" ]; then
-            cp "$OC_BIN" "$APP_DIR/Contents/MacOS/engine/opencode"
-            chmod +x "$APP_DIR/Contents/MacOS/engine/opencode"
+          if [ -z "$OC_BIN" ]; then
+            echo "opencode binary missing from ${{ matrix.oc_asset }}"
+            exit 1
           fi
+          cp "$OC_BIN" "$APP_DIR/Contents/MacOS/engine/opencode"
+          chmod +x "$APP_DIR/Contents/MacOS/engine/opencode"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleName</key><string>wigglecode</string>
-            <key>CFBundleDisplayName</key><string>wigglecode</string>
-            <key>CFBundleIdentifier</key><string>in.tervixa.wiggle</string>
-            <key>CFBundleVersion</key><string>${VER}</string>
-            <key>CFBundleShortVersionString</key><string>${VER}</string>
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Wiggle</string>
             <key>CFBundleExecutable</key><string>Wiggle</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundleIdentifier</key><string>in.tervixa.wiggle</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Wiggle</string>
             <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+            <key>LSMinimumSystemVersion</key><string>10.15</string>
             <key>NSHighResolutionCapable</key><true/>
-          </dict></plist>
+          </dict>
+          </plist>
           EOF
 
-          tar -czf "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.tar.gz" -C dist Wiggle.app
-          hdiutil create -volname "wigglecode" -srcfolder "$APP_DIR" -ov -format UDZO "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.dmg" || true
+          codesign --force --sign - "$APP_DIR/Contents/MacOS/engine/opencode"
+          codesign --force --deep --sign - "$APP_DIR"
+          codesign --verify --deep --strict "$APP_DIR"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.zip"
+          mkdir -p dist/dmg
+          cp -R "$APP_DIR" dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "Wiggle $VER" -srcfolder dist/dmg -ov -format UDZO "releases/Wiggle-${VER}-macOS-${{ matrix.arch }}.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: wiggle-macos-${{ matrix.arch }}
-          path: releases/*
-          if-no-files-found: warn
+          path: |
+            releases/*.dmg
+            releases/*.zip
+          if-no-files-found: error
 
   build-linux:
+    needs: meta
     runs-on: ubuntu-latest
-    continue-on-error: true
+    env:
+      APP_VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -136,42 +191,111 @@ jobs:
             librsvg2-dev \
             libjavascriptcoregtk-4.1-dev \
             pkg-config \
-            libssl-dev
-      - name: Build Linux x64 TAR.GZ
+            libssl-dev \
+            patchelf
+      - name: Build Linux x64 binary
+        run: cargo build --release --locked --manifest-path crates/wiggle-ui/Cargo.toml
+      - name: Build Linux x64 TAR.GZ and DEB
         shell: bash
         run: |
           set -euo pipefail
-          VER="${GITHUB_REF_NAME#v}"
-          [[ "$GITHUB_REF_NAME" == v* ]] || VER="1.0.0"
-
-          cargo build --release --manifest-path crates/wiggle-ui/Cargo.toml
+          VER="$APP_VERSION"
 
           STAGE="dist/Wiggle-${VER}-linux-x64"
+          rm -rf dist releases
           mkdir -p "$STAGE/engine" releases
           cp crates/wiggle-ui/target/release/wiggle-ui "$STAGE/Wiggle"
           chmod +x "$STAGE/Wiggle"
-          cp -r bundled-skills "$STAGE/bundled-skills"
+          cp -R bundled-skills "$STAGE/bundled-skills"
           cp LICENSE "$STAGE/LICENSE"
 
           curl -fsSL "https://github.com/anomalyco/opencode/releases/latest/download/opencode-linux-x64.tar.gz" -o /tmp/opencode.tar.gz
+          rm -rf /tmp/opencode-linux
           mkdir -p /tmp/opencode-linux
           tar -xzf /tmp/opencode.tar.gz -C /tmp/opencode-linux
           OC_BIN="$(find /tmp/opencode-linux -type f -name 'opencode' | head -n 1)"
-          if [ -n "$OC_BIN" ]; then
-            cp "$OC_BIN" "$STAGE/engine/opencode"
-            chmod +x "$STAGE/engine/opencode"
+          if [ -z "$OC_BIN" ]; then
+            echo "opencode binary missing from opencode-linux-x64.tar.gz"
+            exit 1
           fi
+          cp "$OC_BIN" "$STAGE/engine/opencode"
+          chmod +x "$STAGE/engine/opencode"
 
           tar -czf "releases/Wiggle-${VER}-Linux-x64.tar.gz" -C dist "Wiggle-${VER}-linux-x64"
-      - uses: actions/upload-artifact@v4
+
+          DEB_ROOT="dist/deb/wiggle_${VER}_amd64"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/lib/wiggle/engine" "$DEB_ROOT/usr/bin" \
+            "$DEB_ROOT/usr/share/applications" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps"
+          cp crates/wiggle-ui/target/release/wiggle-ui "$DEB_ROOT/usr/lib/wiggle/Wiggle"
+          chmod +x "$DEB_ROOT/usr/lib/wiggle/Wiggle"
+          cp "$STAGE/engine/opencode" "$DEB_ROOT/usr/lib/wiggle/engine/opencode"
+          cp -R bundled-skills "$DEB_ROOT/usr/lib/wiggle/bundled-skills"
+          cp LICENSE "$DEB_ROOT/usr/lib/wiggle/LICENSE"
+          cp packaging/wiggle.desktop "$DEB_ROOT/usr/share/applications/wiggle.desktop"
+          cp packaging/icon.png "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/wiggle.png"
+          printf '#!/bin/sh\nexec /usr/lib/wiggle/Wiggle "$@"\n' > "$DEB_ROOT/usr/bin/wiggle"
+          chmod 755 "$DEB_ROOT/usr/bin/wiggle"
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: wiggle
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Tervixa Corporation <engineering@tervixa.in>
+          Installed-Size: $(du -sk "$DEB_ROOT" | cut -f1)
+          Depends: libwebkit2gtk-4.1-0, libgtk-3-0 | libgtk-3-0t64, libsoup-3.0-0
+          Description: Wiggle AI coding workstation
+           Native local-first AI software engineering desktop app with a bundled engine.
+          EOF
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "releases/Wiggle-${VER}-Linux-x64.deb"
+      - name: Build Linux x64 AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$APP_VERSION"
+          APPDIR="dist/Wiggle.AppDir"
+          TOOLS="$PWD/dist/appimage-tools"
+          rm -rf "$APPDIR" "$TOOLS"
+          mkdir -p "$APPDIR/usr/bin/engine" "$TOOLS"
+
+          cp crates/wiggle-ui/target/release/wiggle-ui "$APPDIR/usr/bin/wiggle"
+          chmod +x "$APPDIR/usr/bin/wiggle"
+          cp "dist/Wiggle-${VER}-linux-x64/engine/opencode" "$APPDIR/usr/bin/engine/opencode"
+          chmod +x "$APPDIR/usr/bin/engine/opencode"
+          cp -R bundled-skills "$APPDIR/usr/bin/bundled-skills"
+          cp LICENSE "$APPDIR/usr/bin/LICENSE"
+
+          curl -fsSL -o "$TOOLS/linuxdeploy-x86_64.AppImage" "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+          curl -fsSL -o "$TOOLS/linuxdeploy-plugin-appimage.AppImage" "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage"
+          curl -fsSL -o "$TOOLS/linuxdeploy-plugin-gtk.sh" "https://raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh"
+          chmod +x "$TOOLS/linuxdeploy-x86_64.AppImage" "$TOOLS/linuxdeploy-plugin-appimage.AppImage" "$TOOLS/linuxdeploy-plugin-gtk.sh"
+          ln -sf linuxdeploy-plugin-gtk.sh "$TOOLS/linuxdeploy-plugin-gtk"
+          ln -sf linuxdeploy-plugin-appimage.AppImage "$TOOLS/linuxdeploy-plugin-appimage"
+
+          export PATH="$TOOLS:$PATH"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export DEPLOY_GTK_VERSION=3
+          export NO_STRIP=true
+          export OUTPUT="$PWD/releases/Wiggle-${VER}-Linux-x64.AppImage"
+          "$TOOLS/linuxdeploy-x86_64.AppImage" --appimage-extract-and-run \
+            --appdir "$APPDIR" \
+            --executable "$APPDIR/usr/bin/wiggle" \
+            --desktop-file packaging/wiggle.desktop \
+            --icon-file packaging/icon.png \
+            --plugin gtk \
+            --output appimage
+
+          test -s "$OUTPUT"
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: wiggle-linux-x64
           path: releases/*
-          if-no-files-found: warn
+          if-no-files-found: error
 
   publish-release:
-    needs: [build-windows, build-macos, build-linux]
-    if: always() && (needs.build-windows.result == 'success')
+    needs: [meta, build-windows, build-macos, build-linux]
+    if: ${{ !cancelled() && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -179,11 +303,30 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Verify all platform assets exist
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh artifacts
+          for f in \
+            "Wiggle-${APP_VERSION}-Setup.exe" \
+            "Wiggle-${APP_VERSION}-Windows-x64-Portable.zip" \
+            "Wiggle-${APP_VERSION}-macOS-arm64.dmg" \
+            "Wiggle-${APP_VERSION}-macOS-arm64.zip" \
+            "Wiggle-${APP_VERSION}-macOS-x64.dmg" \
+            "Wiggle-${APP_VERSION}-macOS-x64.zip" \
+            "Wiggle-${APP_VERSION}-Linux-x64.tar.gz" \
+            "Wiggle-${APP_VERSION}-Linux-x64.deb" \
+            "Wiggle-${APP_VERSION}-Linux-x64.AppImage"; do
+            test -s "artifacts/$f" || { echo "Missing release asset: $f"; exit 1; }
+          done
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
-          name: wigglecode ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: wigglecode ${{ needs.meta.outputs.tag }}
           body_path: CHANGELOG.md
           files: artifacts/*
           make_latest: true

@@ -1,6 +1,0 @@
-# rusqlite's `bundled` feature compiles SQLite from C, so the build needs a
-# working C compiler. The `gcc` that comes first on PATH on this machine is a
-# stub without `cc1`; w64devkit's is complete. Point cc-rs at it unless the
-# environment already names one.
-[env]
-CC = { value = "C:/Users/Remya/w64devkit/bin/gcc", force = false }

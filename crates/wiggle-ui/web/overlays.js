@@ -453,9 +453,9 @@ function renderSettingsBody(s, sec) {
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
           <div class="settings-section-title">Tervixa Wiggle Desktop</div>
-          <div class="settings-section-description">Native WebView2 + Rust desktop client · Build v${esc(s.appVersion || '1.0.0')}</div>
+          <div class="settings-section-description">Native WebView2 + Rust desktop client · Build v${esc(s.appVersion || '1.1.0')}</div>
         </div>
-        <span class="tab-badge">v${esc(s.appVersion || '1.0.0')}</span>
+        <span class="tab-badge">v${esc(s.appVersion || '1.1.0')}</span>
       </div>
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">

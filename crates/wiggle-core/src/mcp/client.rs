@@ -48,7 +48,7 @@ impl McpClient {
                     "capabilities": {},
                     "clientInfo": {
                         "name": "tervixa-wiggle",
-                        "version": "1.0.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     }
                 })),
             )

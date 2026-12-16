@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wiggle
+Comment=Wiggle AI coding workstation
+Exec=wiggle
+Icon=wiggle
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=Wiggle

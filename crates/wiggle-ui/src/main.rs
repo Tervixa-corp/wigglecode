@@ -4931,6 +4931,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_visible(false)
         .build(&event_loop)?;
 
+    #[cfg(not(target_os = "windows"))]
+    platform::chrome::attach_window(&window);
+
     #[cfg(target_os = "windows")]
     let hwnd_raw: isize = {
         use tao::platform::windows::WindowExtWindows;
@@ -4956,11 +4959,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_url(shell_url)
         .build(&window)?;
 
-    let browser_profile_dir = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("TervixaWiggle")
-        .join("browser-profile");
+    let browser_profile_dir = if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local)
+            .join("TervixaWiggle")
+            .join("browser-profile")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("TervixaWiggle")
+            .join("browser-profile")
+    } else {
+        std::env::temp_dir()
+            .join("TervixaWiggle")
+            .join("browser-profile")
+    };
     let _ = std::fs::create_dir_all(&browser_profile_dir);
     let mut browser_web_ctx = wry::WebContext::new(Some(browser_profile_dir));
     let nav_proxy = event_loop.create_proxy();

@@ -306,6 +306,7 @@ pub struct SessionItem {
     pub running: bool,
     pub has_branch: bool,
     pub unread: bool,
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -316,6 +317,7 @@ pub struct ProjectGroup {
     pub expanded: bool,
     pub active: bool,
     pub count: i32,
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -934,6 +936,12 @@ struct CallbackRegistry {
     commit_rename: CbI32Str,
     delete_session: CbI32,
     toggle_archive_session: CbI32,
+    toggle_pin_session: CbI32,
+    mark_session_unread: CbI32,
+    mark_session_read: CbI32,
+    toggle_pin_project: CbStr,
+    delete_project: CbStr,
+    rename_project: CbStrStr,
     create_worktree: CbStr,
     fork_session: Cb0,
     composer_edited: CbStr,
@@ -1320,6 +1328,12 @@ impl AppWindow {
             "commit_rename" | "commitRename" => self.invoke_commit_rename(i32_arg(0), str_arg(1)),
             "delete_session" | "deleteSession" => self.invoke_delete_session(i32_arg(0)),
             "toggle_archive_session" | "toggleArchiveSession" => self.invoke_toggle_archive_session(i32_arg(0)),
+            "toggle_pin_session" | "togglePinSession" => self.invoke_toggle_pin_session(i32_arg(0)),
+            "mark_session_unread" | "markSessionUnread" => self.invoke_mark_session_unread(i32_arg(0)),
+            "mark_session_read" | "markSessionRead" => self.invoke_mark_session_read(i32_arg(0)),
+            "toggle_pin_project" | "togglePinProject" => self.invoke_toggle_pin_project(str_arg(0)),
+            "delete_project" | "deleteProject" => self.invoke_delete_project(str_arg(0)),
+            "rename_project" | "renameProject" => self.invoke_rename_project(str_arg(0), str_arg(1)),
             "create_worktree" | "createWorktree" => self.invoke_create_worktree(str_arg(0)),
             "fork_session" | "forkSession" => self.invoke_fork_session(),
             "composer_edited" | "composerEdited" => self.invoke_composer_edited(str_arg(0)),
@@ -1647,6 +1661,12 @@ impl AppWindow {
     cb_2!(on_commit_rename, invoke_commit_rename, commit_rename, i32, SharedString);
     cb_1!(on_delete_session, invoke_delete_session, delete_session, i32);
     cb_1!(on_toggle_archive_session, invoke_toggle_archive_session, toggle_archive_session, i32);
+    cb_1!(on_toggle_pin_session, invoke_toggle_pin_session, toggle_pin_session, i32);
+    cb_1!(on_mark_session_unread, invoke_mark_session_unread, mark_session_unread, i32);
+    cb_1!(on_mark_session_read, invoke_mark_session_read, mark_session_read, i32);
+    cb_1!(on_toggle_pin_project, invoke_toggle_pin_project, toggle_pin_project, SharedString);
+    cb_1!(on_delete_project, invoke_delete_project, delete_project, SharedString);
+    cb_2!(on_rename_project, invoke_rename_project, rename_project, SharedString, SharedString);
     cb_1!(on_create_worktree, invoke_create_worktree, create_worktree, SharedString);
     cb_0!(on_fork_session, invoke_fork_session, fork_session);
     cb_1!(on_composer_edited, invoke_composer_edited, composer_edited, SharedString);

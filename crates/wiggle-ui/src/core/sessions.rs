@@ -108,6 +108,8 @@ pub struct Session {
     pub is_opencode: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
     /// Per-session mode: `""` (unset), `"code"`, or `"chat"`.
     #[serde(default)]
     pub workspace_mode: String,
@@ -307,6 +309,7 @@ impl SessionStore {
             cwd: cwd.to_string(),
             is_opencode: true,
             archived: false,
+            pinned: false,
             workspace_mode: String::new(),
             fast_chat_history: Vec::new(),
             messages: Vec::new(),
@@ -344,6 +347,7 @@ impl SessionStore {
             cwd: cwd.to_string(),
             is_opencode: false,
             archived: false,
+            pinned: false,
             workspace_mode: String::new(),
             fast_chat_history: Vec::new(),
             messages: Vec::new(),
@@ -457,6 +461,7 @@ mod tests {
                 cwd: String::new(),
                 is_opencode: false,
                 archived: false,
+            pinned: false,
                 workspace_mode: String::new(),
                 fast_chat_history: Vec::new(),
                 messages: Vec::new(),
@@ -496,6 +501,7 @@ mod tests {
                 cwd: String::new(),
                 is_opencode: false,
                 archived: false,
+            pinned: false,
                 workspace_mode: String::new(),
                 fast_chat_history: Vec::new(),
                 messages: Vec::new(),
@@ -528,6 +534,7 @@ mod tests {
             cwd: cwd.into(),
             is_opencode: true,
             archived: false,
+            pinned: false,
             workspace_mode: String::new(),
             fast_chat_history: Vec::new(),
             messages: Vec::new(),
@@ -552,6 +559,7 @@ mod tests {
             cwd: "C:/ws".into(),
             is_opencode: true,
             archived: false,
+            pinned: false,
             workspace_mode: String::new(),
             fast_chat_history: Vec::new(),
             messages: Vec::new(),

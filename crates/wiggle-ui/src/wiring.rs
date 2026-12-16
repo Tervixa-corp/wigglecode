@@ -775,6 +775,165 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
 {
     let app = app.clone();
     let weak = ui.as_weak();
+    ui.on_toggle_pin_session(move |id| {
+        let Some(ui) = weak.upgrade() else { return };
+        {
+            let mut state = app.borrow_mut();
+            let idx = id as usize;
+            if let Some(sess) = state.store.sessions.get_mut(idx) {
+                sess.pinned = !sess.pinned;
+                sess.updated_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            }
+            state.persist_sessions();
+        }
+        ui.set_status("Toggled pin".into());
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_mark_session_unread(move |id| {
+        let Some(ui) = weak.upgrade() else { return };
+        {
+            let mut state = app.borrow_mut();
+            let idx = id as usize;
+            let sid = state.store.sessions.get(idx).map(|s| s.id.clone());
+            if let Some(sid) = sid {
+                state.unread_sessions.insert(sid);
+            }
+            state.persist_sessions();
+        }
+        ui.set_status("Marked unread".into());
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_mark_session_read(move |id| {
+        let Some(ui) = weak.upgrade() else { return };
+        {
+            let mut state = app.borrow_mut();
+            let idx = id as usize;
+            let sid = state.store.sessions.get(idx).map(|s| s.id.clone());
+            if let Some(sid) = sid {
+                state.unread_sessions.remove(&sid);
+            }
+            state.persist_sessions();
+        }
+        ui.set_status("Settled".into());
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_toggle_pin_project(move |path| {
+        let Some(ui) = weak.upgrade() else { return };
+        {
+            let mut state = app.borrow_mut();
+            let key = path.to_string();
+            if let Some(pos) = state.settings.pinned_projects.iter().position(|p| p.eq_ignore_ascii_case(&key)) {
+                state.settings.pinned_projects.remove(pos);
+            } else {
+                state.settings.pinned_projects.insert(0, key);
+            }
+            state.persist_settings();
+        }
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_delete_project(move |path| {
+        let Some(ui) = weak.upgrade() else { return };
+        {
+            let mut state = app.borrow_mut();
+            let key = path.to_string();
+            // remove sessions whose cwd matches this project path
+            let mut i = 0;
+            while i < state.store.sessions.len() {
+                let cwd = state.store.sessions[i].cwd.clone();
+                if cwd.eq_ignore_ascii_case(&key) {
+                    let sid = state.store.sessions[i].id.clone();
+                    state.open_tab_ids.retain(|t| t != &sid);
+                    state.nav_history.retain(|h| h != &sid);
+                    state.unread_sessions.remove(&sid);
+                    state.runtimes.remove(&sid);
+                    state.store.delete(i);
+                } else {
+                    i += 1;
+                }
+            }
+            // remove from recent workspaces
+            state.settings.recent_workspaces.retain(|w| !w.eq_ignore_ascii_case(&key));
+            if state.settings.last_workspace.eq_ignore_ascii_case(&key) {
+                state.settings.last_workspace.clear();
+            }
+            state.settings.pinned_projects.retain(|p| !p.eq_ignore_ascii_case(&key));
+            state.persist_settings();
+            state.persist_sessions();
+            // collapse state
+            state.collapsed_projects.remove(&key);
+        }
+        ui.set_status("Removed project from app".into());
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_rename_project(move |path, new_name| {
+        let Some(ui) = weak.upgrade() else { return };
+        let old_path = PathBuf::from(path.to_string());
+        let new_name = new_name.to_string().trim().to_string();
+        if new_name.is_empty() { return; }
+        let parent = old_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        let new_path = parent.join(&new_name);
+        if old_path != new_path && !new_path.exists() {
+            let _ = std::fs::rename(&old_path, &new_path);
+        }
+        let old_str = old_path.display().to_string();
+        let new_str = if new_path.exists() { new_path.display().to_string() } else { old_str.clone() };
+        {
+            let mut state = app.borrow_mut();
+            for sess in &mut state.store.sessions {
+                if sess.cwd.eq_ignore_ascii_case(&old_str) {
+                    sess.cwd = new_str.clone();
+                }
+            }
+            // update settings
+            for w in &mut state.settings.recent_workspaces {
+                if w.eq_ignore_ascii_case(&old_str) { *w = new_str.clone(); }
+            }
+            if state.settings.last_workspace.eq_ignore_ascii_case(&old_str) {
+                state.settings.last_workspace = new_str.clone();
+            }
+            for p in &mut state.settings.pinned_projects {
+                if p.eq_ignore_ascii_case(&old_str) { *p = new_str.clone(); }
+            }
+            // collapse set
+            if state.collapsed_projects.remove(&old_str) {
+                state.collapsed_projects.insert(new_str.clone());
+            }
+            state.persist_settings();
+            state.persist_sessions();
+        }
+        ui.set_status("Renamed project".into());
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
     ui.on_create_worktree(move |hint| {
         let Some(ui) = weak.upgrade() else { return };
         let ws = app.borrow().settings.workspace();

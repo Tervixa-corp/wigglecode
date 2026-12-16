@@ -893,14 +893,15 @@ impl App {
                 crate::ProjectGroup {
                     expanded: !self.collapsed_projects.contains(&path),
                     active: is_active,
-                    path: path.into(),
+                    path: path.clone().into(),
                     name: name.into(),
                     count: count as i32,
+                    pinned: self.settings.pinned_projects.iter().any(|pp| pp.eq_ignore_ascii_case(&path)),
                 }
             })
             .collect();
 
-        list.sort_by(|a, b| (!a.active).cmp(&(!b.active)).then(a.name.cmp(&b.name)));
+        list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then((!a.active).cmp(&(!b.active))).then(a.name.cmp(&b.name)));
         list
     }
 
@@ -920,7 +921,7 @@ impl App {
                     && (needle.is_empty() || session.name.to_lowercase().contains(&needle))
             })
             .collect();
-        picked.sort_by_key(|(_, session)| std::cmp::Reverse(session.updated_at));
+        picked.sort_by(|a, b| b.1.pinned.cmp(&a.1.pinned).then(b.1.updated_at.cmp(&a.1.updated_at)));
 
         let grouped = self.settings.groups_sessions();
         let banded = grouped && picked.len() > 6;
@@ -965,6 +966,7 @@ impl App {
                 running: is_running,
                 has_branch: session_has_branch,
                 unread: self.unread_sessions.contains(&session.id),
+                pinned: session.pinned,
             });
         }
         rows
@@ -987,6 +989,7 @@ impl App {
                 running: false,
                 has_branch: false,
                 unread: false,
+                pinned: session.pinned,
             })
             .collect()
     }

@@ -18,6 +18,7 @@ import {
 
 let currentState = null;
 let localPop = { threadMenu: false, manageMenu: false, localMenu: false, effortMenu: false, bellMenu: false, accountMenu: false, homeBranchMenu: false, contextMenu: false, cmdk: false };
+let sidebarCtxMenu = null; // { type: 'session'|'project', target: string|number, x, y }
 let cmdkQuery = '';
 let cmdkIdx = 0;
 let transcriptPinnedBottom = true;
@@ -761,6 +762,122 @@ let shellCmdIdx = 0;
 function closeMenus() {
   localPop = { threadMenu: false, manageMenu: false, localMenu: false, effortMenu: false, bellMenu: false, accountMenu: false, homeBranchMenu: false, contextMenu: false, cmdk: false };
 }
+
+function buildCtxMenuHtml(type) {
+  const item = (action, ico, label, key, danger = false) =>
+    `<button type="button" class="ctx-item${danger ? ' danger' : ''}" data-ctx-action="${action}" data-ctx-key="${key || ''}">${icon(ico)}<span class="ctx-label">${label}</span>${key ? `<span class="ctx-key">${key}</span>` : ''}</button>`;
+  if (type === 'session') {
+    return [
+      item('settle', 'check', 'Settle', 'E'),
+      item('pin', 'pin', 'Pin', 'P'),
+      item('rename', 'pencil', 'Rename', 'R'),
+      item('markUnread', 'messageSquare', 'Mark unread', 'X'),
+      item('archive', 'archive', 'Archive', 'A'),
+      '<div class="ctx-sep"></div>',
+      item('delete', 'trash2', 'Delete', 'D', true),
+    ].join('');
+  }
+  return [
+    item('newThread', 'plus', 'New thread', 'N'),
+    item('pinProject', 'pin', 'Pin project', 'P'),
+    item('renameProject', 'pencil', 'Rename project', 'R'),
+    item('reveal', 'folderOpen', 'Reveal folder', 'O'),
+    item('copyPath', 'copy', 'Copy path', 'C'),
+    item('collapse', 'chevronDown', 'Collapse', 'L'),
+    '<div class="ctx-sep"></div>',
+    item('deleteProject', 'trash2', 'Delete project', 'D', true),
+  ].join('');
+}
+
+function openSidebarCtxMenu(type, target, x, y) {
+  closeSidebarCtxMenu();
+  sidebarCtxMenu = { type, target, x, y };
+  const el = document.createElement('div');
+  el.id = 'sidebar-ctx-menu';
+  el.className = 'ctx-menu';
+  el.innerHTML = buildCtxMenuHtml(type);
+  document.body.appendChild(el);
+  const rect = el.getBoundingClientRect();
+  let left = x, top = y;
+  if (left + rect.width > window.innerWidth - 8) left = window.innerWidth - rect.width - 8;
+  if (top + rect.height > window.innerHeight - 8) top = window.innerHeight - rect.height - 8;
+  el.style.left = Math.max(8, left) + 'px';
+  el.style.top = Math.max(8, top) + 'px';
+  el.querySelectorAll('[data-ctx-action]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      handleCtxAction(type, target, btn.getAttribute('data-ctx-action'));
+      closeSidebarCtxMenu();
+    });
+  });
+  document.addEventListener('keydown', ctxKeydown, true);
+}
+
+function closeSidebarCtxMenu() {
+  sidebarCtxMenu = null;
+  const el = document.getElementById('sidebar-ctx-menu');
+  if (el) el.remove();
+  document.removeEventListener('keydown', ctxKeydown, true);
+}
+
+function handleCtxAction(type, target, action) {
+  if (type === 'session') {
+    const id = Number(target);
+    switch (action) {
+      case 'settle': callRust('mark_session_read', [id]); break;
+      case 'pin': callRust('toggle_pin_session', [id]); break;
+      case 'rename': callRust('begin_rename', [id]); break;
+      case 'markUnread': callRust('mark_session_unread', [id]); break;
+      case 'archive': callRust('toggle_archive_session', [id]); break;
+      case 'delete': if (window.confirm('Delete this thread and its saved data?')) callRust('delete_session', [id]); break;
+    }
+  } else {
+    const path = String(target);
+    switch (action) {
+      case 'newThread': callRust('new_chat_in_project', [path]); break;
+      case 'pinProject': callRust('toggle_pin_project', [path]); break;
+      case 'renameProject': {
+        const name = window.prompt('Rename project', (path.split(/[\\/]/).pop() || ''));
+        if (name && name.trim()) callRust('rename_project', [path, name.trim()]);
+        break;
+      }
+      case 'reveal': callRust('open_in_explorer', [path]); break;
+      case 'copyPath': if (navigator.clipboard) navigator.clipboard.writeText(path); break;
+      case 'collapse': callRust('toggle_project_expand', [path]); break;
+      case 'deleteProject': if (window.confirm('Remove this project from Wiggle? Its folder on disk will NOT be deleted.')) callRust('delete_project', [path]); break;
+    }
+  }
+}
+
+function ctxKeydown(e) {
+  if (!sidebarCtxMenu) return;
+  if (e.key === 'Escape') { closeSidebarCtxMenu(); return; }
+  const key = (e.key || '').toUpperCase();
+  const btn = document.querySelector(`#sidebar-ctx-menu [data-ctx-key="${key}"]`);
+  if (btn) {
+    e.preventDefault();
+    e.stopPropagation();
+    btn.click();
+  }
+}
+
+document.addEventListener('contextmenu', (e) => {
+  const thread = e.target.closest('.sidebar-thread');
+  if (thread) {
+    e.preventDefault();
+    openSidebarCtxMenu('session', thread.getAttribute('data-id'), e.clientX, e.clientY);
+    return;
+  }
+  const proj = e.target.closest('.sidebar-project-head');
+  if (proj) {
+    e.preventDefault();
+    openSidebarCtxMenu('project', proj.getAttribute('data-path'), e.clientX, e.clientY);
+  }
+});
+
+document.addEventListener('click', (e) => {
+  if (sidebarCtxMenu && !e.target.closest('#sidebar-ctx-menu')) closeSidebarCtxMenu();
+}, true);
 
 function buildCmdkItems(s, query = '') {
   if (!s) return [];

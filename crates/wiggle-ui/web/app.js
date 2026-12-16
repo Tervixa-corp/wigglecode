@@ -861,17 +861,29 @@ function ctxKeydown(e) {
   }
 }
 
-document.addEventListener('contextmenu', (e) => {
+document.addEventListener('mousedown', (e) => {
+  if (e.button !== 2) return;
   const thread = e.target.closest('.sidebar-thread');
   if (thread) {
     e.preventDefault();
+    e.stopPropagation();
     openSidebarCtxMenu('session', thread.getAttribute('data-id'), e.clientX, e.clientY);
     return;
   }
   const proj = e.target.closest('.sidebar-project-head');
   if (proj) {
     e.preventDefault();
+    e.stopPropagation();
     openSidebarCtxMenu('project', proj.getAttribute('data-path'), e.clientX, e.clientY);
+  }
+});
+
+document.addEventListener('contextmenu', (e) => {
+  const thread = e.target.closest('.sidebar-thread');
+  const proj = e.target.closest('.sidebar-project-head');
+  if (thread || proj) {
+    e.preventDefault();
+    e.stopPropagation();
   }
 });
 

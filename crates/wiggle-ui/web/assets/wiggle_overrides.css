@@ -1346,12 +1346,12 @@ html, body, #root {
 /* Comfortable chat transcript, thinking, command, diff & composer typography scale */
 .desktop-shell .messages .msg.user .bubble {
   font-size: 16.5px;
-  line-height: 1.58;
+  line-height: 1.65;
 }
 .desktop-shell .messages .msg.assistant .prose,
 .desktop-shell .messages .prose {
   font-size: 16.5px;
-  line-height: 1.68;
+  line-height: 1.72;
 }
 .desktop-shell .messages .prose > p {
   margin: 0 0 14px 0;
@@ -1389,11 +1389,11 @@ html, body, #root {
 
 .desktop-shell .messages .reasoning-head {
   font-size: 14.5px;
-  line-height: 1.55;
+  line-height: 1.62;
 }
 .desktop-shell .messages .reasoning-text {
   font-size: 14.5px;
-  line-height: 1.62;
+  line-height: 1.68;
 }
 
 .desktop-shell .messages .acts-toggle {
@@ -1407,7 +1407,7 @@ html, body, #root {
 }
 .desktop-shell .messages .tool-row-details {
   font-size: 14px;
-  line-height: 1.58;
+  line-height: 1.65;
 }
 .desktop-shell .messages .diff-line-row,
 .desktop-shell .messages .diff-split-grid,
@@ -1421,7 +1421,7 @@ html, body, #root {
 }
 .desktop-shell .messages .notice-card {
   font-size: 14.5px;
-  line-height: 1.52;
+  line-height: 1.58;
 }
 .desktop-shell .messages .msg-time,
 .desktop-shell .messages .msg-origin,

@@ -4613,6 +4613,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return engine_selftest();
     }
 
+    // Remove leftover suspicious temp copies of the app exe that older builds
+    // or antivirus heuristics may have flagged (memory feature runs in-process).
+    if let Ok(tmp) = std::env::temp_dir().read_dir() {
+        for entry in tmp.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let is_suspicious = (name.starts_with("wiggle_memmory-")
+                || name.starts_with("wiggle_memory-")
+                || name.starts_with("wiggle-memmory-")
+                || name.starts_with("wiggle-memory-"))
+                && name.ends_with(".exe");
+            if is_suspicious {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     // Disable Chromium/WebView2 elastic overscroll bounce so trackpad scrolling stays locked to app bounds.
     let existing_wv_args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
     if !existing_wv_args.contains("ElasticOverscroll") {

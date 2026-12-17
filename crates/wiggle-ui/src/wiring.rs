@@ -594,8 +594,11 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         if let Some(ui) = weak.upgrade() {
             ui.set_new_project_open(false);
             let mut state = app.borrow_mut();
-            state.pending_new_project_prompt = None;
+            let pending = state.pending_new_project_prompt.take();
             drop(state);
+            if let Some(msg) = pending {
+                ui.set_composer(msg.into());
+            }
             refresh(&ui, &app.borrow());
         }
     });

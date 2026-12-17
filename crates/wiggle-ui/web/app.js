@@ -3655,7 +3655,9 @@ document.addEventListener('click', (e) => {
     case 'toggle-project-expand': callRust('toggle_project_expand', [btn.getAttribute('data-path') || '']); break;
     case 'select-project': setProp('projectPickerOpen', false); callRust('select_project', [btn.getAttribute('data-path') || '']); break;
     case 'pick-project': setProp('projectPickerOpen', false); callRust('pick_project'); break;
-    case 'close-new-project': setProp('newProjectOpen', false); callRust('cancel_new_project'); break;
+    case 'close-new-project':
+      if (btn.classList.contains('modal-backdrop') && e.target.closest('.modal-panel')) break;
+      setProp('newProjectOpen', false); callRust('cancel_new_project'); break;
     case 'pick-new-project-folder': callRust('pick_new_project_folder'); break;
     case 'new-project-tab': setProp('newProjectTab', Number(btn.getAttribute('data-tab'))); break;
     case 'create-new-project': {
@@ -4334,6 +4336,19 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       setProp('newFileOpen', false);
+      return;
+    }
+  } else if (el.id === 'new-project-name') {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const createBtn = document.querySelector('[data-action="create-new-project"]');
+      if (createBtn) createBtn.click();
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setProp('newProjectOpen', false);
+      callRust('cancel_new_project');
       return;
     }
   } else if (el.id === 'cmdk-search-input') {

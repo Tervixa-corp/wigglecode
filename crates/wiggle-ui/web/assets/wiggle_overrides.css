@@ -2438,7 +2438,7 @@ html, body, #root, .desktop-shell,
   z-index: 9999;
   min-width: 220px;
   padding: 6px;
-  background: #112222;
+  background: #1c1c20;
   border: 1px solid rgba(255,255,255,0.08);
   border-radius: 12px;
   box-shadow: 0 12px 32px rgba(0,0,0,0.45);
@@ -2476,8 +2476,8 @@ html, body, #root, .desktop-shell,
 .ctx-menu .ctx-key {
   font-size: 11px;
   font-weight: 700;
-  color: #1a2a1a;
-  background: #a3d2a3;
+  color: #e5e7eb;
+  background: rgba(255, 255, 255, 0.12);
   border-radius: 6px;
   padding: 1px 6px;
   min-width: 18px;

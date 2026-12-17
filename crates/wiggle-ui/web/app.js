@@ -851,7 +851,7 @@ function handleCtxAction(type, target, action) {
       case 'rename': callRust('begin_rename', [id]); break;
       case 'markUnread': callRust('mark_session_unread', [id]); break;
       case 'archive': callRust('toggle_archive_session', [id]); break;
-      case 'delete': if (window.confirm('Delete this thread and its saved data?')) callRust('delete_session', [id]); break;
+      case 'delete': openDeleteConfirm('session', id); break;
     }
   } else {
     const path = String(target);
@@ -866,7 +866,7 @@ function handleCtxAction(type, target, action) {
       case 'reveal': callRust('open_in_explorer', [path]); break;
       case 'copyPath': if (navigator.clipboard) navigator.clipboard.writeText(path); break;
       case 'collapse': callRust('toggle_project_expand', [path]); break;
-      case 'deleteProject': if (window.confirm('Remove this project from Wiggle? Its folder on disk will NOT be deleted.')) callRust('delete_project', [path]); break;
+      case 'deleteProject': openDeleteConfirm('project', path); break;
     }
   }
 }
@@ -1011,6 +1011,12 @@ export function callRust(name, args = [], set = undefined) {
 
 export function setProp(prop, value, silent = false) {
   ipc('set', { prop, value, silent });
+}
+
+function openDeleteConfirm(kind, target) {
+  setProp('deleteConfirmKind', kind);
+  setProp('deleteConfirmTarget', String(target));
+  setProp('deleteConfirmOpen', true);
 }
 
 function applyRootAttributes(s) {
@@ -3329,7 +3335,7 @@ function render(s) {
     lastSettingsOpen = Boolean(s.settingsOpen);
   }
 
-  const currModalKey = s.newProjectOpen ? 'newproject' : s.projectPickerOpen ? 'project' : s.helpModalOpen ? 'help' : localPop.cmdk ? 'cmdk' : '';
+  const currModalKey = s.deleteConfirmOpen ? 'deleteconfirm' : s.newProjectOpen ? 'newproject' : s.projectPickerOpen ? 'project' : s.helpModalOpen ? 'help' : localPop.cmdk ? 'cmdk' : '';
   const modalsSlot = document.getElementById('modals-slot');
   if (prevModalKey && prevModalKey !== currModalKey && modalsSlot) {
     const ghosted = spawnExitGhost(modalsSlot.querySelector('.modal-backdrop'), 'modal-backdrop');
@@ -3658,6 +3664,17 @@ document.addEventListener('click', (e) => {
     case 'close-new-project':
       if (btn.classList.contains('modal-backdrop') && e.target.closest('.modal-panel')) break;
       setProp('newProjectOpen', false); callRust('cancel_new_project'); break;
+    case 'close-delete-confirm':
+      if (btn.classList.contains('modal-backdrop') && e.target.closest('.modal-panel')) break;
+      setProp('deleteConfirmOpen', false); break;
+    case 'confirm-delete': {
+      const kind = (currentState?.deleteConfirmKind || '');
+      const target = (currentState?.deleteConfirmTarget || '');
+      if (kind === 'project') callRust('delete_project', [target]);
+      else callRust('delete_session', [Number(target)]);
+      setProp('deleteConfirmOpen', false);
+      break;
+    }
     case 'pick-new-project-folder': callRust('pick_new_project_folder'); break;
     case 'new-project-tab': setProp('newProjectTab', Number(btn.getAttribute('data-tab'))); break;
     case 'create-new-project': {
@@ -3669,7 +3686,7 @@ document.addEventListener('click', (e) => {
     case 'select-session': setProp('settingsOpen', false); callRust('select_session', [Number(btn.getAttribute('data-id'))]); break;
     case 'begin-rename': callRust('begin_rename', [Number(btn.getAttribute('data-id'))]); break;
     case 'archive-session': case 'restore-session': callRust('toggle_archive_session', [Number(btn.getAttribute('data-id'))]); break;
-    case 'delete-session': callRust('delete_session', [Number(btn.getAttribute('data-id'))]); break;
+    case 'delete-session': openDeleteConfirm('session', btn.getAttribute('data-id')); break;
     case 'focus-search':
     case 'toggle-sidebar-search':
       sidebarSearchOpen = !sidebarSearchOpen || action === 'focus-search';
@@ -4446,6 +4463,7 @@ document.addEventListener('keydown', (e) => {
     setProp('helpModalOpen', false);
     setProp('newProjectOpen', false);
     callRust('cancel_new_project');
+    setProp('deleteConfirmOpen', false);
     setProp('modelPickerOpen', false);
     setProp('slashMenuOpen', false);
     setProp('mentionMenuOpen', false);

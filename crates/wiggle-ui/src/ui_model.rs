@@ -660,6 +660,9 @@ pub struct UiSnapshot {
     pub project_picker_open: bool,
     pub new_project_open: bool,
     pub new_project_name: SharedString,
+    pub delete_confirm_open: bool,
+    pub delete_confirm_kind: SharedString,
+    pub delete_confirm_target: SharedString,
     pub new_project_folder: SharedString,
     pub new_project_tab: i32,
     pub help_modal_open: bool,
@@ -833,6 +836,9 @@ impl Default for UiSnapshot {
             project_picker_open: false,
             new_project_open: false,
             new_project_name: SharedString::default(),
+            delete_confirm_open: false,
+            delete_confirm_kind: SharedString::default(),
+            delete_confirm_target: SharedString::default(),
             new_project_folder: SharedString::default(),
             new_project_tab: 0,
             help_modal_open: false,
@@ -1262,6 +1268,9 @@ impl AppWindow {
             "projectPickerOpen" | "project_picker_open" => set_if_diff!(d.project_picker_open, b(v)),
             "newProjectOpen" | "new_project_open" => set_if_diff!(d.new_project_open, b(v)),
             "newProjectName" | "new_project_name" => set_if_diff!(d.new_project_name, s(v)),
+            "deleteConfirmOpen" | "delete_confirm_open" => set_if_diff!(d.delete_confirm_open, b(v)),
+            "deleteConfirmKind" | "delete_confirm_kind" => set_if_diff!(d.delete_confirm_kind, s(v)),
+            "deleteConfirmTarget" | "delete_confirm_target" => set_if_diff!(d.delete_confirm_target, s(v)),
             "newProjectFolder" | "new_project_folder" => set_if_diff!(d.new_project_folder, s(v)),
             "newProjectTab" | "new_project_tab" => set_if_diff!(d.new_project_tab, i(v)),
             "helpModalOpen" | "help_modal_open" => set_if_diff!(d.help_modal_open, b(v)),
@@ -1572,6 +1581,9 @@ impl AppWindow {
     prop_acc!(get_project_picker_open, set_project_picker_open, project_picker_open, bool);
     prop_acc!(get_new_project_open, set_new_project_open, new_project_open, bool);
     prop_acc!(get_new_project_name, set_new_project_name, new_project_name, SharedString);
+    prop_acc!(get_delete_confirm_open, set_delete_confirm_open, delete_confirm_open, bool);
+    prop_acc!(get_delete_confirm_kind, set_delete_confirm_kind, delete_confirm_kind, SharedString);
+    prop_acc!(get_delete_confirm_target, set_delete_confirm_target, delete_confirm_target, SharedString);
     prop_acc!(get_new_project_folder, set_new_project_folder, new_project_folder, SharedString);
     prop_acc!(get_new_project_tab, set_new_project_tab, new_project_tab, i32);
     prop_acc!(get_help_modal_open, set_help_modal_open, help_modal_open, bool);

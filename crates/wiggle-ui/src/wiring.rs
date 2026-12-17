@@ -884,8 +884,24 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             state.settings.pinned_projects.retain(|p| !p.eq_ignore_ascii_case(&key));
             state.persist_settings();
             state.persist_sessions();
+            let active_removed = !state.runtimes.contains_key(&state.active_key);
+
             // collapse state
             state.collapsed_projects.remove(&key);
+
+            if state.store.sessions.is_empty() {
+                let ws = state.settings.workspace();
+                open_new_session_in(&mut state, &ui, ws, "New session ready");
+            } else if active_removed {
+                let next_idx = state.active.min(state.store.sessions.len() - 1);
+                // ensure index points at a valid surviving session
+                let next_idx = if state.store.sessions.is_empty() { 0 } else { next_idx.min(state.store.sessions.len() - 1) };
+                if !state.store.sessions.is_empty() {
+                    switch_to_session(&mut state, &ui, next_idx, false);
+                }
+            } else {
+                state.reconcile_active_index();
+            }
         }
         ui.set_status("Removed project from app".into());
         refresh(&ui, &app.borrow());

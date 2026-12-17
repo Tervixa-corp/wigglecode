@@ -545,6 +545,22 @@ export function renderSettingsOverlay(s, settingsQuery = '') {
 }
 
 export function renderModals(s) {
+  if (s.deleteConfirmOpen) {
+    const isProject = (s.deleteConfirmKind || '') === 'project';
+    return `<div class="modal-backdrop" data-action="close-delete-confirm">
+      <div class="modal modal-panel" style="max-width:360px;background:#2f2f33;border-radius:8px;padding:0">
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;padding:16px">
+          <h3 class="modal-title" style="margin:0">Are you sure</h3>
+          ${isProject ? '<p style="margin:0;font-size:var(--font-size-ui);color:var(--muted)">The folder on disk will not be deleted, only the project from the app.</p>' : ''}
+        </div>
+        <div class="modal-foot" style="display:flex;justify-content:flex-end;gap:8px;padding:12px 16px">
+          <button type="button" class="btn" data-action="close-delete-confirm" style="margin:0;color:#ff4d4f;border-color:#ff4d4f">Cancel</button>
+          <button type="button" class="btn primary" data-action="confirm-delete" style="margin:0">Delete</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
   if (s.newProjectOpen) {
     const tab = s.newProjectTab ?? 0;
     return `<div class="modal-backdrop" data-action="close-new-project">

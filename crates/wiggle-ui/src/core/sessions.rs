@@ -94,6 +94,31 @@ pub struct StoredBlock {
     pub turn_id: i32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChatArtifact {
+    pub id: String,
+    pub title: String,
+    /// One of `"html"`, `"svg"`, `"mermaid"`, `"markdown"`, `"csv"`, `"json"`.
+    pub kind: String,
+    pub content: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WebSource {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FollowupSuggestion {
+    pub label: String,
+    pub prompt: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -118,6 +143,18 @@ pub struct Session {
     /// Serialized Fast Chat turn history for session/restart persistence.
     #[serde(default)]
     pub fast_chat_history: Vec<crate::engine::fast_chat::SavedChatMessage>,
+    /// In-memory snapshot artifacts created in Chat mode (never written to user disk).
+    #[serde(default)]
+    pub artifacts: Vec<ChatArtifact>,
+    /// Real cited web sources collected during Chat web_search / web_fetch calls.
+    #[serde(default)]
+    pub web_sources: Vec<WebSource>,
+    /// Model-generated contextual follow-up chips for the latest turn.
+    #[serde(default)]
+    pub followups: Vec<FollowupSuggestion>,
+    /// Persisted thumbs up/down feedback keyed by transcript block id.
+    #[serde(default)]
+    pub block_feedback: std::collections::BTreeMap<String, i32>,
     #[serde(default)]
     pub messages: Vec<Value>,
 }
@@ -315,6 +352,10 @@ impl SessionStore {
             unread: false,
             workspace_mode: String::new(),
             fast_chat_history: Vec::new(),
+            artifacts: Vec::new(),
+            web_sources: Vec::new(),
+            followups: Vec::new(),
+            block_feedback: std::collections::BTreeMap::new(),
             messages: Vec::new(),
         });
         self.sessions.len() - 1
@@ -354,6 +395,10 @@ impl SessionStore {
             unread: false,
             workspace_mode: String::new(),
             fast_chat_history: Vec::new(),
+            artifacts: Vec::new(),
+            web_sources: Vec::new(),
+            followups: Vec::new(),
+            block_feedback: std::collections::BTreeMap::new(),
             messages: Vec::new(),
         });
         self.sessions.len() - 1
@@ -469,6 +514,10 @@ mod tests {
             unread: false,
                 workspace_mode: String::new(),
                 fast_chat_history: Vec::new(),
+                artifacts: Vec::new(),
+                web_sources: Vec::new(),
+                followups: Vec::new(),
+                block_feedback: std::collections::BTreeMap::new(),
                 messages: Vec::new(),
             }],
         );
@@ -510,6 +559,10 @@ mod tests {
             unread: false,
                 workspace_mode: String::new(),
                 fast_chat_history: Vec::new(),
+                artifacts: Vec::new(),
+                web_sources: Vec::new(),
+                followups: Vec::new(),
+                block_feedback: std::collections::BTreeMap::new(),
                 messages: Vec::new(),
             })
             .collect();
@@ -544,6 +597,10 @@ mod tests {
             unread: false,
             workspace_mode: String::new(),
             fast_chat_history: Vec::new(),
+            artifacts: Vec::new(),
+            web_sources: Vec::new(),
+            followups: Vec::new(),
+            block_feedback: std::collections::BTreeMap::new(),
             messages: Vec::new(),
         };
         let cleaned = dedup_untouched_placeholders(vec![
@@ -570,6 +627,10 @@ mod tests {
             unread: false,
             workspace_mode: String::new(),
             fast_chat_history: Vec::new(),
+            artifacts: Vec::new(),
+            web_sources: Vec::new(),
+            followups: Vec::new(),
+            block_feedback: std::collections::BTreeMap::new(),
             messages: Vec::new(),
         };
         let mut store = SessionStore {

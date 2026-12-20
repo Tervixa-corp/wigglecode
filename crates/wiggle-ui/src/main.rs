@@ -159,20 +159,11 @@ enum BgTaskEvent {
         root: PathBuf,
         files: Vec<String>,
     },
-    InlineShellChunk {
-        session_key: String,
-        id: String,
-        line: String,
-    },
-    InlineShellDone {
-        session_key: String,
-        id: String,
-        command: String,
-        ok: bool,
-        output: String,
-        next_cwd: Option<PathBuf>,
-    },
     DictationDone(Result<String, String>),
+    SaveFileDone {
+        label: String,
+        result: Result<Option<PathBuf>, String>,
+    },
     EnvInfoLoaded {
         providers: Vec<core::opencode_info::ProviderInfo>,
         mcp: Vec<core::opencode_info::McpServerInfo>,
@@ -239,6 +230,10 @@ struct SessionRuntime {
     replay_clear_pending: bool,
     ui_mode: String,
     persistent: Option<core::persistent::PersistentRun>,
+    artifacts: Vec<core::sessions::ChatArtifact>,
+    web_sources: Vec<core::sessions::WebSource>,
+    followups: Vec<core::sessions::FollowupSuggestion>,
+    active_artifact_id: String,
 }
 
 impl SessionRuntime {
@@ -291,6 +286,10 @@ impl SessionRuntime {
             replay_clear_pending: false,
             ui_mode: "build".to_string(),
             persistent: None,
+            artifacts: Vec::new(),
+            web_sources: Vec::new(),
+            followups: Vec::new(),
+            active_artifact_id: String::new(),
         }
     }
 
@@ -329,6 +328,15 @@ impl SessionRuntime {
         }
         self.blocks = restored;
         self.current_turn_id = max_tid;
+        self.artifacts = session.artifacts.clone();
+        self.web_sources = session.web_sources.clone();
+        self.followups = session.followups.clone();
+        self.block_feedback = session.block_feedback.clone();
+        if self.active_artifact_id.is_empty() {
+            if let Some(last) = self.artifacts.last() {
+                self.active_artifact_id = last.id.clone();
+            }
+        }
     }
 
     fn tokens_summary(&self) -> String {
@@ -728,6 +736,14 @@ impl App {
             .runtimes
             .get(key)
             .and_then(|rt| rt.fast_chat.as_ref().map(|fc| fc.export_history()));
+        let chat_extras_opt = self.runtimes.get(key).map(|rt| {
+            (
+                rt.artifacts.clone(),
+                rt.web_sources.clone(),
+                rt.followups.clone(),
+                rt.block_feedback.clone(),
+            )
+        });
         if let Some(session) = self.store.sessions.iter_mut().find(|s| s.id == key) {
             if let Some(stored) = blocks_opt {
                 if !session.is_opencode || !stored.is_empty() {
@@ -736,6 +752,12 @@ impl App {
             }
             if let Some(hist) = fc_history_opt {
                 session.fast_chat_history = hist;
+            }
+            if let Some((arts, srcs, fups, fb)) = chat_extras_opt {
+                session.artifacts = arts;
+                session.web_sources = srcs;
+                session.followups = fups;
+                session.block_feedback = fb;
             }
         }
     }
@@ -962,6 +984,11 @@ impl App {
                 !cwd.is_empty() && Path::new(&cwd).join(".git").exists()
             };
 
+            let mode_str = match session.resolved_workspace_mode() {
+                Some(true) => "chat",
+                Some(false) => "code",
+                None => "",
+            };
             rows.push(crate::SessionItem {
                 id: *index as i32,
                 name: session.name.clone().into(),
@@ -971,9 +998,10 @@ impl App {
                 project: proj.into(),
                 active: is_active,
                 running: is_running,
-                has_branch: session_has_branch,
+                has_branch: session_has_branch && mode_str != "chat",
                 unread: self.unread_sessions.contains(&session.id),
                 pinned: session.pinned,
+                workspace_mode: mode_str.into(),
             });
         }
         rows
@@ -997,6 +1025,12 @@ impl App {
                 has_branch: false,
                 unread: false,
                 pinned: session.pinned,
+                workspace_mode: match session.resolved_workspace_mode() {
+                    Some(true) => "chat",
+                    Some(false) => "code",
+                    None => "",
+                }
+                .into(),
             })
             .collect()
     }
@@ -1207,21 +1241,90 @@ fn is_high_risk_operation(title: &str, detail: &str) -> bool {
     false
 }
 
+fn parse_web_sources_from_tool_update(
+    output: &str,
+    locations: &[String],
+) -> Vec<core::sessions::WebSource> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let lines: Vec<&str> = output.lines().collect();
+    for i in 0..lines.len() {
+        let line = lines[i].trim();
+        let digit_len = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 && line[digit_len..].starts_with(". ") {
+            let trimmed_title = line[digit_len + 2..].trim();
+            if let Some(next_line) = lines.get(i + 1) {
+                let candidate_url = next_line.trim();
+                if (candidate_url.starts_with("http://") || candidate_url.starts_with("https://"))
+                    && !candidate_url.contains("duckduckgo.com/")
+                    && seen.insert(candidate_url.to_string())
+                {
+                    out.push(core::sessions::WebSource {
+                        title: trimmed_title.chars().take(120).collect(),
+                        url: candidate_url.to_string(),
+                        snippet: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    for url in locations {
+        let u = url.trim();
+        if (u.starts_with("http://") || u.starts_with("https://"))
+            && !u.contains("duckduckgo.com/")
+            && seen.insert(u.to_string())
+        {
+            let host = u
+                .split("://")
+                .nth(1)
+                .unwrap_or(u)
+                .split('/')
+                .next()
+                .unwrap_or(u)
+                .to_string();
+            out.push(core::sessions::WebSource {
+                title: host,
+                url: u.to_string(),
+                snippet: String::new(),
+            });
+        }
+    }
+    out
+}
+
 fn is_chat_permission_blocked(kind: &str, title: &str) -> bool {
     let k = kind.trim().to_ascii_lowercase();
     let t = title.trim().to_ascii_lowercase();
-    let is_safe_read_only = matches!(k.as_str(), "fetch" | "webfetch" | "websearch" | "think")
-        && !t.contains("write")
-        && !t.contains("edit")
-        && !t.contains("patch")
-        && !t.contains("delete")
-        && !t.contains("remove")
-        && !t.contains("bash")
-        && !t.contains("shell")
-        && !t.contains("terminal")
-        && !t.contains("command")
-        && !t.contains("read");
-    !is_safe_read_only
+    let looks_dangerous = t.contains("bash")
+        || t.contains("shell")
+        || t.contains("terminal")
+        || t.contains("powershell")
+        || t.contains("cmd ")
+        || t.contains("run command")
+        || t.contains("execute ")
+        || t.contains("write ")
+        || t.contains("write_file")
+        || t.contains("edit ")
+        || t.contains("edit_file")
+        || t.contains("patch ")
+        || t.contains("apply_patch")
+        || t.contains("str_replace")
+        || t.contains("delete ")
+        || t.contains("delete_file")
+        || t.contains("remove ")
+        || t.contains("remove_file")
+        || t.contains("rm ")
+        || t.contains("del ")
+        || t.contains("mkdir")
+        || t.contains("chmod")
+        || t.contains("chown")
+        || t.contains("sudo ");
+    // Explicit web lookup / thinking / artifact / follow-up kinds never touch local files or shell.
+    if matches!(k.as_str(), "webfetch" | "websearch" | "think" | "artifact" | "followups" | "fetch") {
+        // Still refuse if an engine mislabels a shell or filesystem mutation as one of these kinds.
+        return looks_dangerous;
+    }
+    true
 }
 
 fn should_auto_approve_permission(
@@ -1277,28 +1380,10 @@ fn chat_effort_options() -> Vec<ConfigOptionItem> {
     ]
 }
 
-fn chat_prompt_needs_acp_mcp(trimmed: &str, diff_comments: &[(String, String)]) -> bool {
-    if !diff_comments.is_empty() {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    [
-        "wiggle_browser",
-        "wiggle_terminal",
-        "wiggle_skill",
-        "wiggle_memory",
-        "wiggle_workspace",
-        "browser_open",
-        "browser_inspect",
-        "browser_actuate",
-        "open in browser",
-        "browser pane",
-        "terminal pane",
-        "use mcp",
-        "call mcp",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+fn chat_prompt_needs_acp_mcp(_trimmed: &str, diff_comments: &[(String, String)]) -> bool {
+    // Only route away from Fast Chat when explicit Code-mode diff comments are attached.
+    // Never hijack normal chat questions mentioning "browser pane" or "terminal" without history.
+    !diff_comments.is_empty()
 }
 
 fn ensure_fast_chat_handle(
@@ -1421,7 +1506,7 @@ pub(crate) fn set_code_chat_mode(
         }
         state.code_chat_mode = 1;
         state.aux_open = false;
-        if matches!(state.right_tab, 1 | 2 | 3) {
+        if matches!(state.right_tab, 1 | 2 | 3 | 5) {
             state.right_tab = 0;
             ui.set_right_tab(0);
         }
@@ -2732,19 +2817,35 @@ fn refresh(ui: &AppWindow, app: &App) {
         .into(),
     );
 
-    // Follow-up chips beneath completed response
+    let artifacts_json = serde_json::to_string(&rt.artifacts).unwrap_or_else(|_| "[]".to_string());
+    let sources_json = serde_json::to_string(&rt.web_sources).unwrap_or_else(|_| "[]".to_string());
+    ui.set_chat_artifacts_json(artifacts_json.into());
+    ui.set_chat_sources_json(sources_json.into());
+    ui.set_active_artifact_id(rt.active_artifact_id.clone().into());
+
+    // Follow-up chips beneath completed response: prefer real model-generated chips in Chat mode.
     let followups: Vec<crate::FollowupChip> = if !rt.turns.active
         && rt.blocks.iter().any(|b| b.kind == 3)
     {
-        let had_err = !rt.last_error.is_empty()
-            || rt.blocks.iter().any(|b| b.failed);
-        core::markdown::suggested_followups(!app.changed_files.is_empty(), had_err)
-            .into_iter()
-            .map(|(l, p)| crate::FollowupChip {
-                label: l.into(),
-                prompt: p.into(),
-            })
-            .collect()
+        if app.code_chat_mode == 1 && !rt.followups.is_empty() {
+            rt.followups
+                .iter()
+                .map(|f| crate::FollowupChip {
+                    label: f.label.clone().into(),
+                    prompt: f.prompt.clone().into(),
+                })
+                .collect()
+        } else {
+            let had_err = !rt.last_error.is_empty()
+                || rt.blocks.iter().any(|b| b.failed);
+            core::markdown::suggested_followups(!app.changed_files.is_empty(), had_err)
+                .into_iter()
+                .map(|(l, p)| crate::FollowupChip {
+                    label: l.into(),
+                    prompt: p.into(),
+                })
+                .collect()
+        }
     } else {
         Vec::new()
     };
@@ -3139,7 +3240,7 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
                 .any(|w| w.eq_ignore_ascii_case(&cwd))
                 || (!state.settings.last_workspace.is_empty()
                     && state.settings.last_workspace.eq_ignore_ascii_case(&cwd)));
-        if untouched && !chosen {
+        if untouched && !chosen && state.code_chat_mode != 1 {
             drop(state);
             let mut state = app.borrow_mut();
             state.pending_new_project_prompt = Some(trimmed.clone());
@@ -3262,98 +3363,24 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
             return;
         }
         ui.set_composer("".into());
-        let inline_job = {
+        // Clear previous turn's follow-up chips while generating the next answer.
+        app.borrow_mut().active_rt_mut().followups.clear();
+        {
             let mut state = app.borrow_mut();
-            if state.code_chat_mode == 1 {
-                if state.shell_history.last() != Some(&cmd) {
-                    state.shell_history.push(cmd.clone());
-                    if state.shell_history.len() > 80 {
-                        let extra = state.shell_history.len() - 80;
-                        state.shell_history.drain(0..extra);
-                    }
-                }
-                state.shell_hist_idx = state.shell_history.len();
-                state.work_seq += 1;
-                let sh_id = format!("chat_sh_{}", state.work_seq);
-                let session_key = state.active_key.clone();
-                let tx = state.bg_tx.clone();
-                let pid_slot = state.shell_pid.clone();
-                let shell_cwd = state.shell_cwd.clone();
-                let cwd = {
-                    let rt = state.active_rt_mut();
-                    let tid = rt.current_turn_id.max(1);
-                    let root = if shell_cwd.is_dir() && shell_cwd.starts_with(&rt.cwd) {
-                        shell_cwd
-                    } else {
-                        rt.cwd.clone()
-                    };
-                    push_block_rt(
-                        rt,
-                        TranscriptBlock {
-                            id: sh_id.clone(),
-                            kind: 4,
-                            title: cmd.clone(),
-                            subtitle: "running".to_string(),
-                            file_path: String::new(),
-                            body: String::new(),
-                            expanded: true,
-                            running: true,
-                            failed: false,
-                            diff_added: 0,
-                            diff_removed: 0,
-                            turn_id: tid,
-                        },
-                    );
-                    root
-                };
-                state.save_active_local_blocks();
-                state.persist_sessions();
-                ui.set_status(format!("Running: !{cmd}").into());
-                Some((session_key, sh_id, cmd, tx, cwd, pid_slot))
-            } else {
-                if !state.open_right_tabs.contains(&2) {
-                    state.open_right_tabs.push(2);
-                }
-                state.right_tab = 2;
-                state.aux_open = true;
-                ensure_pty_started(&mut state, ui);
-                if let Some(pty) = state.pty_session.as_ref() {
-                    if let Err(err) = core::pty::send_line(pty, &cmd) {
-                        show_notice(ui, &format!("Shell send failed: {err}"), true);
-                    } else {
-                        append_pty_output(&mut state, &format!("\n> {cmd}\n"));
-                        ui.set_status(format!("Sent to shell: {cmd}").into());
-                    }
-                }
-                None
+            if !state.open_right_tabs.contains(&2) {
+                state.open_right_tabs.push(2);
             }
-        };
-        if let Some((session_key, id, command, tx, root, pid_slot)) = inline_job {
-            std::thread::spawn(move || {
-                let stream_key = session_key.clone();
-                let stream_id = id.clone();
-                let stream_tx = tx.clone();
-                let (ok, output, next_cwd) = core::workspace::run_shell_streaming(
-                    &root,
-                    &command,
-                    pid_slot,
-                    move |line| {
-                        let _ = stream_tx.send(BgTaskEvent::InlineShellChunk {
-                            session_key: stream_key.clone(),
-                            id: stream_id.clone(),
-                            line: line.to_string(),
-                        });
-                    },
-                );
-                let _ = tx.send(BgTaskEvent::InlineShellDone {
-                    session_key,
-                    id,
-                    command,
-                    ok,
-                    output,
-                    next_cwd,
-                });
-            });
+            state.right_tab = 2;
+            state.aux_open = true;
+            ensure_pty_started(&mut state, ui);
+            if let Some(pty) = state.pty_session.as_ref() {
+                if let Err(err) = core::pty::send_line(pty, &cmd) {
+                    show_notice(ui, &format!("Shell send failed: {err}"), true);
+                } else {
+                    append_pty_output(&mut state, &format!("\n> {cmd}\n"));
+                    ui.set_status(format!("Sent to shell: {cmd}").into());
+                }
+            }
         }
         refresh(ui, &app.borrow());
         return;
@@ -3391,6 +3418,7 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     }
     let att_names = sub_parts.join(", ");
     let active_browser_url = ui.get_browser_url().to_string();
+    app.borrow_mut().active_rt_mut().followups.clear();
     let mut engine_prompt = {
         let state = app.borrow();
         build_enriched_engine_prompt(&state, &active_browser_url, &trimmed, &diff_comments)
@@ -4145,6 +4173,10 @@ fn open_new_session_in(
     activate_workspace_views_only(state, ui, folder);
     sync_config_to_ui(ui, state);
     sync_active_session_bar(ui, state);
+    ui.set_attachment_preview_open(false);
+    ui.set_attachment_preview_title(SharedString::default());
+    ui.set_attachment_preview_meta(SharedString::default());
+    ui.set_attachment_preview_body(SharedString::default());
     ui.set_status(status_msg.into());
 }
 
@@ -4177,6 +4209,10 @@ fn switch_to_session(state: &mut App, ui: &AppWindow, idx: usize, record_nav: bo
     }
     state.ensure_runtime_for_session(idx);
     state.transcript_fingerprint.set(None);
+    ui.set_attachment_preview_open(false);
+    ui.set_attachment_preview_title(SharedString::default());
+    ui.set_attachment_preview_meta(SharedString::default());
+    ui.set_attachment_preview_body(SharedString::default());
     activate_workspace_views_only(state, ui, ws.clone());
 
     let is_chat_mode = state.code_chat_mode == 1;
@@ -4399,7 +4435,13 @@ fn handle_ui_bridge_request(
     if app.borrow().code_chat_mode == 1
         && matches!(
             action,
-            "terminal_run" | "terminal_read" | "browser_open" | "browser_actuate" | "ui_open" | "memory_save"
+            "terminal_run"
+                | "terminal_read"
+                | "terminal_echo"
+                | "browser_open"
+                | "browser_actuate"
+                | "ui_open"
+                | "memory_save"
         )
     {
         ui_bridge::write_bridge_response(
@@ -4607,7 +4649,8 @@ fn handle_ui_bridge_request(
                     "aux_open": state.aux_open,
                     "selected_file_path": state.selected_file_path,
                     "selected_diff_path": state.selected_diff_path,
-                    "branch": state.branch
+                    "branch": state.branch,
+                    "code_chat_mode": state.code_chat_mode
                 }),
             );
         }
@@ -5272,77 +5315,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ui.set_mention_menu_open(true);
                             }
                         }
-                        BgTaskEvent::InlineShellChunk {
-                            session_key,
-                            id,
-                            line,
-                        } => {
-                            let mut state = app.borrow_mut();
-                            if let Some(rt) = state.runtime_mut(&session_key) {
-                                if let Some(b) = rt.blocks.iter_mut().find(|b| b.id == id && b.kind == 4) {
-                                    if !b.body.is_empty() {
-                                        b.body.push('\n');
-                                    }
-                                    b.body.push_str(&line);
-                                }
+                        BgTaskEvent::SaveFileDone { label, result } => match result {
+                            Ok(Some(path)) => {
+                                ui.set_status(format!("Saved {label} to {}", path.display()).into());
                             }
-                        }
-                        BgTaskEvent::InlineShellDone {
-                            session_key,
-                            id,
-                            command,
-                            ok,
-                            output,
-                            next_cwd,
-                        } => {
-                            let mut state = app.borrow_mut();
-                            let is_active = session_key == state.active_key;
-                            if let Some(next) = next_cwd {
-                                if next.is_dir() && is_active {
-                                    state.shell_cwd = next.clone();
-                                    ui.set_shell_cwd(next.display().to_string().into());
-                                }
+                            Ok(None) => {}
+                            Err(err) => {
+                                show_notice(&ui, &format!("Failed to save {label}: {err}"), true);
                             }
-                            let clipped: String = if output.trim().is_empty() {
-                                if ok {
-                                    "(no output)".to_string()
-                                } else {
-                                    "Command failed".to_string()
-                                }
-                            } else if output.lines().count() > 24 {
-                                let head: Vec<&str> = output.lines().take(24).collect();
-                                format!("{}\n… (output truncated)", head.join("\n"))
-                            } else {
-                                output.clone()
-                            };
-                            if let Some(rt) = state.runtime_mut(&session_key) {
-                                if let Some(b) = rt.blocks.iter_mut().find(|b| b.id == id && b.kind == 4) {
-                                    b.running = false;
-                                    b.failed = !ok;
-                                    b.subtitle = if ok {
-                                        "done".to_string()
-                                    } else {
-                                        "failed".to_string()
-                                    };
-                                    b.body = clipped;
-                                }
-                                if let Some(fc) = rt.fast_chat.as_ref().filter(|fc| fc.is_alive()) {
-                                    fc.inject_bash_context(&command, &output);
-                                } else {
-                                    if rt.pending_bash_commands.len() >= 8 {
-                                        rt.pending_bash_commands.remove(0);
-                                    }
-                                    rt.pending_bash_commands.push((command, output));
-                                }
-                            }
-                            state.save_local_blocks_for(&session_key);
-                            state.persist_sessions();
-                            if is_active {
-                                ui.set_status(
-                                    if ok { "Command finished" } else { "Command failed" }.into(),
-                                );
-                            }
-                        }
+                        },
                         BgTaskEvent::DictationDone(res) => {
                             let mut state = app.borrow_mut();
                             state.is_dictating = false;
@@ -5852,7 +5833,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         state.push_stderr(&format!("[{tag}] {line}"));
                                     }
                                 }
-                                EngineEvent::Update(upd) => {
+                                EngineEvent::Update(mut upd) => {
+                                    let mut open_artifact_tab = false;
+                                    if let StreamUpdate::ToolCallUpdate {
+                                        ref status,
+                                        ref kind,
+                                        ref mut output,
+                                        ref locations,
+                                        ..
+                                    } = upd
+                                    {
+                                        if status == "completed" {
+                                            let k = kind.as_deref().unwrap_or("").to_ascii_lowercase();
+                                            if k == "artifact" {
+                                                if let Some(raw_json) = output.as_deref() {
+                                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
+                                                        if let (Some(id), Some(title), Some(akind), Some(content)) = (
+                                                            val.get("id").and_then(|v| v.as_str()),
+                                                            val.get("title").and_then(|v| v.as_str()),
+                                                            val.get("kind").and_then(|v| v.as_str()),
+                                                            val.get("content").and_then(|v| v.as_str()),
+                                                        ) {
+                                                            let final_id = if id.trim().is_empty() {
+                                                                state.work_seq += 1;
+                                                                format!("art_{}", state.work_seq)
+                                                            } else {
+                                                                id.to_string()
+                                                            };
+                                                            let art = core::sessions::ChatArtifact {
+                                                                id: final_id,
+                                                                title: title.to_string(),
+                                                                kind: akind.to_string(),
+                                                                content: content.to_string(),
+                                                                created_at: val.get("created_at").and_then(|v| v.as_i64()).unwrap_or(0),
+                                                            };
+                                                            if let Some(rt) = state.runtime_mut(&current_key) {
+                                                                const MAX_ARTIFACTS: usize = 20;
+                                                                const MAX_ARTIFACTS_BYTES: usize = 2 * 1024 * 1024;
+                                                                rt.artifacts.retain(|a| a.id != art.id);
+                                                                rt.active_artifact_id = art.id.clone();
+                                                                rt.artifacts.push(art);
+                                                                while rt.artifacts.len() > MAX_ARTIFACTS {
+                                                                    rt.artifacts.remove(0);
+                                                                }
+                                                                while rt.artifacts.len() > 1
+                                                                    && rt.artifacts.iter().map(|a| a.content.len()).sum::<usize>() > MAX_ARTIFACTS_BYTES
+                                                                {
+                                                                    rt.artifacts.remove(0);
+                                                                }
+                                                            }
+                                                            *output = Some(format!("Created artifact: {title} ({akind})"));
+                                                            if is_active && state.code_chat_mode == 1 {
+                                                                open_artifact_tab = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else if k == "followups" {
+                                                if let Some(raw_json) = output.as_deref() {
+                                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
+                                                        if let Some(arr) = val.get("suggestions").and_then(|v| v.as_array()) {
+                                                            let list: Vec<core::sessions::FollowupSuggestion> = arr
+                                                                .iter()
+                                                                .filter_map(|item| {
+                                                                    let l = item.get("label").and_then(|v| v.as_str())?.trim();
+                                                                    let p = item.get("prompt").and_then(|v| v.as_str())?.trim();
+                                                                    if l.is_empty() || p.is_empty() {
+                                                                        return None;
+                                                                    }
+                                                                    Some(core::sessions::FollowupSuggestion {
+                                                                        label: l.to_string(),
+                                                                        prompt: p.to_string(),
+                                                                    })
+                                                                })
+                                                                .collect();
+                                                            if !list.is_empty() {
+                                                                let count = list.len();
+                                                                if let Some(rt) = state.runtime_mut(&current_key) {
+                                                                    rt.followups = list;
+                                                                }
+                                                                *output = Some(format!("Suggested {count} follow-up prompts"));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else if matches!(k.as_str(), "websearch" | "webfetch" | "fetch") {
+                                                let parsed = parse_web_sources_from_tool_update(
+                                                    output.as_deref().unwrap_or(""),
+                                                    locations,
+                                                );
+                                                if !parsed.is_empty() {
+                                                    if let Some(rt) = state.runtime_mut(&current_key) {
+                                                        for src in parsed {
+                                                            if !rt.web_sources.iter().any(|s| s.url == src.url) {
+                                                                rt.web_sources.push(src);
+                                                            }
+                                                        }
+                                                        if rt.web_sources.len() > 24 {
+                                                            let drop_n = rt.web_sources.len() - 24;
+                                                            rt.web_sources.drain(0..drop_n);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     let mut seq = state.work_seq;
                                     if let Some(rt) = state.runtime_mut(&current_key) {
                                         if rt.replaying && rt.replay_clear_pending {
@@ -5864,6 +5949,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         apply_stream_update_rt(rt, &mut seq, upd);
                                     }
                                     state.work_seq = seq;
+                                    if open_artifact_tab {
+                                        state.right_tab = 7;
+                                        state.aux_open = true;
+                                        if !state.open_right_tabs.contains(&7) {
+                                            state.open_right_tabs.push(7);
+                                        }
+                                        state.save_local_blocks_for(&current_key);
+                                        state.persist_sessions();
+                                    }
                                 }
                                 EngineEvent::Permission {
                                     request_id,
@@ -7658,14 +7752,41 @@ mod tests {
         }
         for (kind, title) in [
             ("fetch", "Fetch public docs"),
-            ("webfetch", "Fetch https://example.com"),
-            ("websearch", "Search docs"),
+            ("webfetch", "Fetch https://example.com/README.md"),
+            ("websearch", "reddit thread on rust async"),
             ("think", "Thinking"),
+            ("artifact", "Interactive chart"),
+            ("followups", "Follow-ups"),
         ] {
             assert!(
                 !is_chat_permission_blocked(kind, title),
                 "expected ({kind}, {title}) to be allowed in chat mode"
             );
         }
+    }
+
+    #[test]
+    fn parses_real_web_sources_and_skips_ddg() {
+        let out = "Web search results for 'rust':\n\n1. The Rust Book\n   https://doc.rust-lang.org/book/\n\n2. DDG\n   https://duckduckgo.com/?q=rust\n";
+        let srcs = parse_web_sources_from_tool_update(
+            out,
+            &[
+                "https://doc.rust-lang.org/book/".to_string(),
+                "https://www.rust-lang.org/".to_string(),
+            ],
+        );
+        let urls: Vec<&str> = srcs.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://doc.rust-lang.org/book/", "https://www.rust-lang.org/"]);
+        assert_eq!(srcs[0].title, "The Rust Book");
+    }
+
+    #[test]
+    fn chat_mode_does_not_hijack_normal_prompts_to_acp() {
+        assert!(!chat_prompt_needs_acp_mcp("how do I open in browser pane?", &[]));
+        assert!(!chat_prompt_needs_acp_mcp("explain terminal pane shortcuts", &[]));
+        assert!(chat_prompt_needs_acp_mcp(
+            "fix this",
+            &[("src/main.rs:10".to_string(), "check".to_string())]
+        ));
     }
 }

@@ -347,12 +347,45 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn dispatch_tool(
+fn is_chat_mode_env() -> bool {
+    std::env::var("WIGGLE_CHAT_MODE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Live Chat-mode check: respects static `WIGGLE_CHAT_MODE=1` AND queries the running GUI
+/// bridge's `ui_state.code_chat_mode` per tool call (fail-closed when a bridge is configured
+/// but unreadable, so toggling Code -> Chat immediately locks already-spawned MCP servers).
+fn is_chat_mode_live(bridge_dir: Option<&Path>) -> bool {
+    if is_chat_mode_env() {
+        return true;
+    }
+    let Some(dir) = bridge_dir else {
+        return false;
+    };
+    let Some(resp) = bridge_call(Some(dir), json!({ "action": "ui_state" }), Duration::from_secs(2))
+    else {
+        return true;
+    };
+    match resp.get("code_chat_mode").and_then(|v| v.as_i64()) {
+        Some(0) => false,
+        _ => true,
+    }
+}
+
+fn dispatch_tool_inner(
     name: &str,
     args: &Value,
     workspace: &Path,
     bridge_dir: Option<&Path>,
+    chat_mode_locked: bool,
 ) -> (String, bool) {
+    if chat_mode_locked {
+        return (
+            crate::engine::fast_chat::CHAT_MODE_BLOCKED_MESSAGE.to_string(),
+            true,
+        );
+    }
     match name {
         "wiggle_browser_open" => tool_browser_open(args, bridge_dir),
         "wiggle_browser_inspect" => tool_browser_inspect(args, bridge_dir),
@@ -367,6 +400,15 @@ fn dispatch_tool(
         "wiggle_ui_open" => tool_ui_open(args, workspace, bridge_dir),
         _ => (format!("Unknown Wiggle tool: {name}"), true),
     }
+}
+
+fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    workspace: &Path,
+    bridge_dir: Option<&Path>,
+) -> (String, bool) {
+    dispatch_tool_inner(name, args, workspace, bridge_dir, is_chat_mode_live(bridge_dir))
 }
 
 fn format_live_dom_report(v: &Value, http_status: Option<u16>) -> String {
@@ -971,5 +1013,28 @@ mod tests {
         .expect("call reply");
         assert_eq!(res["result"]["isError"], true);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_chat_mode_blocks_all_tools() {
+        let tmp = std::env::temp_dir();
+        for tool in ["wiggle_terminal_run", "wiggle_memory_save", "wiggle_workspace_status"] {
+            let (msg, is_err) = dispatch_tool_inner(tool, &json!({}), &tmp, None, true);
+            assert!(is_err, "{tool} must fail in chat mode");
+            assert_eq!(msg, crate::engine::fast_chat::CHAT_MODE_BLOCKED_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn mcp_live_bridge_check_fails_closed_when_missing_or_chat() {
+        // Without a bridge dir (standalone CLI/unit tests), follows env var only.
+        assert!(!is_chat_mode_live(None));
+
+        // With a bridge dir whose responder is missing/unreadable, fail closed (locked).
+        let empty_dir = std::env::temp_dir().join(format!("wiggle-mcp-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).expect("mkdir");
+        assert!(is_chat_mode_live(Some(&empty_dir)));
+        let _ = std::fs::remove_dir_all(&empty_dir);
     }
 }

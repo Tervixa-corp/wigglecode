@@ -728,7 +728,10 @@ pub(crate) fn apply_stream_update_rt(
                     match kind.as_str() {
                         "read" => "Read".to_string(),
                         "search" => "Search".to_string(),
-                        "fetch" => "Fetch".to_string(),
+                        "websearch" => "Web search".to_string(),
+                        "fetch" | "webfetch" => "Web fetch".to_string(),
+                        "artifact" | "create_artifact" => "Artifact".to_string(),
+                        "followups" | "suggest_followups" => "Follow-ups".to_string(),
                         "think" => "Subagent".to_string(),
                         _ => name.clone(),
                     }

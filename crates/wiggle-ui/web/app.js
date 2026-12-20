@@ -1,5 +1,5 @@
 import { icon, logoMarkSvg, wiggleHeroSvg, wiggleBrandLockupHtml } from './icons.js';
-import { esc, renderTranscriptBlocks, renderFollowUpChips } from './markdown.js';
+import { esc, renderTranscriptBlocks, renderFollowUpChips, buildConversationMarkdown, isSafeExternalUrl } from './markdown.js';
 import { renderExplorerBody, renderLocalBrowserSitesHtml, renderLocalBrowserHomeHtml } from './explorer.js';
 import { renderSettingsOverlay, renderSettingsNav, renderSettingsContentInner, renderModals } from './overlays.js';
 import {
@@ -115,6 +115,8 @@ function prefillComposerAndFocus(text) {
 
 function willOpenNewProjectModal(rawVal) {
   if (!currentState || currentState.hasActiveProject) return false;
+  // Chat mode supports standalone projectless chats — never block with "New project".
+  if ((currentState.codeChatMode ?? 0) === 1) return false;
   const trimmed = String(rawVal || '').trim();
   if (!trimmed || trimmed === '/new' || trimmed === '/clear' || trimmed === '/model' || trimmed === '/help') {
     return false;
@@ -598,12 +600,19 @@ let prevModalKey = '';
 let prevThemeLight = null;
 let suppressNativeUntil = 0;
 const prevPopMap = new Map();
+let lastArtifactsRaw = '';
+let cachedChatArtifacts = [];
+let lastSourcesRaw = '';
+let cachedChatSources = [];
 const localBrowser = {
   url: '',
   input: '',
   mobile: false,
   lastRectKey: '',
   lastRustUrl: '',
+  artifactViewMode: 'preview',
+  inlineArtifacts: [],
+  selectedInlineId: '',
 };
 
 function syncNativeBrowserBounds(s) {
@@ -614,6 +623,9 @@ function syncNativeBrowserBounds(s) {
     s.projectPickerOpen ||
     s.helpModalOpen ||
     s.modelPickerOpen ||
+    s.deleteConfirmOpen ||
+    s.newProjectOpen ||
+    s.attachmentPreviewOpen ||
     s.permissionPending
   );
   const overlayFading = Date.now() < suppressNativeUntil;
@@ -929,18 +941,23 @@ function buildCmdkItems(s, query = '') {
   if (!s) return [];
   const isChatMode = (s.codeChatMode ?? 0) === 1;
   const items = [
-    { group: 'Actions', id: 'act:new-chat', label: 'New chat session', ico: 'pencil', kbd: 'Ctrl+N', run: () => callRust('new_session') },
-    { group: 'Actions', id: 'act:browser', label: 'Open Local Browser & Google Search', ico: 'globe', kbd: 'Panel', run: () => callRust('switch_right_tab', [0]) },
-    { group: 'Actions', id: 'act:files', label: 'Open Workspace Files', ico: 'folder', kbd: 'Panel', run: () => callRust('switch_right_tab', [1]) },
-    ...(!isChatMode
+    { group: 'Actions', id: 'act:new-chat', label: isChatMode ? 'New chat' : 'New chat session', ico: 'pencil', kbd: 'Ctrl+N', run: () => callRust('new_session') },
+    { group: 'Actions', id: 'act:browser', label: isChatMode ? 'Open Web Preview' : 'Open Local Browser & Google Search', ico: 'globe', kbd: 'Panel', run: () => callRust('switch_right_tab', [0]) },
+    ...(isChatMode
       ? [
+          { group: 'Actions', id: 'act:artifacts', label: 'Open Artifacts Panel', ico: 'fileText', kbd: 'Panel', run: () => callRust('open_chat_artifact', ['']) },
+          { group: 'Actions', id: 'act:export', label: 'Export chat as Markdown', ico: 'download', kbd: 'Export', run: () => callRust('export_chat_markdown') },
+        ]
+      : [
+          { group: 'Actions', id: 'act:files', label: 'Open Workspace Files', ico: 'folder', kbd: 'Panel', run: () => callRust('switch_right_tab', [1]) },
           { group: 'Actions', id: 'act:terminal', label: 'Open Interactive Terminal', ico: 'terminal', kbd: 'Panel', run: () => callRust('switch_right_tab', [2]) },
           { group: 'Actions', id: 'act:changes', label: 'Open Git Changes & Diff', ico: 'gitBranch', kbd: 'Panel', run: () => callRust('switch_right_tab', [3]) },
-        ]
-      : []),
+        ]),
     { group: 'Actions', id: 'act:usage', label: 'Open Usage & Quota', ico: 'barChart', kbd: 'Panel', run: () => callRust('switch_right_tab', [4]) },
     { group: 'Actions', id: 'act:theme', label: s.isLight ? 'Switch to Obsidian Dark theme' : 'Switch to Porcelain Light theme', ico: s.isLight ? 'moon' : 'sun', kbd: 'Theme', run: () => callRust('select_palette', [s.isLight ? 'wiggle' : 'wiggle-light']) },
-    { group: 'Actions', id: 'act:project', label: 'Switch workspace folder...', ico: 'folderOpen', kbd: 'Ctrl+O', run: () => setProp('projectPickerOpen', true) },
+    ...(!isChatMode
+      ? [{ group: 'Actions', id: 'act:project', label: 'Switch workspace folder...', ico: 'folderOpen', kbd: 'Ctrl+O', run: () => setProp('projectPickerOpen', true) }]
+      : []),
     { group: 'Actions', id: 'act:compact', label: 'Compact conversation context', ico: 'sparkles', kbd: '/compact', run: () => callRust('compact_context') },
     { group: 'Actions', id: 'act:clear', label: 'Clear current conversation', ico: 'trash2', kbd: '/clear', run: () => callRust('send_composer', ['/clear']) },
     { group: 'Actions', id: 'act:settings', label: 'Open Settings', ico: 'settings', kbd: 'Prefs', run: () => setProp('settingsOpen', true) },
@@ -1105,7 +1122,7 @@ function countProseChars(root) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const p = node.parentElement;
-      if (!p || p.closest('.md-code-head, .md-copy')) return NodeFilter.FILTER_REJECT;
+      if (!p || p.closest('.md-code-head, .md-copy, .artifact-inline-card')) return NodeFilter.FILTER_REJECT;
       return node.nodeValue ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
     },
   });
@@ -1120,7 +1137,7 @@ function getCharAtProseOffset(root, targetOffset) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const p = node.parentElement;
-      if (!p || p.closest('.md-code-head, .md-copy')) return NodeFilter.FILTER_REJECT;
+      if (!p || p.closest('.md-code-head, .md-copy, .artifact-inline-card')) return NodeFilter.FILTER_REJECT;
       return node.nodeValue ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
     },
   });
@@ -1243,7 +1260,10 @@ function syncElementChildrenInPlace(liveEl, targetEl, budgetObj, now) {
       syncStreamTextSegment(seg, chars, budgetObj, now);
       liveIdx++;
     } else if (tChild.nodeType === 1) {
-      const isStaticChrome = tChild.classList.contains('md-code-head') || tChild.classList.contains('md-copy');
+      const isStaticChrome =
+        tChild.classList.contains('md-code-head') ||
+        tChild.classList.contains('md-copy') ||
+        tChild.classList.contains('artifact-inline-card');
       if (!isStaticChrome && budgetObj.left <= 0) break;
 
       let liveChild = liveEl.childNodes[liveIdx];
@@ -1484,6 +1504,8 @@ function getLivePrimitiveRole(el) {
   if (el.classList.contains('agent-spinner')) return 'spinner:agent';
   if (el.classList.contains('cc-live-action')) return 'label:live-action';
   if (el.classList.contains('cc-shimmer-word') || el.classList.contains('ai-whimsy-word')) return 'label:shimmer';
+  if (el.classList.contains('chat-thinking-dot')) return 'chat:dot';
+  if (el.classList.contains('chat-thinking-label')) return 'label:chat-static';
   if (el.classList.contains('acts-label')) return 'label:acts';
   if (el.classList.contains('acts-toggle')) return 'acts:toggle';
   if (el.classList.contains('acts-caret')) return 'acts:caret';
@@ -1492,7 +1514,7 @@ function getLivePrimitiveRole(el) {
 }
 
 function isLabelRole(role) {
-  return role === 'label:live-action' || role === 'label:shimmer' || role === 'label:acts';
+  return role === 'label:live-action' || role === 'label:shimmer' || role === 'label:acts' || role === 'label:chat-static';
 }
 
 function isStarburstRole(role) {
@@ -2025,45 +2047,45 @@ function patchTopBar(s) {
   const activeTab = openTabs.find((t) => t.active) || {};
   const hasErr = Boolean(s.noticeIsError) || /error|failed/i.test(s.status || '');
 
+  const codeMode = (s.codeChatMode ?? 0) === 0;
   patchRegion('tb-leading-slot', `<button type="button" class="studio-brand-pill" data-action="go-home" title="Wiggle Studio Home" aria-label="Wiggle Studio Home">
       ${wiggleBrandLockupHtml(19)}
     </button>
     <button type="button" class="icon-button quiet${s.sidebarOpen ? ' is-active' : ''}" data-action="toggle-sidebar" title="${s.sidebarOpen ? 'Collapse left sidebar (Ctrl+B)' : 'Expand left sidebar (Ctrl+B)'}" aria-label="${s.sidebarOpen ? 'Collapse left sidebar' : 'Expand left sidebar'}" aria-pressed="${s.sidebarOpen ? 'true' : 'false'}">${icon('panelLeft')}</button>
     <button type="button" class="icon-button quiet" data-action="nav-back" ${s.canGoBack ? '' : 'disabled'} title="Back">${icon('arrowLeft')}</button>
     <button type="button" class="icon-button quiet" data-action="nav-forward" ${s.canGoForward ? '' : 'disabled'} title="Forward">${icon('arrowRight')}</button>
-    <button type="button" class="studio-breadcrumb-pill" data-action="${s.hasActiveProject ? 'pick-project' : 'open-new-project'}" title="${esc(s.hasActiveProject ? ((s.workspaceFull || s.workspace) + ' · Switch workspace') : 'Create or choose a project')}">
+    ${codeMode ? `<button type="button" class="studio-breadcrumb-pill" data-action="${s.hasActiveProject ? 'pick-project' : 'open-new-project'}" title="${esc(s.hasActiveProject ? ((s.workspaceFull || s.workspace) + ' · Switch workspace') : 'Create or choose a project')}">
       ${icon('folderOpen')}
       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.hasActiveProject ? (s.workspace || 'Workspace') : 'New project')}</span>
       ${s.hasActiveProject && s.branch ? `<span class="crumb-sep">/</span><span class="crumb-branch">${esc(s.branch)}</span>` : ''}
-    </button>
+    </button>` : ''}
     <div style="position:relative">
-      <button type="button" class="studio-session-pill" data-action="toggle-thread-menu" title="Open sessions & tabs">
+      <button type="button" class="studio-session-pill" data-action="toggle-thread-menu" title="${codeMode ? 'Open sessions & tabs' : 'Open chats'}">
         <span class="studio-status-dot${s.isBusy || activeTab.running ? ' busy' : hasErr ? ' error' : ''}"></span>
-        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.activeName || 'New thread')}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.activeName || (codeMode ? 'New thread' : 'New chat'))}</span>
         ${icon('chevronDown')}
       </button>
       ${localPop.threadMenu ? `<div class="header-menu" data-pop-key="threadMenu" style="top:calc(100% + 6px);left:0;right:auto;min-width:260px">
-        <div class="header-menu-label">Open threads (${openTabs.length})</div>
+        <div class="header-menu-label">${codeMode ? 'Open threads' : 'Open chats'} (${openTabs.length})</div>
         ${openTabs.map((t) => `<div style="display:flex;align-items:center">
           <button type="button" class="header-menu-item" style="flex:1" data-action="select-tab" data-id="${t.sessionId}">
-            ${t.running ? '<span class="threads-row-dot running"></span>' : t.unread ? '<span class="threads-row-dot" style="background:var(--ok,#4ade80)"></span>' : t.hasBranch ? icon('gitFork') : ''}
+            ${t.running ? '<span class="threads-row-dot running"></span>' : t.unread ? '<span class="threads-row-dot" style="background:var(--ok,#4ade80)"></span>' : (codeMode && t.hasBranch) ? icon('gitFork') : ''}
             <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.title)}</span>
             ${t.active ? `<span class="header-menu-check">${icon('check')}</span>` : ''}
           </button>
           <button type="button" class="icon-button quiet" data-action="close-tab" data-id="${t.sessionId}">${icon('x')}</button>
         </div>`).join('')}
         <div class="header-menu-sep"></div>
-        <button type="button" class="header-menu-item" data-action="new-tab">${icon('plus')} <span>New thread tab</span></button>
+        <button type="button" class="header-menu-item" data-action="new-tab">${icon('plus')} <span>${codeMode ? 'New thread tab' : 'New chat'}</span></button>
       </div>` : ''}
     </div>`);
 
   patchRegion('tb-center-slot', `<button type="button" class="studio-omni-btn" data-action="toggle-cmdk" title="Command Palette (Ctrl+K)">
       ${icon('search')}
-      <span>Search chats, files, models &amp; commands...</span>
+      <span>${codeMode ? 'Search chats, files, models &amp; commands...' : 'Search chats, artifacts &amp; models...'}</span>
       <kbd class="wiggle-kbd">Ctrl K</kbd>
     </button>`);
 
-  const codeMode = (s.codeChatMode ?? 0) === 0;
   patchRegion('tb-controls-slot', `<div class="mode-pills" title="Agent mode">
       <button type="button" class="mode-pill${codeMode ? ' active' : ''}" data-action="set-code-chat" data-val="0">Code</button>
       <button type="button" class="mode-pill${!codeMode ? ' active' : ''}" data-action="set-code-chat" data-val="1">Chat</button>
@@ -2073,8 +2095,9 @@ function patchTopBar(s) {
         <span>Actions</span>
         ${icon('chevronDown')}
       </button>
-      ${localPop.manageMenu ? `<div class="header-menu" data-pop-key="manageMenu" style="top:calc(100% + 6px);right:0;min-width:210px">
-        <button type="button" class="header-menu-item" data-action="fork-session">${icon('gitFork')} <span>Fork thread</span></button>
+      ${localPop.manageMenu ? `<div class="header-menu" data-pop-key="manageMenu" style="top:calc(100% + 6px);right:0;min-width:228px">
+        <button type="button" class="header-menu-item" data-action="fork-session">${icon('gitFork')} <span>${codeMode ? 'Fork thread' : 'Fork chat'}</span></button>
+        ${!codeMode ? `<button type="button" class="header-menu-item" data-action="export-chat">${icon('download')} <span>Export chat (.md)</span></button><button type="button" class="header-menu-item" data-action="copy-conversation">${icon('copy')} <span>Copy full conversation</span></button>` : ''}
         <button type="button" class="header-menu-item" data-action="compact-context">${icon('sparkles')} <span>Compact context</span></button>
         ${codeMode
           ? `<button type="button" class="header-menu-item" data-action="run-review">${icon('fileDiff')} <span>Run code review</span></button>`
@@ -2084,7 +2107,7 @@ function patchTopBar(s) {
         <button type="button" class="header-menu-item" data-action="restart-engine">${icon('refreshCw')} <span>Restart engine</span></button>
       </div>` : ''}
     </div>
-    ${codeMode ? `<button type="button" class="icon-button quiet${s.auxOpen ? ' is-active' : ''}" data-action="toggle-aux" title="${s.auxOpen ? 'Collapse right sidebar (Ctrl+\\)' : 'Expand right sidebar (Ctrl+\\)'}" aria-label="${s.auxOpen ? 'Collapse right sidebar' : 'Expand right sidebar'}" aria-pressed="${s.auxOpen ? 'true' : 'false'}">${icon('panelRight')}</button>` : ''}`);
+    <button type="button" class="icon-button quiet${s.auxOpen ? ' is-active' : ''}" data-action="toggle-aux" title="${codeMode ? (s.auxOpen ? 'Collapse right sidebar (Ctrl+\\)' : 'Expand right sidebar (Ctrl+\\)') : (s.auxOpen ? 'Hide artifacts & preview' : 'Show artifacts & preview')}" aria-label="${s.auxOpen ? 'Collapse right sidebar' : 'Expand right sidebar'}" aria-pressed="${s.auxOpen ? 'true' : 'false'}">${icon('panelRight')}</button>`);
 
   patchRegion('tb-win-slot', `<button type="button" class="window-control window-control-min" data-action="win-min" title="Minimize" aria-label="Minimize"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.6 6h6.8"/></svg></button>
     <button type="button" class="window-control window-control-max" data-action="win-max" title="${s.isMaximized ? 'Restore' : 'Maximize'}" aria-label="${s.isMaximized ? 'Restore' : 'Maximize'}"><svg viewBox="0 0 12 12" fill="currentColor"><path d="M3.2 8.8V4.6l4.2 4.2H3.2zm5.6-5.6v4.2L4.6 3.2h4.2z"/></svg></button>
@@ -2244,51 +2267,73 @@ function patchSidebar(s) {
       </div>`;
   }
 
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
+  const drawerTitleEl = container.querySelector('.studio-drawer-title');
+  if (drawerTitleEl) drawerTitleEl.textContent = isChatMode ? 'Chats' : 'Workspaces';
+  const pickFolderBtn = container.querySelector('[data-action="pick-project"]');
+  if (pickFolderBtn) pickFolderBtn.style.display = isChatMode ? 'none' : '';
+  const newBtnSpan = container.querySelector('.studio-new-thread-btn span');
+  if (newBtnSpan) newBtnSpan.textContent = isChatMode ? 'New chat' : 'New thread';
+
   const showSearch = sidebarSearchOpen || Boolean((s.query || '').trim());
   patchRegion('sb-search-slot', showSearch ? `<div style="padding:0 10px 8px">
-    <input id="sidebar-query-input" class="control-input" placeholder="Filter threads..." value="${esc(s.query)}" style="width:100%;height:28px;font-size:var(--font-size-ui)" />
+    <input id="sidebar-query-input" class="control-input" placeholder="${isChatMode ? 'Filter chats...' : 'Filter threads...'}" value="${esc(s.query)}" style="width:100%;height:28px;font-size:var(--font-size-ui)" />
   </div>` : '');
 
   const sessions = s.sessions || [];
   const projects = s.projects || [];
   const needle = (s.query || '').trim().toLowerCase();
-  const groupedHtml = projects.map((proj) => {
-    const pSessions = sessions.filter((x) => {
-      if ((x.cwd || '').toLowerCase() !== (proj.path || '').toLowerCase()) return false;
-      // Don't display an empty startup "New chat" draft in the sidebar before a prompt is sent.
-      if (x.active && x.name === 'New chat' && !x.running && (!s.items || s.items.length === 0)) return false;
-      return true;
-    });
-    if (needle && !pSessions.length) return '';
-    return `<div>
-      <div class="sidebar-project-head" role="button" tabindex="0" aria-expanded="${proj.expanded ? 'true' : 'false'}" data-action="toggle-project-expand" data-path="${esc(proj.path)}">
-        ${icon(proj.expanded ? 'chevronDown' : 'chevronRight')}
-        ${icon('folder')}
-        <span class="proj-title">${esc(proj.name)}</span>
-        <span class="sidebar-project-actions">
-          <button type="button" class="sidebar-mini-btn" data-action="new-chat-project" data-path="${esc(proj.path)}" title="New thread in ${esc(proj.name)}">${icon('plus')}</button>
-        </span>
-      </div>
-      ${proj.expanded ? pSessions.map((sess) => {
-        if (s.renamingId === sess.id) {
-          return `<div style="padding:2px 4px">
-            <input id="sidebar-rename-input" class="sidebar-rename control-input" value="${esc(sess.name)}" data-id="${sess.id}" style="width:100%;height:26px;font-size:var(--font-size-ui)" />
-          </div>`;
-        }
-        return `<div class="sidebar-thread${sess.active ? ' active' : ''}${sess.unread ? ' unread' : ''}" role="button" tabindex="0" aria-label="${esc(sess.name)}" data-action="select-session" data-id="${sess.id}">
-          ${sess.running ? '<span class="threads-row-dot running"></span>' : sess.hasBranch ? `<span class="thread-fork-ico">${icon('gitFork')}</span>` : ''}
-          <span class="sidebar-thread-title">${esc(sess.name)}</span>
-          <span class="sidebar-thread-actions">
-            <button type="button" class="sidebar-mini-btn" data-action="begin-rename" data-id="${sess.id}" title="Rename">${icon('pencil')}</button>
-            <button type="button" class="sidebar-mini-btn" data-action="archive-session" data-id="${sess.id}" title="Archive">${icon('archive')}</button>
-            <button type="button" class="sidebar-mini-btn" data-action="delete-session" data-id="${sess.id}" title="Delete">${icon('x')}</button>
-          </span>
-        </div>`;
-      }).join('') : ''}
+  const renderThreadRow = (sess, hideFork = false) => {
+    if (s.renamingId === sess.id) {
+      return `<div style="padding:2px 4px">
+        <input id="sidebar-rename-input" class="sidebar-rename control-input" value="${esc(sess.name)}" data-id="${sess.id}" style="width:100%;height:26px;font-size:var(--font-size-ui)" />
+      </div>`;
+    }
+    return `<div class="sidebar-thread${sess.active ? ' active' : ''}${sess.unread ? ' unread' : ''}" role="button" tabindex="0" aria-label="${esc(sess.name)}" data-action="select-session" data-id="${sess.id}">
+      ${sess.running ? '<span class="threads-row-dot running"></span>' : (!hideFork && sess.hasBranch) ? `<span class="thread-fork-ico">${icon('gitFork')}</span>` : ''}
+      <span class="sidebar-thread-title">${esc(sess.name)}</span>
+      <span class="sidebar-thread-actions">
+        <button type="button" class="sidebar-mini-btn" data-action="begin-rename" data-id="${sess.id}" title="Rename">${icon('pencil')}</button>
+        <button type="button" class="sidebar-mini-btn" data-action="archive-session" data-id="${sess.id}" title="Archive">${icon('archive')}</button>
+        <button type="button" class="sidebar-mini-btn" data-action="delete-session" data-id="${sess.id}" title="Delete">${icon('x')}</button>
+      </span>
     </div>`;
-  }).join('');
+  };
+  let listHtml = '';
+  if (isChatMode) {
+    const chatRows = sessions.filter((x) => {
+      if (x.active && x.name === 'New chat' && !x.running && (!s.items || s.items.length === 0)) return false;
+      return x.workspaceMode === 'chat';
+    });
+    const codeRows = sessions.filter((x) => x.workspaceMode !== 'chat');
+    listHtml = (chatRows.length ? chatRows.map((sess) => renderThreadRow(sess, true)).join('') : '<div class="explorer-empty">No chats yet — say hi below.</div>')
+      + (codeRows.length ? `<div class="sidebar-section-label">Code threads</div>${codeRows.slice(0, 6).map((sess) => renderThreadRow(sess, false)).join('')}` : '');
+  } else {
+    const standaloneChats = sessions.filter((x) => x.workspaceMode === 'chat' && !(projects.some((p) => (x.cwd || '').toLowerCase() === (p.path || '').toLowerCase())));
+    const groupedHtml = projects.map((proj) => {
+      const pSessions = sessions.filter((x) => {
+        if ((x.cwd || '').toLowerCase() !== (proj.path || '').toLowerCase()) return false;
+        if (x.workspaceMode === 'chat') return false;
+        if (x.active && x.name === 'New chat' && !x.running && (!s.items || s.items.length === 0)) return false;
+        return true;
+      });
+      if (needle && !pSessions.length) return '';
+      return `<div>
+        <div class="sidebar-project-head" role="button" tabindex="0" aria-expanded="${proj.expanded ? 'true' : 'false'}" data-action="toggle-project-expand" data-path="${esc(proj.path)}">
+          ${icon(proj.expanded ? 'chevronDown' : 'chevronRight')}
+          ${icon('folder')}
+          <span class="proj-title">${esc(proj.name)}</span>
+          <span class="sidebar-project-actions">
+            <button type="button" class="sidebar-mini-btn" data-action="new-chat-project" data-path="${esc(proj.path)}" title="New thread in ${esc(proj.name)}">${icon('plus')}</button>
+          </span>
+        </div>
+        ${proj.expanded ? pSessions.map((sess) => renderThreadRow(sess, false)).join('') : ''}
+      </div>`;
+    }).join('');
+    listHtml = groupedHtml + (standaloneChats.length ? `<div class="sidebar-section-label">Chats</div>${standaloneChats.map((sess) => renderThreadRow(sess, true)).join('')}` : '');
+  }
 
-  patchRegion('sb-projects-slot', groupedHtml || '<div class="explorer-empty">No threads yet.</div>');
+  patchRegion('sb-projects-slot', listHtml || '<div class="explorer-empty">No threads yet.</div>');
 
   patchRegion('sb-utils-slot', renderSidebarUtils(s));
   const rawRem = Number(s.usageRemaining);
@@ -2391,7 +2436,8 @@ function patchComposerSection(s, isHome) {
   );
   const permOpts = s.permissionOptions || [];
   const questionTitle = (s.permissionDetail || s.permissionText || 'Question').trim();
-  const permHtml = !isChatMode && s.permissionPending
+  // Hide file/shell approval cards in Chat mode, but keep clarification questions interactive so ACP never stalls.
+  const permHtml = s.permissionPending && (!isChatMode || isQuestionPerm)
     ? (isQuestionPerm
         ? `<div class="question-dock question-card-ref">
             <div class="question-card-head">
@@ -2437,7 +2483,9 @@ function patchComposerSection(s, isHome) {
   const chipsHtml = (s.attachments && s.attachments.length) || (!isChatMode && s.diffComments && s.diffComments.length)
     ? `<div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px 12px 0">
         ${(s.attachments || []).map((a) => `<span class="attachment-chip" style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:var(--radius-round);background:var(--raised);border:1px solid var(--border);font-size:var(--font-size-label)">
-          ${esc(a.label)}${isChatMode ? ' <span class="attachment-copy-tag" title="Chat mode uses a copy, not the live file">copy, not the live file</span>' : ''}
+          ${isChatMode
+            ? `<button type="button" class="attachment-chip-open" data-action="preview-attachment" data-path="${esc(a.value)}" title="Preview attached copy (not the live file)"><span>${esc(a.label)}</span> <span class="attachment-copy-tag">copy, not the live file</span></button>`
+            : `<span>${esc(a.label)}</span>`}
           <button type="button" style="border:0;background:none;color:var(--faint);cursor:pointer;padding:0" data-action="remove-attachment" data-val="${esc(a.value)}">✕</button>
         </span>`).join('')}
         ${!isChatMode ? (s.diffComments || []).map((dc) => `<span class="comment-chip" style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:var(--radius-round);background:var(--raised);border:1px solid var(--border);font-size:var(--font-size-label)">
@@ -2917,6 +2965,28 @@ function patchChatPane(s, { animateNewMsgs = false } = {}) {
   patchThreadRibbon(s);
 
   const isChatMode = (s.codeChatMode ?? 0) === 1;
+  let chatArtifacts = [];
+  let chatSources = [];
+  if (isChatMode) {
+    const rawArts = s.chatArtifactsJson || '[]';
+    if (rawArts !== lastArtifactsRaw) {
+      lastArtifactsRaw = rawArts;
+      try {
+        const parsed = JSON.parse(rawArts);
+        cachedChatArtifacts = Array.isArray(parsed) ? parsed : [];
+      } catch { cachedChatArtifacts = []; }
+    }
+    const rawSrcs = s.chatSourcesJson || '[]';
+    if (rawSrcs !== lastSourcesRaw) {
+      lastSourcesRaw = rawSrcs;
+      try {
+        const parsed = JSON.parse(rawSrcs);
+        cachedChatSources = Array.isArray(parsed) ? parsed : [];
+      } catch { cachedChatSources = []; }
+    }
+    chatArtifacts = cachedChatArtifacts;
+    chatSources = cachedChatSources;
+  }
   const blocks = renderTranscriptBlocks(s.items, {
     diffComments: s.diffComments,
     diffCommentTarget: s.diffCommentTarget,
@@ -2926,6 +2996,8 @@ function patchChatPane(s, { animateNewMsgs = false } = {}) {
     elapsedLabel: s.elapsedLabel || '',
     isBusy: Boolean(s.isBusy),
     isChatMode,
+    chatArtifacts,
+    chatSources,
   });
   const msgContainer = document.getElementById('transcript-messages');
   const hadMessagesBefore = Boolean(msgContainer && msgContainer.children.length > 0);
@@ -2954,17 +3026,19 @@ function patchExplorerHead(s) {
     4: { label: 'Usage', icon: 'barChart' },
     5: { label: 'Skills', icon: 'bookOpen' },
     6: { label: 'Tools', icon: 'layoutGrid' },
+    7: { label: 'Artifacts', icon: 'fileText' },
   };
   const isChatMode = (s.codeChatMode ?? 0) === 1;
   const activeMeta = metaMap[s.rightTab] || metaMap[6];
   const pills = [
     { id: 0, lbl: 'Web' },
+    { id: 7, lbl: 'Artifacts' },
     { id: 1, lbl: 'Files' },
     { id: 2, lbl: 'Term' },
     { id: 3, lbl: (s.changedFiles || []).length ? `Diff (${s.changedFiles.length})` : 'Diff' },
     { id: 4, lbl: 'Usage' },
     { id: 5, lbl: 'Skills' },
-  ].filter((p) => !isChatMode || ![1, 2, 3].includes(p.id));
+  ].filter((p) => !isChatMode || ![1, 2, 3, 5].includes(p.id));
   patchRegion('explorer-head-slot', `<div class="explorer-head-title">
       ${icon(activeMeta.icon)}
       <span>${esc(activeMeta.label)}</span>
@@ -3240,6 +3314,11 @@ function render(s) {
       const switchedFromSettings = lastSettingsOpen === true;
       const fromHomeSend = pendingHomeComposerTop !== null && !isHome;
       const chatChanged = lastSessionId !== -1 && (lastSessionId !== activeSessId || lastIsHome !== isHome);
+      if (lastSessionId !== -1 && lastSessionId !== activeSessId) {
+        localBrowser.inlineArtifacts = [];
+        localBrowser.selectedInlineId = '';
+        localBrowser.artifactViewMode = 'preview';
+      }
       if (chatChanged && !switchedFromSettings && !fromHomeSend) {
         const chatSlot = document.getElementById('chat-pane-slot');
         const outgoingView = chatSlot?.querySelector('.studio-home, .threadview');
@@ -3355,7 +3434,7 @@ function render(s) {
     lastSettingsOpen = Boolean(s.settingsOpen);
   }
 
-  const currModalKey = s.deleteConfirmOpen ? 'deleteconfirm' : s.newProjectOpen ? 'newproject' : s.projectPickerOpen ? 'project' : s.helpModalOpen ? 'help' : localPop.cmdk ? 'cmdk' : '';
+  const currModalKey = s.attachmentPreviewOpen ? 'attachmentpreview' : s.deleteConfirmOpen ? 'deleteconfirm' : s.newProjectOpen ? 'newproject' : s.projectPickerOpen ? 'project' : s.helpModalOpen ? 'help' : localPop.cmdk ? 'cmdk' : '';
   const modalsSlot = document.getElementById('modals-slot');
   if (prevModalKey && prevModalKey !== currModalKey && modalsSlot) {
     const ghosted = spawnExitGhost(modalsSlot.querySelector('.modal-backdrop'), 'modal-backdrop');
@@ -3549,7 +3628,8 @@ document.addEventListener('click', (e) => {
   const ext = e.target.closest('[data-ext-url]');
   if (ext) {
     e.preventDefault();
-    callRust('open_external', [ext.getAttribute('data-ext-url') || '']);
+    const u = (ext.getAttribute('data-ext-url') || '').trim();
+    if (isSafeExternalUrl(u)) callRust('open_external', [u]);
     return;
   }
 
@@ -3795,12 +3875,91 @@ document.addEventListener('click', (e) => {
     case 'send-plan-to-code': {
       const planText = (btn.getAttribute('data-text') || '').trim();
       closeMenus();
-      callRust('toggle_code_chat_mode', [0]);
-      if (planText) {
-        const handed = `Plan from Chat mode — please review and implement it:\n\n${planText}`;
-        setTimeout(() => prefillComposerAndFocus(handed), 80);
-        showComposerHint('Plan moved to Code mode. Review it and press Enter to implement.');
+      callRust('send_plan_to_code', [planText]);
+      break;
+    }
+    case 'regenerate-reply': {
+      closeMenus();
+      callRust('regenerate_last_reply');
+      break;
+    }
+    case 'export-chat': {
+      closeMenus();
+      callRust('export_chat_markdown');
+      break;
+    }
+    case 'copy-conversation': {
+      closeMenus();
+      let arts = [];
+      try { arts = JSON.parse(currentState?.chatArtifactsJson || '[]'); } catch {}
+      const md = buildConversationMarkdown(currentState?.items || [], currentState?.activeName || 'Chat', arts);
+      callRust('copy_text', [md]);
+      showComposerHint('Copied full conversation as Markdown.', 2600);
+      if (currentState) render(currentState);
+      break;
+    }
+    case 'open-artifact': {
+      const id = btn.getAttribute('data-id') || '';
+      localBrowser.selectedInlineId = '';
+      localBrowser.artifactViewMode = 'preview';
+      callRust('open_chat_artifact', [id]);
+      break;
+    }
+    case 'open-inline-artifact': {
+      const id = btn.getAttribute('data-id') || '';
+      const kind = btn.getAttribute('data-kind') || 'markdown';
+      const title = btn.getAttribute('data-title') || 'Snippet';
+      const content = btn.getAttribute('data-content') || '';
+      if (id && content) {
+        const list = Array.isArray(localBrowser.inlineArtifacts)
+          ? localBrowser.inlineArtifacts.filter((a) => a.id !== id)
+          : [];
+        list.push({ id, kind, title, content, isInline: true });
+        localBrowser.inlineArtifacts = list.slice(-12);
+        localBrowser.selectedInlineId = id;
+        localBrowser.artifactViewMode = 'preview';
       }
+      if (currentState?.auxOpen && currentState.rightTab === 7) {
+        patchRegion('explorer-body', renderExplorerBody(currentState, recentToggleKey, localBrowser));
+      } else {
+        callRust('open_chat_artifact', ['']);
+      }
+      break;
+    }
+    case 'select-inline-artifact': {
+      localBrowser.selectedInlineId = btn.getAttribute('data-id') || '';
+      localBrowser.artifactViewMode = 'preview';
+      if (currentState) {
+        patchRegion('explorer-body', renderExplorerBody(currentState, recentToggleKey, localBrowser));
+      }
+      break;
+    }
+    case 'preview-attachment': {
+      const path = btn.getAttribute('data-path') || '';
+      if (path) callRust('preview_attachment_copy', [path]);
+      break;
+    }
+    case 'close-attachment-preview': {
+      if (btn.classList.contains('modal-backdrop') && e.target.closest('.modal-panel')) break;
+      callRust('close_attachment_preview', []);
+      setProp('attachmentPreviewOpen', false);
+      break;
+    }
+    case 'download-artifact': {
+      const id = btn.getAttribute('data-id') || '';
+      callRust('download_chat_artifact', [id]);
+      break;
+    }
+    case 'toggle-artifact-view': {
+      localBrowser.artifactViewMode = btn.getAttribute('data-val') === 'code' ? 'code' : 'preview';
+      if (currentState) {
+        patchRegion('explorer-body', renderExplorerBody(currentState, recentToggleKey, localBrowser));
+      }
+      break;
+    }
+    case 'open-source-url': {
+      const u = (btn.getAttribute('data-url') || '').trim();
+      if (isSafeExternalUrl(u)) callRust('open_external', [u]);
       break;
     }
     case 'send-prompt': {
@@ -3906,7 +4065,11 @@ document.addEventListener('click', (e) => {
     }
     case 'thumbs': callRust('thumbs_feedback', [btn.getAttribute('data-id') || '', Number(btn.getAttribute('data-vote'))]); break;
     case 'fork-turn': callRust('fork_from_turn', [Number(btn.getAttribute('data-turn'))]); break;
-    case 'edit-user': callRust('edit_user_message', [btn.getAttribute('data-text') || '']); break;
+    case 'edit-user': {
+      const turnId = Number(btn.getAttribute('data-turn') || 0);
+      callRust('edit_user_message', turnId > 0 ? [btn.getAttribute('data-text') || '', turnId] : [btn.getAttribute('data-text') || '']);
+      break;
+    }
     case 'revert-turn': callRust('revert_turn', [Number(btn.getAttribute('data-turn'))]); break;
     case 'promote-queue': callRust('promote_queued_turn', [Number(btn.getAttribute('data-idx'))]); break;
     case 'remove-queue': callRust('remove_queued_turn', [Number(btn.getAttribute('data-idx'))]); break;
@@ -3939,7 +4102,12 @@ document.addEventListener('click', (e) => {
     case 'attach-preview-file': callRust('attach_preview_file'); break;
     case 'close-file-preview': callRust('close_file_preview'); break;
     case 'open-in-explorer': callRust('open_in_explorer', [btn.getAttribute('data-path') || '']); break;
-    case 'open-external': callRust('open_external', [btn.getAttribute('data-path') || '']); break;
+    case 'open-workspace-html': callRust('open_workspace_html', [btn.getAttribute('data-path') || '']); break;
+    case 'open-external': {
+      const u = (btn.getAttribute('data-path') || '').trim();
+      if (isSafeExternalUrl(u)) callRust('open_external', [u]);
+      break;
+    }
     case 'browser-go': {
       const inp = document.getElementById('local-browser-url');
       navigateLocalBrowser(inp ? inp.value : localBrowser.input);
@@ -4288,6 +4456,14 @@ document.addEventListener('dragover', (e) => {
   }
 });
 
+function isDroppedTextFile(file) {
+  const mime = String(file?.type || '').toLowerCase();
+  if (mime.startsWith('text/')) return true;
+  if (/^(application\/(json|xml|javascript|x-javascript|typescript|yaml|x-yaml|toml|csv|sql)|image\/svg\+xml)$/.test(mime)) return true;
+  const name = String(file?.name || '').toLowerCase();
+  return /\.(txt|md|markdown|csv|tsv|json|jsonl|xml|svg|yaml|yml|toml|ini|cfg|conf|env|log|rs|js|mjs|cjs|ts|tsx|jsx|py|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|sh|bash|ps1|bat|cmd|html?|css|scss|less|sql|graphql|mmd)$/.test(name);
+}
+
 document.addEventListener('drop', (e) => {
   if (!e.target.closest('.composer, .chat-pane')) return;
   const files = Array.from(e.dataTransfer?.files || []);
@@ -4302,6 +4478,23 @@ document.addEventListener('drop', (e) => {
           }
         };
         reader.readAsDataURL(file);
+      } else if (file.path) {
+        // Desktop drag-and-drop validates native path without stripping @ from composer.
+        callRust('attach_dropped_file', [file.path]);
+      } else if (file.size <= 512 * 1024 && isDroppedTextFile(file)) {
+        // WebView2 fallback: only read known text MIME/extensions as a read-only snippet.
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            const box = document.getElementById('composer-input');
+            const prev = box ? box.value : (currentState?.composer || '');
+            const snippet = `\n\n--- Attached copy: ${file.name || 'file'} (copy, not the live file) ---\n${reader.result}\n`;
+            prefillComposerAndFocus((prev + snippet).trimStart());
+          }
+        };
+        reader.readAsText(file);
+      } else {
+        showComposerHint('Use the paperclip button to attach binary or large files.', 3200);
       }
     }
     return;
@@ -4322,6 +4515,11 @@ function autoResizeComposer(el) {
 
 document.addEventListener('keydown', (e) => {
   const el = e.target;
+  if (el.classList?.contains('artifact-inline-card') && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    el.click();
+    return;
+  }
   if (el.classList?.contains('sidebar-thread') && (e.key === 'Enter' || e.key === ' ')) {
     e.preventDefault();
     callRust('select_session', [Number(el.getAttribute('data-id'))]);
@@ -4551,6 +4749,10 @@ document.addEventListener('keydown', (e) => {
     setProp('newProjectOpen', false);
     callRust('cancel_new_project');
     setProp('deleteConfirmOpen', false);
+    if (currentState?.attachmentPreviewOpen) {
+      callRust('close_attachment_preview', []);
+      setProp('attachmentPreviewOpen', false);
+    }
     setProp('modelPickerOpen', false);
     setProp('slashMenuOpen', false);
     setProp('mentionMenuOpen', false);

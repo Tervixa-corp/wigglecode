@@ -209,6 +209,241 @@ pub fn wire_navigation(ui: &AppWindow, app: &Rc<RefCell<App>>) {
 {
     let app = app.clone();
     let weak = ui.as_weak();
+    ui.on_regenerate_last_reply(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let last_prompt = {
+            let mut state = app.borrow_mut();
+            if state.active_rt().turns.active {
+                return;
+            }
+            let active_key = state.active_key.clone();
+            let (prompt_opt, had_live_fc) = {
+                let rt = state.active_rt_mut();
+                if let Some(pos) = rt.blocks.iter().rposition(|b| b.kind == 0 && !b.body.trim().is_empty()) {
+                    let turn = rt.blocks[pos].turn_id;
+                    if turn <= 0 {
+                        (None, false)
+                    } else {
+                        let text = rt.blocks[pos].body.clone();
+                        let dropped_ids: HashSet<String> = rt
+                            .blocks
+                            .iter()
+                            .filter(|b| b.turn_id >= turn)
+                            .map(|b| b.id.clone())
+                            .collect();
+                        rt.blocks.retain(|b| b.turn_id < turn);
+                        rt.block_feedback.retain(|id, _| !dropped_ids.contains(id));
+                        if rt.blocks.is_empty() {
+                            rt.artifacts.clear();
+                            rt.web_sources.clear();
+                            rt.active_artifact_id.clear();
+                        }
+                        rt.followups.clear();
+                        let live_fc = if let Some(fc) = rt.fast_chat.as_ref() {
+                            let mut hist = fc.export_history();
+                            drop_last_user_turns_from_history(&mut hist, 1);
+                            fc.set_history(hist);
+                            true
+                        } else {
+                            false
+                        };
+                        (Some(text), live_fc)
+                    }
+                } else {
+                    (None, false)
+                }
+            };
+            if prompt_opt.is_some() {
+                // Restored session before first prompt has `rt.fast_chat == None`: truncate persisted history too.
+                if !had_live_fc {
+                    if let Some(sess) = state.store.sessions.iter_mut().find(|s| s.id == active_key) {
+                        drop_last_user_turns_from_history(&mut sess.fast_chat_history, 1);
+                    }
+                }
+                state.save_active_local_blocks();
+                state.persist_sessions();
+            }
+            prompt_opt
+        };
+        if let Some(prompt) = last_prompt {
+            refresh(&ui, &app.borrow());
+            start_prompt_turn(&app, &ui, &prompt);
+        }
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_send_plan_to_code(move |plan_raw| {
+        let Some(ui) = weak.upgrade() else { return };
+        let plan_md = plan_raw.to_string();
+        let has_plan = !plan_md.trim().is_empty();
+        {
+            let mut state = app.borrow_mut();
+            // Save the original Chat session without mutating its mode, blocks, or runtime.
+            state.save_active_local_blocks();
+            let ws = state.settings.workspace();
+            // Switch global UI mode to Code without changing the original Chat session's workspace_mode.
+            set_code_chat_mode(&mut state, &ui, 0, false);
+            // Always create a brand-new Code session (never reuse an empty Chat session).
+            open_new_session_in(
+                &mut state,
+                &ui,
+                ws,
+                "Plan ready in a new Code session — review and press Enter to run",
+            );
+            let new_sid = state.active_key.clone();
+            let code_ui_mode = state.code_ui_mode.clone();
+            state.set_session_workspace_mode(&new_sid, false);
+            if let Some(rt) = state.runtime_mut(&new_sid) {
+                if rt.ui_mode.eq_ignore_ascii_case("chat") {
+                    rt.ui_mode = code_ui_mode;
+                }
+            }
+            state.persist_sessions();
+        }
+        if has_plan {
+            // Preserve 100% raw Markdown verbatim in the Code composer.
+            ui.set_composer(plan_md.into());
+            ui.set_composer_focus_tick(ui.get_composer_focus_tick() + 1);
+            ui.set_status("Plan copied to a new Code session — review and press Enter to run".into());
+        }
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_open_chat_artifact(move |art_id| {
+        let Some(ui) = weak.upgrade() else { return };
+        let id = art_id.to_string();
+        {
+            let mut state = app.borrow_mut();
+            if !id.is_empty() {
+                state.active_rt_mut().active_artifact_id = id;
+            }
+            if !state.open_right_tabs.contains(&7) {
+                state.open_right_tabs.push(7);
+            }
+            state.right_tab = 7;
+            state.aux_open = true;
+            ui.set_right_tab(7);
+            ui.set_aux_open(true);
+        }
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_download_chat_artifact(move |art_id| {
+        let Some(ui) = weak.upgrade() else { return };
+        let id = art_id.to_string();
+        let (art, tx) = {
+            let s = app.borrow();
+            (
+                s.active_rt().artifacts.iter().find(|a| a.id == id).cloned(),
+                s.bg_tx.clone(),
+            )
+        };
+        let Some(art) = art else {
+            show_notice(&ui, "Artifact not found", true);
+            return;
+        };
+        let ext = match art.kind.as_str() {
+            "html" => "html",
+            "svg" => "svg",
+            "mermaid" => "mmd",
+            "csv" => "csv",
+            "json" => "json",
+            _ => "md",
+        };
+        let fname = core::workspace::sanitize_export_filename(&art.title, ext, "artifact");
+        let content = art.content.into_bytes();
+        std::thread::spawn(move || {
+            let result = match core::workspace::save_file(&fname, "Save artifact snapshot") {
+                Some(path) => std::fs::write(&path, &content)
+                    .map(|()| Some(path))
+                    .map_err(|e| e.to_string()),
+                None => Ok(None),
+            };
+            let _ = tx.send(BgTaskEvent::SaveFileDone {
+                label: "artifact".to_string(),
+                result,
+            });
+        });
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_export_chat_markdown(move || {
+        let Some(_ui) = weak.upgrade() else { return };
+        let (title, md, tx) = {
+            let s = app.borrow();
+            let rt = s.active_rt();
+            let title = s
+                .store
+                .sessions
+                .get(s.active)
+                .map(|x| x.name.clone())
+                .unwrap_or_else(|| "chat".to_string());
+            let mut out = format!("# {title}\n\n");
+            for b in &rt.blocks {
+                match b.kind {
+                    0 => out.push_str(&format!("## You\n\n{}\n\n", b.body.trim())),
+                    3 => out.push_str(&format!("## Wiggle\n\n{}\n\n", b.body.trim())),
+                    _ => {}
+                }
+            }
+            if !rt.artifacts.is_empty() {
+                out.push_str("---\n\n## Artifacts\n\n");
+                for a in &rt.artifacts {
+                    let mut max_run = 0usize;
+                    let mut cur_run = 0usize;
+                    for b in a.content.bytes() {
+                        if b == b'`' {
+                            cur_run += 1;
+                            if cur_run > max_run {
+                                max_run = cur_run;
+                            }
+                        } else {
+                            cur_run = 0;
+                        }
+                    }
+                    let fence = "`".repeat(max_run.max(2) + 1);
+                    out.push_str(&format!(
+                        "### {} ({})\n\n{}{}\n{}\n{}\n\n",
+                        a.title, a.kind, fence, a.kind, a.content, fence
+                    ));
+                }
+            }
+            (title, out, s.bg_tx.clone())
+        };
+        let fname = core::workspace::sanitize_export_filename(&title, "md", "wiggle-chat");
+        let content = md.into_bytes();
+        std::thread::spawn(move || {
+            let result = match core::workspace::save_file(&fname, "Export chat as Markdown") {
+                Some(path) => std::fs::write(&path, &content)
+                    .map(|()| Some(path))
+                    .map_err(|e| e.to_string()),
+                None => Ok(None),
+            };
+            let _ = tx.send(BgTaskEvent::SaveFileDone {
+                label: "chat export".to_string(),
+                result,
+            });
+        });
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
     ui.on_toggle_code_chat_mode(move |mode| {
         let Some(ui) = weak.upgrade() else { return };
         let next_mode = if mode == 1 { 1 } else { 0 };
@@ -562,7 +797,17 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_pick_project(move || {
         let (tx, ws) = {
             let s = app.borrow();
-            (s.bg_tx.clone(), s.settings.workspace())
+            let dir = if s.code_chat_mode == 1
+                && core::settings::is_unassigned_workspace(&s.settings.workspace())
+            {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("Downloads"))
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| s.settings.workspace())
+            } else {
+                s.settings.workspace()
+            };
+            (s.bg_tx.clone(), dir)
         };
         std::thread::spawn(move || {
             if let Some(folder) = core::workspace::pick_folder(&ws) {
@@ -1774,42 +2019,87 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
 }
 
 {
-    let app = app.clone();
-    let weak = ui.as_weak();
-    ui.on_edit_user_message(move |body| {
-        let Some(ui) = weak.upgrade() else { return };
-        let text = body.to_string();
+    let rewind_for_edit = |app: &Rc<RefCell<App>>, ui: &AppWindow, text: String, target_turn: Option<i32>| {
         ui.set_composer(text.clone().into());
         let mut state = app.borrow_mut();
-        let edited_last = {
+        let active_key = state.active_key.clone();
+        let (edited_turn, drop_turns, had_live_fc) = {
             let rt = state.active_rt_mut();
-            if let Some(pos) = rt.blocks.iter().rposition(|b| b.kind == 0 && b.body == text) {
-                let turn = rt.blocks[pos].turn_id;
-                if turn > 0 && rt.current_turn_id == turn && !rt.turns.active {
-                    rt.blocks.retain(|b| b.turn_id < turn);
-                    if let Some(fc) = rt.fast_chat.as_ref() {
-                        let mut hist = fc.export_history();
-                        drop_last_user_turns_from_history(&mut hist, 1);
-                        fc.set_history(hist);
-                    }
-                    true
-                } else {
-                    false
-                }
+            if rt.turns.active {
+                (false, 0usize, false)
             } else {
-                false
+                let pos_opt = match target_turn.filter(|&t| t > 0) {
+                    Some(tid) => rt.blocks.iter().rposition(|b| b.kind == 0 && b.turn_id == tid),
+                    None => rt.blocks.iter().rposition(|b| b.kind == 0 && b.body == text),
+                };
+                if let Some(pos) = pos_opt {
+                    let turn = rt.blocks[pos].turn_id;
+                    if turn > 0 {
+                        let drop_user_turns = rt
+                            .blocks
+                            .iter()
+                            .filter(|b| b.kind == 0 && b.turn_id >= turn)
+                            .count()
+                            .max(1);
+                        let dropped_ids: HashSet<String> = rt
+                            .blocks
+                            .iter()
+                            .filter(|b| b.turn_id >= turn)
+                            .map(|b| b.id.clone())
+                            .collect();
+                        rt.blocks.retain(|b| b.turn_id < turn);
+                        rt.block_feedback.retain(|id, _| !dropped_ids.contains(id));
+                        if rt.blocks.is_empty() {
+                            rt.artifacts.clear();
+                            rt.web_sources.clear();
+                            rt.active_artifact_id.clear();
+                        }
+                        rt.followups.clear();
+                        let live_fc = if let Some(fc) = rt.fast_chat.as_ref() {
+                            let mut hist = fc.export_history();
+                            drop_last_user_turns_from_history(&mut hist, drop_user_turns);
+                            fc.set_history(hist);
+                            true
+                        } else {
+                            false
+                        };
+                        (true, drop_user_turns, live_fc)
+                    } else {
+                        (false, 0, false)
+                    }
+                } else {
+                    (false, 0, false)
+                }
             }
         };
-        if edited_last {
+        if edited_turn {
+            if !had_live_fc && drop_turns > 0 {
+                if let Some(sess) = state.store.sessions.iter_mut().find(|s| s.id == active_key) {
+                    drop_last_user_turns_from_history(&mut sess.fast_chat_history, drop_turns);
+                }
+            }
             state.save_active_local_blocks();
             state.persist_sessions();
-            ui.set_status("Editing last prompt — modify and resend".into());
+            ui.set_status("Rewound to selected prompt — modify and resend".into());
             drop(state);
-            refresh(&ui, &app.borrow());
+            refresh(ui, &app.borrow());
             return;
         }
         drop(state);
         ui.set_status("Loaded message into composer to edit & resend".into());
+    };
+
+    let app_msg = app.clone();
+    let weak_msg = ui.as_weak();
+    let app_turn = app.clone();
+    let weak_turn = ui.as_weak();
+    ui.on_edit_user_message(move |body| {
+        let Some(ui) = weak_msg.upgrade() else { return };
+        rewind_for_edit(&app_msg, &ui, body.to_string(), None);
+    });
+    ui.on_edit_user_turn(move |body, turn_id| {
+        let Some(ui) = weak_turn.upgrade() else { return };
+        rewind_for_edit(&app_turn, &ui, body.to_string(), (turn_id > 0).then_some(turn_id));
     });
 }
 
@@ -2063,6 +2353,22 @@ pub fn wire_mentions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_pick_mention_file(move |rel| {
         let Some(ui) = weak.upgrade() else { return };
         let rel_str = rel.to_string();
+        let validated = {
+            let root = app.borrow().settings.workspace();
+            let Some(joined) = core::workspace::safe_join(&root, &rel_str) else {
+                show_notice(&ui, "Refusing to attach a path outside the workspace", true);
+                return;
+            };
+            let (Ok(canon_root), Ok(canon_file)) = (root.canonicalize(), joined.canonicalize()) else {
+                show_notice(&ui, "Selected file is not available in the workspace", true);
+                return;
+            };
+            if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+                show_notice(&ui, "Refusing to attach a path outside the workspace", true);
+                return;
+            }
+            canon_file
+        };
         let current = ui.get_composer().to_string();
         let cleaned = if let Some(at_pos) = current.rfind('@') {
             current[..at_pos].trim_end().to_string()
@@ -2073,10 +2379,43 @@ pub fn wire_mentions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         ui.set_mention_menu_open(false);
         {
             let mut state = app.borrow_mut();
-            let full = state.settings.workspace().join(&rel_str);
             let rt = state.active_rt_mut();
-            if !rt.attachments.contains(&full) {
-                rt.attachments.push(full);
+            if !rt.attachments.contains(&validated) {
+                rt.attachments.push(validated);
+            }
+        }
+        refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_attach_dropped_file(move |path| {
+        let Some(ui) = weak.upgrade() else { return };
+        let raw = path.as_str().trim();
+        if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+            show_notice(&ui, "Refusing to attach invalid dropped file path", true);
+            return;
+        }
+        if core::workspace::is_unc_path(raw) {
+            show_notice(&ui, "Refusing to attach a network/UNC file path", true);
+            return;
+        }
+        let candidate = PathBuf::from(raw);
+        let Ok(canon) = candidate.canonicalize() else {
+            show_notice(&ui, "Dropped file could not be opened", true);
+            return;
+        };
+        if !canon.is_file() {
+            show_notice(&ui, "Only regular files can be attached", true);
+            return;
+        }
+        {
+            let mut state = app.borrow_mut();
+            let rt = state.active_rt_mut();
+            if !rt.attachments.contains(&canon) {
+                rt.attachments.push(canon);
             }
         }
         refresh(&ui, &app.borrow());
@@ -2088,7 +2427,17 @@ pub fn wire_mentions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_pick_attachment(move || {
         let (tx, ws) = {
             let s = app.borrow();
-            (s.bg_tx.clone(), s.settings.workspace())
+            let dir = if s.code_chat_mode == 1
+                && core::settings::is_unassigned_workspace(&s.settings.workspace())
+            {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("Downloads"))
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| s.settings.workspace())
+            } else {
+                s.settings.workspace()
+            };
+            (s.bg_tx.clone(), dir)
         };
         std::thread::spawn(move || {
             if let Some(file) = core::workspace::pick_file(&ws) {
@@ -2104,11 +2453,56 @@ pub fn wire_mentions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_remove_attachment(move |path| {
         let Some(ui) = weak.upgrade() else { return };
         let target = PathBuf::from(path.to_string());
-        app.borrow_mut()
-            .active_rt_mut()
-            .attachments
-            .retain(|p| p != &target);
+        let removed_name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| target.display().to_string());
+        let close_preview = {
+            let mut state = app.borrow_mut();
+            let rt = state.active_rt_mut();
+            rt.attachments.retain(|p| p != &target);
+            rt.attachments.is_empty()
+                || ui.get_attachment_preview_title().as_str() == removed_name
+        };
+        if close_preview && ui.get_attachment_preview_open() {
+            ui.set_attachment_preview_open(false);
+            ui.set_attachment_preview_title(SharedString::default());
+            ui.set_attachment_preview_meta(SharedString::default());
+            ui.set_attachment_preview_body(SharedString::default());
+        }
         refresh(&ui, &app.borrow());
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_preview_attachment_copy(move |path| {
+        let Some(ui) = weak.upgrade() else { return };
+        let attachments = app.borrow().active_rt().attachments.clone();
+        match core::workspace::read_attachment_copy_preview(&attachments, path.as_str()) {
+            Ok((title, meta, body)) => {
+                ui.set_attachment_preview_title(title.into());
+                ui.set_attachment_preview_meta(meta.into());
+                ui.set_attachment_preview_body(body.into());
+                ui.set_attachment_preview_open(true);
+            }
+            Err(err) => {
+                ui.set_attachment_preview_open(false);
+                show_notice(&ui, &err, true);
+            }
+        }
+    });
+}
+
+{
+    let weak = ui.as_weak();
+    ui.on_close_attachment_preview(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_attachment_preview_open(false);
+        ui.set_attachment_preview_title(SharedString::default());
+        ui.set_attachment_preview_meta(SharedString::default());
+        ui.set_attachment_preview_body(SharedString::default());
     });
 }
 
@@ -2808,14 +3202,30 @@ pub fn wire_files(ui: &AppWindow, app: &Rc<RefCell<App>>) {
 }
 
 {
-    let app = app.clone();
     let weak = ui.as_weak();
     ui.on_open_external(move |url| {
         let Some(ui) = weak.upgrade() else { return };
+        let raw = url.as_str().trim();
+        let lower = raw.to_ascii_lowercase();
+        let res = if lower.starts_with("http://") || lower.starts_with("https://") {
+            core::workspace::open_external_target(raw)
+        } else {
+            Err("Refusing to open external target — only http:// and https:// URLs are allowed".to_string())
+        };
+        if let Err(err) = res {
+            show_notice(&ui, &err, true);
+        }
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_open_workspace_html(move |rel| {
+        let Some(ui) = weak.upgrade() else { return };
         let root = app.borrow().settings.workspace();
-        match core::workspace::open_workspace_preview_target(&root, url.as_str()) {
-            Ok(()) => {}
-            Err(err) => show_notice(&ui, &err, true),
+        if let Err(err) = core::workspace::open_workspace_html_preview(&root, rel.as_str()) {
+            show_notice(&ui, &err, true);
         }
     });
 }

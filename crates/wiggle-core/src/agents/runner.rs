@@ -96,6 +96,7 @@ impl AgentRunner {
                 content: resp.content.clone(),
                 tool_call_id: None,
                 tool_calls: resp.tool_calls.clone(),
+                image_urls: Vec::new(),
             });
 
             for tc in &resp.tool_calls {
@@ -128,6 +129,7 @@ impl AgentRunner {
                     content: tool_res.output,
                     tool_call_id: Some(tc.id.clone()),
                     tool_calls: Vec::new(),
+                    image_urls: Vec::new(),
                 });
             }
         }

@@ -454,9 +454,9 @@ function renderSettingsBody(s, sec) {
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
           <div class="settings-section-title">Tervixa Wiggle Desktop</div>
-          <div class="settings-section-description">Native WebView2 + Rust desktop client · Build v${esc(s.appVersion || '1.1.0')}</div>
+          <div class="settings-section-description">Native WebView2 + Rust desktop client · Build v${esc(s.appVersion || '1.2.0')}</div>
         </div>
-        <span class="tab-badge">v${esc(s.appVersion || '1.1.0')}</span>
+        <span class="tab-badge">v${esc(s.appVersion || '1.2.0')}</span>
       </div>
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
@@ -546,6 +546,34 @@ export function renderSettingsOverlay(s, settingsQuery = '') {
 }
 
 export function renderModals(s) {
+  if (s.attachmentPreviewOpen) {
+    const fileTitle = String(s.attachmentPreviewTitle || 'Attachment');
+    const meta = String(s.attachmentPreviewMeta || 'Attached copy — not the live file');
+    const body = String(s.attachmentPreviewBody || '');
+    return `<div class="modal-backdrop" data-action="close-attachment-preview">
+      <div class="modal modal-panel attachment-preview-modal" role="dialog" aria-modal="true" aria-label="Attached copy (not the live file)">
+        <div class="modal-head attachment-preview-head">
+          <div class="modal-heading" style="min-width:0">
+            <h3 class="modal-title" style="margin:0">Attached copy (not the live file)</h3>
+            <div class="attachment-preview-subtitle">${esc(fileTitle)}</div>
+          </div>
+          <button type="button" class="icon-button" data-action="close-attachment-preview" aria-label="Close preview">${icon('x')}</button>
+        </div>
+        <div class="attachment-preview-meta">${esc(meta)}</div>
+        <div class="modal-body attachment-preview-body">
+          ${body ? `<pre class="md-pre attachment-preview-pre"><code>${esc(body)}</code></pre>` : '<div class="explorer-empty">No text content available to preview.</div>'}
+        </div>
+        <div class="modal-foot attachment-preview-foot">
+          <span class="attachment-preview-note">Read-only snapshot</span>
+          <div class="modal-actions">
+            ${body ? `<button type="button" class="btn" style="margin:0" data-action="copy-text" data-text="${esc(body)}">${icon('copy')} Copy</button>` : ''}
+            <button type="button" class="btn primary" style="margin:0" data-action="close-attachment-preview">Close</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
   if (s.deleteConfirmOpen) {
     const isProject = (s.deleteConfirmKind || '') === 'project';
     return `<div class="modal-backdrop" data-action="close-delete-confirm">
@@ -659,7 +687,7 @@ export function renderModals(s) {
             <span>Toggle project sidebar</span><kbd class="wiggle-kbd">Ctrl + B</kbd>
             <span>Toggle workbench drawer</span><kbd class="wiggle-kbd">Ctrl + \\</kbd>
             <span>Command Palette</span><kbd class="wiggle-kbd">Ctrl + K</kbd>
-            <span>Mention workspace file</span><kbd class="wiggle-kbd">@file</kbd>
+            ${(s.codeChatMode ?? 0) === 1 ? '' : `<span>Mention workspace file</span><kbd class="wiggle-kbd">@file</kbd>`}
             <span>Run slash command</span><kbd class="wiggle-kbd">${(s.codeChatMode ?? 0) === 1 ? '/compact · /clear · /model' : '/compact · /review · /model'}</kbd>
           </div>
         </div>

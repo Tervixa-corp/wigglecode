@@ -775,26 +775,266 @@ pub fn write_repo_instructions(root: &Path, _filename: &str, content: &str) -> R
     std::fs::write(&full, content).map_err(|e| e.to_string())
 }
 
+/// Return true if `raw` starts with a non-http(s) URI scheme (`javascript:`, `file:`, `cmd:`, etc.).
+pub fn is_disallowed_external_scheme(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = trimmed[..idx].to_ascii_lowercase();
+        return !matches!(scheme.as_str(), "http" | "https");
+    }
+    if let Some(colon) = trimmed.find(':') {
+        let prefix = &trimmed[..colon];
+        let is_scheme = prefix.len() >= 2
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if is_scheme && !trimmed[..colon].contains('/') && !trimmed[..colon].contains('\\') {
+            let lower = prefix.to_ascii_lowercase();
+            return !matches!(lower.as_str(), "http" | "https");
+        }
+    }
+    false
+}
+
+/// Resolve a validated workspace HTML preview path (relative or absolute inside `root`).
+fn resolve_workspace_html_preview(root: &Path, trimmed: &str) -> Result<PathBuf, String> {
+    if is_unc_path(trimmed) {
+        return Err("Refusing to open network/UNC paths".into());
+    }
+    if is_disallowed_external_scheme(trimmed) {
+        return Err("Refusing to open non-http(s) external target".into());
+    }
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        safe_join(root, trimmed).ok_or_else(|| "Invalid preview path".to_string())?
+    };
+    let canon_root = root
+        .canonicalize()
+        .map_err(|_| "Workspace folder is unavailable".to_string())?;
+    let canon_candidate = candidate
+        .canonicalize()
+        .map_err(|_| "Only http:// and https:// URLs or workspace HTML previews can be opened".to_string())?;
+    if !canon_candidate.starts_with(&canon_root) {
+        return Err("Refusing to open a file outside the active workspace".into());
+    }
+    let ext = canon_candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "html" | "htm") || !canon_candidate.is_file() {
+        return Err("Only http:// and https:// URLs or workspace HTML files can be opened".into());
+    }
+    Ok(canon_candidate)
+}
+
+pub fn open_workspace_html_preview(root: &Path, target: &str) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Nothing to open".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Refusing to open a target with control characters".into());
+    }
+    let html_path = resolve_workspace_html_preview(root, trimmed)?;
+    shell_open(&html_path)
+}
+
+/// Return true if `raw` looks like a Windows UNC or network share path (`\\server\...` or `//server/...`).
+pub fn is_unc_path(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with(r"\\") || t.starts_with("//")
+}
+
+/// Sanitize an export filename stem and guard Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
+pub fn sanitize_export_filename(title: &str, ext: &str, fallback_stem: &str) -> String {
+    let raw_stem: String = title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let trimmed = raw_stem
+        .trim_matches(|c| c == '-' || c == '.')
+        .chars()
+        .take(48)
+        .collect::<String>();
+    let upper = trimmed.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    let stem = if trimmed.is_empty() || is_reserved {
+        fallback_stem
+    } else {
+        trimmed.as_str()
+    };
+    let clean_ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    format!("{stem}.{clean_ext}")
+}
+
+#[allow(dead_code)]
 pub fn open_workspace_preview_target(root: &Path, target: &str) -> Result<(), String> {
     let trimmed = target.trim();
-    if trimmed.contains("://") {
+    if trimmed.is_empty() {
+        return Err("Nothing to open".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Refusing to open a target with control characters".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
         return open_external_target(trimmed);
     }
-    if let Some(joined) = safe_join(root, trimmed) {
-        let ext = joined
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(ext.as_str(), "html" | "htm") && joined.is_file() {
-            return shell_open(&joined);
+    let html_path = resolve_workspace_html_preview(root, trimmed)?;
+    shell_open(&html_path)
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn detect_image_mime(path: &Path, sample: &[u8]) -> Option<&'static str> {
+    if sample.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if sample.starts_with(b"\xFF\xD8\xFF") {
+        return Some("image/jpeg");
+    }
+    if sample.starts_with(b"GIF87a") || sample.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if sample.len() >= 12 && &sample[0..4] == b"RIFF" && &sample[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+/// Strictly read-only preview of a currently attached copy (never allows arbitrary disk reads).
+///
+/// Returns `(title, meta, body)` capped at 64 KiB for text files, or clean type/size metadata
+/// for binary/image attachments.
+pub fn read_attachment_copy_preview(
+    allowed_attachments: &[PathBuf],
+    requested: &str,
+) -> Result<(String, String, String), String> {
+    const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+    let trimmed = requested.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Attachment is not available for preview".into());
+    }
+    // Match strictly against the active session's attachment list without probing arbitrary paths.
+    let matched = allowed_attachments
+        .iter()
+        .find(|p| p.display().to_string() == trimmed || p.as_os_str() == std::ffi::OsStr::new(trimmed))
+        .ok_or_else(|| "Refusing to preview a file that is not attached to this chat".to_string())?;
+
+    let title = matched
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| matched.display().to_string());
+    let file = std::fs::File::open(matched)
+        .map_err(|e| format!("Unable to read attached copy '{title}': {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Unable to inspect attached copy '{title}': {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("Attached copy '{title}' is not a regular file"));
+    }
+    let total_bytes = meta.len();
+    let size_label = format_byte_size(total_bytes);
+
+    let mut bytes = Vec::new();
+    file.take((MAX_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Unable to read attached copy '{title}': {e}"))?;
+    let truncated = total_bytes > MAX_PREVIEW_BYTES as u64 || bytes.len() > MAX_PREVIEW_BYTES;
+    if bytes.len() > MAX_PREVIEW_BYTES {
+        bytes.truncate(MAX_PREVIEW_BYTES);
+    }
+
+    if let Some(mime) = detect_image_mime(matched, &bytes) {
+        let meta_line = format!("Attached copy — not the live file · Image ({mime}) · {size_label}");
+        let body = format!(
+            "Image attachment ({mime}, {size_label}).\nBinary preview is disabled in the read-only copy viewer.\nAttached copy — not the live file."
+        );
+        return Ok((title, meta_line, body));
+    }
+
+    let has_nul = bytes.iter().take(1024).any(|&b| b == 0);
+    let text_opt = if has_nul {
+        None
+    } else {
+        match std::str::from_utf8(&bytes) {
+            Ok(s) => Some(s.to_string()),
+            Err(err) if truncated && err.error_len().is_none() => {
+                // Multi-byte UTF-8 sequence split at the 64 KiB boundary — keep valid prefix.
+                std::str::from_utf8(&bytes[..err.valid_up_to()])
+                    .ok()
+                    .map(|s| s.to_string())
+            }
+            Err(_) => None,
         }
-        if joined.exists() {
-            open_in_explorer(&joined);
-            return Ok(());
+    };
+
+    match text_opt {
+        Some(mut text) => {
+            let meta_line = if truncated {
+                text.push_str("\n\n… (preview truncated at 64 KiB)");
+                format!("Attached copy — not the live file · Text · {size_label} (showing first 64 KiB)")
+            } else {
+                format!("Attached copy — not the live file · Text · {size_label}")
+            };
+            Ok((title, meta_line, text))
+        }
+        None => {
+            let meta_line = format!("Attached copy — not the live file · Binary · {size_label}");
+            let body = format!(
+                "Binary or non-UTF-8 file ({size_label}).\nText preview is unavailable in the read-only copy viewer.\nAttached copy — not the live file."
+            );
+            Ok((title, meta_line, body))
         }
     }
-    open_external_target(trimmed)
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -930,12 +1170,11 @@ pub fn open_external_terminal(root: &Path) {
     }
 }
 
-/// Open an HTML preview or a localhost URL in the user's default browser.
+/// Open an `http://` or `https://` URL in the user's default browser.
 ///
-/// The target list is scraped from terminal and agent output, so it is
-/// untrusted input: `cmd /c start <target>` would have executed anything after
-/// an `&`. Only http(s) URLs and local `.html`/`.htm` files are accepted, and
-/// the request goes straight to the shell API with no command line to parse.
+/// Strictly refuses local paths, UNC network shares (prevents SMB/NetNTLMv2 leaks),
+/// and non-http(s) schemes (`javascript:`, `file:`, `cmd:`, `data:`, etc.).
+/// Requests go straight to `ShellExecuteW` with no command line to parse.
 pub fn open_external_target(target: &str) -> Result<(), String> {
     let target = target.trim();
     if target.is_empty() {
@@ -944,34 +1183,22 @@ pub fn open_external_target(target: &str) -> Result<(), String> {
     if target.chars().any(char::is_control) {
         return Err("Refusing to open a target with control characters".into());
     }
-
-    let path = match target.find("://") {
-        Some(index) => {
-            let scheme = target[..index].to_ascii_lowercase();
-            if !matches!(scheme.as_str(), "http" | "https") {
-                return Err(format!("Refusing to open a {scheme} link"));
-            }
-            if target[index + 3..].is_empty() || !target[index + 3..].contains('.') && !target[index + 3..].contains("localhost") {
-                return Err("That link does not point anywhere".into());
-            }
-            PathBuf::from(target)
-        }
-        None => {
-            let candidate = Path::new(target);
-            if !candidate.exists() {
-                return Err(format!("Cannot open {target}"));
-            }
-            let extension = candidate
-                .extension()
-                .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if !matches!(extension.as_str(), "html" | "htm") {
-                return Err("Only HTML files and web links can be opened here".into());
-            }
-            candidate.to_path_buf()
-        }
+    if is_unc_path(target) {
+        return Err("Refusing to open network/UNC paths".into());
+    }
+    let Some(index) = target.find("://") else {
+        return Err("Refusing to open external target — only http:// and https:// URLs are allowed".into());
     };
+    let scheme = target[..index].to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return Err(format!("Refusing to open a {scheme} link"));
+    }
+    let rest = &target[index + 3..];
+    if rest.is_empty() || (!rest.contains('.') && !rest.to_ascii_lowercase().contains("localhost")) {
+        return Err("That link does not point anywhere".into());
+    }
 
+    let path = PathBuf::from(target);
     shell_open(&path)
 }
 
@@ -1178,6 +1405,54 @@ pub fn pick_file(initial: &Path) -> Option<PathBuf> {
     }
 }
 
+fn sanitize_dialog_arg(raw: &str, strip_path_chars: bool) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if strip_path_chars
+                && matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn save_file(default_name: &str, title: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let safe_name = sanitize_dialog_arg(default_name, true);
+        let safe_title = sanitize_dialog_arg(title, false);
+        // Pass dialog strings via environment variables (zero string interpolation into PowerShell).
+        const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.SaveFileDialog; \
+            if ($null -ne $env:WIGGLE_SAVE_TITLE) { $d.Title = $env:WIGGLE_SAVE_TITLE }; \
+            if ($null -ne $env:WIGGLE_SAVE_NAME) { $d.FileName = $env:WIGGLE_SAVE_NAME }; \
+            $d.OverwritePrompt = $true; \
+            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", SCRIPT])
+            .env("WIGGLE_SAVE_TITLE", safe_title)
+            .env("WIGGLE_SAVE_NAME", safe_name)
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if line.is_empty() { None } else { Some(PathBuf::from(line)) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (default_name, title);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,5 +1509,108 @@ mod tests {
         let bytes = std::fs::read(&saved).expect("read pasted png");
         assert!(bytes.starts_with(b"\x89PNG"));
         let _ = std::fs::remove_file(saved);
+    }
+
+    #[test]
+    fn sanitize_dialog_arg_and_external_scheme_checks() {
+        assert_eq!(
+            sanitize_dialog_arg("report';\r\nWrite-Host pwned\0.md", true),
+            "report';Write-Host pwned.md"
+        );
+        assert_eq!(
+            sanitize_dialog_arg("a/b\\c:*?\"<>|.html", true),
+            "a-b-c-------.html"
+        );
+        assert_eq!(sanitize_dialog_arg("Save\nTitle\tNow", false), "SaveTitleNow");
+
+        assert!(is_disallowed_external_scheme("javascript:alert(1)"));
+        assert!(is_disallowed_external_scheme("file:///C:/Windows/win.ini"));
+        assert!(is_disallowed_external_scheme("cmd:/c calc"));
+        assert!(is_disallowed_external_scheme("vbscript:msgbox(1)"));
+        assert!(is_disallowed_external_scheme("data:text/html,<script>alert(1)</script>"));
+        assert!(is_disallowed_external_scheme("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_disallowed_external_scheme("https://example.com/path"));
+        assert!(!is_disallowed_external_scheme("http://localhost:3000"));
+        assert!(!is_disallowed_external_scheme("preview/index.html"));
+    }
+
+    #[test]
+    fn read_attachment_copy_preview_enforces_allowlist_cap_and_binary_metadata() {
+        let dir = std::env::temp_dir().join(format!("wiggle-att-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let txt = dir.join("notes.txt");
+        let big = "a".repeat(64 * 1024 + 512);
+        std::fs::write(&txt, &big).expect("write txt");
+
+        let img = dir.join("snap.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").expect("write png");
+
+        let unattached = dir.join("secret.txt");
+        std::fs::write(&unattached, "secret").expect("write secret");
+
+        let allowed = vec![txt.clone(), img.clone()];
+
+        // Arbitrary disk read must be rejected strictly.
+        assert!(read_attachment_copy_preview(&allowed, &unattached.display().to_string()).is_err());
+        assert!(read_attachment_copy_preview(&allowed, "../secret.txt").is_err());
+
+        // Text file is capped at 64 KiB and marks non-live copy metadata.
+        let (t, meta, body) =
+            read_attachment_copy_preview(&allowed, &txt.display().to_string()).expect("txt ok");
+        assert_eq!(t, "notes.txt");
+        assert!(meta.contains("Attached copy — not the live file"));
+        assert!(meta.contains("64 KiB"));
+        assert!(body.contains("truncated at 64 KiB"));
+
+        // Image file returns clean type/size metadata without raw binary dump.
+        let (it, imeta, ibody) =
+            read_attachment_copy_preview(&allowed, &img.display().to_string()).expect("img ok");
+        assert_eq!(it, "snap.png");
+        assert!(imeta.contains("Attached copy — not the live file"));
+        assert!(imeta.contains("image/png"));
+        assert!(ibody.contains("Binary preview is disabled"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_workspace_html_preview_blocks_traversal_and_non_html() {
+        let dir = std::env::temp_dir().join(format!("wiggle-preview-test-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("wiggle-outside-{}.html", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("index.html"), "<h1>ok</h1>").expect("html");
+        std::fs::write(dir.join("script.bat"), "@echo off").expect("bat");
+        std::fs::write(&outside, "<h1>no</h1>").expect("outside");
+
+        assert!(resolve_workspace_html_preview(&dir, "index.html").is_ok());
+        assert!(resolve_workspace_html_preview(&dir, "script.bat").is_err());
+        assert!(resolve_workspace_html_preview(&dir, "javascript:alert(1)").is_err());
+        assert!(resolve_workspace_html_preview(&dir, "file:///C:/evil.html").is_err());
+        assert!(resolve_workspace_html_preview(&dir, r"\\attacker\share\x.html").is_err());
+        assert!(resolve_workspace_html_preview(&dir, "//attacker/share/x.html").is_err());
+        assert!(resolve_workspace_html_preview(&dir, &outside.display().to_string()).is_err());
+        assert!(resolve_workspace_html_preview(&dir, "../evil.html").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn sanitize_export_filename_and_unc_and_external_strict_http() {
+        assert_eq!(sanitize_export_filename("CON", "md", "wiggle-chat"), "wiggle-chat.md");
+        assert_eq!(sanitize_export_filename("nul", "html", "artifact"), "artifact.html");
+        assert_eq!(sanitize_export_filename("COM1", "csv", "artifact"), "artifact.csv");
+        assert_eq!(sanitize_export_filename("My Report!", "md", "wiggle-chat"), "My-Report.md");
+        assert!(is_unc_path(r"\\attacker\share\file.html"));
+        assert!(is_unc_path("//attacker/share/file.html"));
+        assert!(!is_unc_path(r"C:\work\index.html"));
+        assert!(open_external_target(r"\\attacker\share\x.html").is_err());
+        assert!(open_external_target(r"C:\work\index.html").is_err());
+        assert!(open_external_target("javascript:alert(1)").is_err());
+        assert!(open_external_target("file:///C:/Windows/win.ini").is_err());
+        assert!(open_external_target("cmd:/c calc").is_err());
     }
 }

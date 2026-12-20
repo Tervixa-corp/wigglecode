@@ -9,7 +9,11 @@ export function esc(s) {
     .replace(/'/g, '&#39;');
 }
 
-function renderInlineFallback(text) {
+export function isSafeExternalUrl(url) {
+  return /^https?:\/\//i.test(String(url ?? '').trim());
+}
+
+function renderInlineFormatted(text) {
   const s = String(text ?? '');
   let out = '';
   let i = 0;
@@ -30,15 +34,41 @@ function renderInlineFallback(text) {
         continue;
       }
     }
+    if (s[i] === '_' && s[i + 1] === '_') {
+      const end = s.indexOf('__', i + 2);
+      if (end > i + 2) {
+        out += `<strong>${esc(s.slice(i + 2, end))}</strong>`;
+        i = end + 2;
+        continue;
+      }
+    }
+    if (s[i] === '*' && s[i + 1] !== '*' && s[i + 1] !== ' ' && s[i + 1] !== undefined) {
+      const end = s.indexOf('*', i + 1);
+      if (end > i + 1 && s[end - 1] !== ' ') {
+        out += `<em>${esc(s.slice(i + 1, end))}</em>`;
+        i = end + 1;
+        continue;
+      }
+    }
     if (s[i] === '[') {
       const close = s.indexOf(']', i + 1);
       if (close > i + 1 && s[close + 1] === '(') {
-        const parenEnd = s.indexOf(')', close + 2);
-        if (parenEnd > close + 2) {
+        let depth = 1;
+        let p = close + 2;
+        while (p < s.length && depth > 0) {
+          if (s[p] === '(') depth += 1;
+          else if (s[p] === ')') depth -= 1;
+          if (depth > 0) p += 1;
+        }
+        if (depth === 0 && p > close + 2) {
           const label = s.slice(i + 1, close);
-          const url = s.slice(close + 2, parenEnd);
-          out += `<a href="#" data-ext-url="${esc(url)}">${esc(label)}</a>`;
-          i = parenEnd + 1;
+          const url = s.slice(close + 2, p).trim();
+          if (isSafeExternalUrl(url)) {
+            out += `<a href="#" data-ext-url="${esc(url)}">${esc(label)}</a>`;
+          } else {
+            out += esc(label);
+          }
+          i = p + 1;
           continue;
         }
       }
@@ -49,6 +79,10 @@ function renderInlineFallback(text) {
   return out;
 }
 
+function renderInlineFallback(text) {
+  return renderInlineFormatted(text);
+}
+
 function renderInlineSpans(item) {
   if (Array.isArray(item.inlineSpans) && item.inlineSpans.length > 0) {
     return item.inlineSpans
@@ -56,13 +90,212 @@ function renderInlineSpans(item) {
         if (sp.kind === 1) return `<strong>${esc(sp.text)}</strong>`;
         if (sp.kind === 2) return `<code class="md-inline">${esc(sp.text)}</code>`;
         if (sp.kind === 3) {
-          return `<a href="#" data-ext-url="${esc(sp.url || sp.text)}">${esc(sp.text)}</a>`;
+          const targetUrl = String(sp.url || sp.text || '').trim();
+          if (isSafeExternalUrl(targetUrl)) {
+            return `<a href="#" data-ext-url="${esc(targetUrl)}">${esc(sp.text)}</a>`;
+          }
+          return esc(sp.text);
         }
         return esc(sp.text);
       })
       .join('');
   }
   return renderInlineFallback(item.body);
+}
+
+function hashInlineKey(str) {
+  let h = 5381;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i += 1) {
+    h = ((h << 5) + h) ^ s.charCodeAt(i);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function detectInlineArtifactKind(codeLang) {
+  const lang = String(codeLang || '').trim().toLowerCase();
+  if (lang === 'html' || lang === 'htm') return 'html';
+  if (lang === 'svg') return 'svg';
+  if (lang === 'mermaid' || lang === 'mmd') return 'mermaid';
+  if (lang === 'csv') return 'csv';
+  return '';
+}
+
+function buildInlineArtifactMeta(codeLang, codeBody) {
+  const kind = detectInlineArtifactKind(codeLang);
+  if (!kind) return null;
+  const body = String(codeBody || '');
+  const lines = body.split(/\r?\n/);
+  const lineCount = lines.length;
+  let title = 'Snippet';
+  if (kind === 'html') {
+    const m = body.match(/<title[^>]*>([^<]+)<\/title>/i);
+    title = m && m[1].trim() ? m[1].trim().slice(0, 56) : 'HTML preview';
+  } else if (kind === 'svg') {
+    const m = body.match(/<title[^>]*>([^<]+)<\/title>/i);
+    title = m && m[1].trim() ? m[1].trim().slice(0, 56) : 'SVG graphic';
+  } else if (kind === 'mermaid') {
+    const first = (lines.find((l) => l.trim() && !l.trim().startsWith('%%')) || '').trim().toLowerCase();
+    if (/^sequencediagram\b/.test(first)) title = 'Sequence diagram';
+    else if (/^(flowchart|graph)\b/.test(first)) title = 'Flowchart diagram';
+    else title = 'Mermaid diagram';
+  } else if (kind === 'csv') {
+    const nonEmpty = lines.filter((l) => l.trim().length > 0).length;
+    title = nonEmpty > 1 ? `CSV table (${nonEmpty - 1} rows)` : 'CSV table';
+  }
+  const id = `inline-${kind}-${hashInlineKey(`${kind}:${body}`)}`;
+  return { id, kind, title, lineCount };
+}
+
+function artifactIconForKind(kind) {
+  if (kind === 'html' || kind === 'svg') return 'code';
+  if (kind === 'mermaid') return 'gitFork';
+  if (kind === 'csv') return 'barChart';
+  return 'fileText';
+}
+
+export function renderMarkdownDocument(rawMarkdown) {
+  const lines = String(rawMarkdown ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+
+  const isTableSep = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line || '');
+  const splitTableCells = (line) => {
+    let s = String(line || '').trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    return s.split('|').map((c) => c.trim());
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code blocks
+    const fence = trimmed.match(/^```([\w.+-]*)/);
+    if (fence) {
+      const lang = fence[1] || '';
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const codeBody = codeLines.join('\n');
+      out.push(`<div class="md-code">
+        <div class="md-code-head">
+          <span class="md-code-lang">${esc(lang || 'text')}</span>
+          <button type="button" class="md-copy" data-action="copy-text" data-text="${esc(codeBody)}">Copy</button>
+        </div>
+        <pre class="md-pre"><code>${esc(codeBody)}</code></pre>
+      </div>`);
+      continue;
+    }
+
+    // Headings (# .. ######)
+    const heading = trimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      const lvl = Math.min(4, Math.max(1, heading[1].length));
+      out.push(`<h${lvl}>${renderInlineFormatted(heading[2].trim())}</h${lvl}>`);
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      out.push('<hr />');
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith('>')) {
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i += 1;
+      }
+      out.push(`<blockquote>${quoteLines.map((ql) => renderInlineFormatted(ql)).join('<br />')}</blockquote>`);
+      continue;
+    }
+
+    // GFM tables
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headCells = splitTableCells(line);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        bodyRows.push(splitTableCells(lines[i]));
+        i += 1;
+      }
+      out.push(`<div class="md-table-wrap"><table>
+        <thead><tr>${headCells.map((c) => `<th>${renderInlineFormatted(c)}</th>`).join('')}</tr></thead>
+        ${bodyRows.length ? `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineFormatted(c)}</td>`).join('')}</tr>`).join('')}</tbody>` : ''}
+      </table></div>`);
+      continue;
+    }
+
+    // Unordered list
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const m = lines[i].match(/^(\s*)[-*+]\s+(.*)$/);
+        const indent = Math.min(3, Math.floor((m ? m[1].length : 0) / 2));
+        items.push(`<li${indent > 0 ? ` style="margin-left:${indent * 16}px"` : ''}>${renderInlineFormatted(m ? m[2] : lines[i])}</li>`);
+        i += 1;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const m = lines[i].match(/^(\s*)\d+\.\s+(.*)$/);
+        const indent = Math.min(3, Math.floor((m ? m[1].length : 0) / 2));
+        items.push(`<li${indent > 0 ? ` style="margin-left:${indent * 16}px"` : ''}>${renderInlineFormatted(m ? m[2] : lines[i])}</li>`);
+        i += 1;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+
+    // Paragraph (stop before block starters)
+    const paraLines = [];
+    while (i < lines.length) {
+      const cur = lines[i];
+      const curTrim = cur.trim();
+      if (
+        !curTrim ||
+        /^```/.test(curTrim) ||
+        /^#{1,6}\s+/.test(curTrim) ||
+        /^(-{3,}|\*{3,}|_{3,})$/.test(curTrim) ||
+        curTrim.startsWith('>') ||
+        /^\s*[-*+]\s+/.test(cur) ||
+        /^\s*\d+\.\s+/.test(cur) ||
+        (curTrim.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
+      ) {
+        break;
+      }
+      paraLines.push(curTrim);
+      i += 1;
+    }
+    if (paraLines.length) {
+      out.push(`<p>${paraLines.map((pl) => renderInlineFormatted(pl)).join('<br />')}</p>`);
+    } else {
+      out.push(`<p>${renderInlineFormatted(trimmed)}</p>`);
+      i += 1;
+    }
+  }
+
+  return out.join('');
 }
 
 export function renderDiffRows(diffLines, filePath = '', diffComments = [], activeCommentTarget = '', activeCommentDraft = '', splitView = false) {
@@ -344,12 +577,29 @@ function renderActivityRow(item, diffState = {}) {
   </div>`;
 }
 
-function renderProseSegment(item) {
+function renderProseSegment(item, ctx = {}) {
   if (item.isHeading) {
     const lvl = Math.min(4, Math.max(1, item.headingLevel || 2));
     return `<h${lvl}>${renderInlineSpans(item)}</h${lvl}>`;
   }
   if (item.codeBody) {
+    if (ctx?.isChatMode) {
+      const meta = buildInlineArtifactMeta(item.codeLang, item.codeBody);
+      if (meta) {
+        const lineLabel = `${meta.lineCount} ${meta.lineCount === 1 ? 'line' : 'lines'}`;
+        return `<div class="artifact-inline-card is-inline-fence" role="button" tabindex="0" data-action="open-inline-artifact" data-id="${esc(meta.id)}" data-kind="${esc(meta.kind)}" data-title="${esc(meta.title)}" data-content="${esc(item.codeBody)}">
+          <span class="artifact-inline-ico">${icon(artifactIconForKind(meta.kind))}</span>
+          <div class="artifact-inline-meta">
+            <div class="artifact-inline-title">${esc(meta.title)}</div>
+            <div class="artifact-inline-sub">${esc(meta.kind.toUpperCase())} · ${esc(lineLabel)} · inline preview</div>
+          </div>
+          <div class="artifact-inline-actions">
+            <button type="button" class="btn artifact-inline-btn" data-action="open-inline-artifact" data-id="${esc(meta.id)}" data-kind="${esc(meta.kind)}" data-title="${esc(meta.title)}" data-content="${esc(item.codeBody)}">Preview beside chat</button>
+            <button type="button" class="md-copy artifact-inline-copy" data-action="copy-text" data-text="${esc(item.codeBody)}">Copy</button>
+          </div>
+        </div>`;
+      }
+    }
     return `<div class="md-code">
       <div class="md-code-head">
         <span class="md-code-lang">${esc(item.codeLang || 'text')}</span>
@@ -399,6 +649,18 @@ function actCategory(a) {
   const sub = String(a.subtitle || '').toLowerCase();
   if (sub === 'compact' || title.startsWith('agent ·') || title === 'subagent') {
     return 'other';
+  }
+  if (/artifact|create_artifact/.test(title)) {
+    return 'artifact';
+  }
+  if (/follow-?ups|suggest_followups/.test(title)) {
+    return 'followups';
+  }
+  if (/web_?search|web\s+search/.test(title)) {
+    return 'websearch';
+  }
+  if (/web_?fetch|web\s+fetch/.test(title)) {
+    return 'webfetch';
   }
   if (/\b(read|search|grep|glob|find|list|fetch|explor|analyz|inspect|view)\b/.test(title)) {
     return 'read';
@@ -513,17 +775,20 @@ export function renderFollowUpChips(followups, isChatMode = false, hadErrors = f
 }
 
 function formatAntigravityBatchLabel(expandedBatch) {
-  const counts = { read: 0, cmd: 0, edit: 0, thought: 0, other: 0 };
+  const counts = { read: 0, cmd: 0, edit: 0, thought: 0, websearch: 0, webfetch: 0, artifact: 0, followups: 0, other: 0 };
   const order = [];
   for (const a of expandedBatch) {
     const c = actCategory(a);
     counts[c] = (counts[c] || 0) + 1;
-    if ((c === 'read' || c === 'cmd' || c === 'edit') && !order.includes(c)) {
+    if (['read', 'cmd', 'edit', 'websearch', 'webfetch', 'artifact'].includes(c) && !order.includes(c)) {
       order.push(c);
     }
   }
   const anyRun = expandedBatch.some((x) => x.running);
   const phrases = order.map((c) => {
+    if (c === 'websearch') return anyRun ? 'searching the web' : 'searched the web';
+    if (c === 'webfetch') return anyRun ? 'fetching web page' : 'fetched web page';
+    if (c === 'artifact') return anyRun ? 'creating artifact' : 'created artifact';
     if (c === 'read') {
       const v = anyRun ? 'exploring' : 'explored';
       return counts.read > 1 ? `${v} files` : `${v} file`;
@@ -536,6 +801,7 @@ function formatAntigravityBatchLabel(expandedBatch) {
     return counts.edit > 1 ? `${v} files` : `${v} file`;
   });
   if (!phrases.length) {
+    if (counts.followups > 0 && counts.thought === 0) return 'Prepared follow-ups';
     return counts.thought > 0 ? 'Thinking' : `${anyRun ? 'Running' : 'Completed'} steps`;
   }
   const joined = phrases.join(', ');
@@ -560,7 +826,33 @@ function renderSubgroup(rawBatch, turnId, idx, diffState) {
   </details>`;
 }
 
+function getCalmChatStatusLabel(nonProseActs, finalReplySegs) {
+  const active = [...nonProseActs].reverse().find((a) => a.running);
+  if (active) {
+    const cat = actCategory(active);
+    const title = String(active.title || '').toLowerCase();
+    if (cat === 'websearch' || (title.includes('web') && (title.includes('search') || title.includes('query')))) {
+      return 'Searching the web…';
+    }
+    if (cat === 'webfetch' || title.includes('fetch')) {
+      return 'Fetching web page…';
+    }
+    if (cat === 'artifact' || title.includes('artifact')) {
+      return 'Drafting artifact…';
+    }
+    if (cat === 'thought') {
+      return 'Thinking…';
+    }
+    return 'Thinking…';
+  }
+  if (Array.isArray(finalReplySegs) && finalReplySegs.length > 0) {
+    return 'Writing response…';
+  }
+  return 'Thinking…';
+}
+
 function renderProgressTimeline(timeline, turnId, diffState) {
+  const proseCtx = { isChatMode: Boolean(diffState?.isChatMode) };
   const out = [];
   let k = 0;
   while (k < timeline.length) {
@@ -574,7 +866,7 @@ function renderProgressTimeline(timeline, turnId, diffState) {
         k += 1;
       }
       if (proseGroup.length) {
-        out.push(`<div class="act-inter-prose">${proseGroup.map(renderProseSegment).join('')}</div>`);
+        out.push(`<div class="act-inter-prose">${proseGroup.map((seg) => renderProseSegment(seg, proseCtx)).join('')}</div>`);
       }
       continue;
     }
@@ -598,20 +890,141 @@ function renderProgressTimeline(timeline, turnId, diffState) {
   return out.join('');
 }
 
+function backtickFenceFor(body) {
+  const matches = String(body || '').match(/`+/g) || [];
+  let maxRun = 0;
+  for (const m of matches) {
+    if (m.length > maxRun) maxRun = m.length;
+  }
+  return '`'.repeat(Math.max(3, maxRun + 1));
+}
+
+function reconstructRawMarkdown(nonEmptySegs) {
+  return nonEmptySegs
+    .map((s) => {
+      if (s.codeBody) {
+        const fence = backtickFenceFor(s.codeBody);
+        return `${fence}${s.codeLang || ''}\n${s.codeBody}\n${fence}`;
+      }
+      if (Array.isArray(s.tableRows) && s.tableRows.length > 0) {
+        return s.tableRows
+          .map((r) => `| ${(r.cells || []).join(' | ')} |`)
+          .join('\n');
+      }
+      if (s.isHeading) {
+        const hashes = '#'.repeat(Math.min(4, Math.max(1, s.headingLevel || 2)));
+        return `${hashes} ${s.body || ''}`.trim();
+      }
+      if (s.leadCode) {
+        return `- \`${s.leadCode}\` ${s.body || ''}`.trim();
+      }
+      return s.body || '';
+    })
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export function buildConversationMarkdown(items, title = 'Chat', artifacts = []) {
+  const allItems = (Array.isArray(items) ? items : []).filter((it) => !isCompactionItem(it));
+  let out = `# ${String(title || 'Chat').trim() || 'Chat'}\n\n`;
+  let i = 0;
+  while (i < allItems.length) {
+    const it = allItems[i];
+    if (it.kind === 0) {
+      const userBody = String(it.body || '').trim();
+      if (userBody) {
+        out += `## You\n\n${userBody}\n\n`;
+      }
+      i += 1;
+      continue;
+    }
+    if (it.kind === 3) {
+      const segs = [it];
+      let j = i + 1;
+      while (j < allItems.length && allItems[j].kind === 3 && (allItems[j].turnId || 0) === (it.turnId || 0)) {
+        segs.push(allItems[j]);
+        j += 1;
+      }
+      const md = reconstructRawMarkdown(segs.filter(isNonEmptyProseSeg)).trim();
+      if (md) {
+        out += `## Wiggle\n\n${md}\n\n`;
+      }
+      i = j;
+      continue;
+    }
+    i += 1;
+  }
+  const artList = Array.isArray(artifacts) ? artifacts : [];
+  if (artList.length > 0) {
+    out += '---\n\n## Artifacts\n\n';
+    for (const a of artList) {
+      const kind = String(a?.kind || 'markdown').toLowerCase();
+      const artTitle = String(a?.title || 'Artifact').trim() || 'Artifact';
+      const content = String(a?.content || '');
+      const fence = backtickFenceFor(content);
+      out += `### ${artTitle} (${kind})\n\n${fence}${kind}\n${content}\n${fence}\n\n`;
+    }
+  }
+  return out.trimEnd() + '\n';
+}
+
+function renderSourcesStrip(sources) {
+  const list = (Array.isArray(sources) ? sources : []).filter((src) => isSafeExternalUrl(src?.url));
+  if (!list.length) return '';
+  return `<div class="chat-sources-row">${list.slice(0, 6).map((src) => {
+    const rawUrl = String(src.url || '').trim();
+    let host = rawUrl;
+    try { host = new URL(rawUrl).hostname.replace(/^www\./, ''); } catch {}
+    const title = String(src.title || host);
+    return `<button type="button" class="chat-source-pill" data-action="open-source-url" data-url="${esc(rawUrl)}" title="${esc(rawUrl)}">${icon('globe')}<span>${esc(host)} · ${esc(title)}</span></button>`;
+  }).join('')}</div>`;
+}
+
+function renderArtifactCardsHtml(artifacts) {
+  const list = Array.isArray(artifacts) ? artifacts : [];
+  if (!list.length) return '';
+  return list.map((a) => {
+    const kind = String(a.kind || 'markdown').toLowerCase();
+    const content = String(a.content || '');
+    return `<div class="artifact-inline-card" role="button" tabindex="0" data-action="open-artifact" data-id="${esc(a.id)}">
+    <span class="artifact-inline-ico">${icon(artifactIconForKind(kind))}</span>
+    <div class="artifact-inline-meta">
+      <div class="artifact-inline-title">${esc(a.title || 'Artifact')}</div>
+      <div class="artifact-inline-sub">${esc(kind.toUpperCase())} snapshot · open beside chat</div>
+    </div>
+    <div class="artifact-inline-actions">
+      <button type="button" class="btn artifact-inline-btn" data-action="open-artifact" data-id="${esc(a.id)}">Preview beside chat</button>
+      ${content ? `<button type="button" class="md-copy artifact-inline-copy" data-action="copy-text" data-text="${esc(content)}">Copy</button>` : ''}
+    </div>
+  </div>`;
+  }).join('');
+}
+
 function renderAssistantArticle(segs, diffState = {}) {
   const nonEmptySegs = segs.filter(isNonEmptyProseSeg);
   if (!nonEmptySegs.length) return '';
   const isChatMode = Boolean(diffState?.isChatMode);
-  const fullText = nonEmptySegs.map((s) => s.codeBody || s.body).filter(Boolean).join('\n\n');
+  const fullText = reconstructRawMarkdown(nonEmptySegs);
   const lastSeg = nonEmptySegs[nonEmptySegs.length - 1];
   const fb = lastSeg.feedback || 0;
   const turnId = nonEmptySegs[0].turnId || 0;
+  const isLastTurn = turnId > 0 && turnId === Number(diffState?.lastTurnId || 0);
+  const showSendPlan = isChatMode && (
+    nonEmptySegs.some((s) => Boolean(s.codeBody || s.isHeading || (Array.isArray(s.tableRows) && s.tableRows.length))) ||
+    fullText.length >= 160 ||
+    /\n\s*(?:\d+\.|[-*])\s+/.test(fullText)
+  );
+  const sourcesHtml = isChatMode && isLastTurn ? renderSourcesStrip(diffState?.chatSources) : '';
+  const artifactsHtml = isChatMode && isLastTurn ? renderArtifactCardsHtml(diffState?.chatArtifacts) : '';
   return `<article class="msg assistant" role="article" tabindex="0"${isChatMode ? ' data-chat-mode="1"' : ''}>
-    <div class="prose">${nonEmptySegs.map(renderProseSegment).join('')}</div>
+    <div class="prose">${nonEmptySegs.map((seg) => renderProseSegment(seg, { isChatMode })).join('')}</div>
+    ${artifactsHtml}
+    ${sourcesHtml}
     <div class="msg-footer">
       <div class="msg-actions msg-feedback-pill">
         <button type="button" class="msg-copy" title="Copy response" data-action="copy-text" data-text="${esc(fullText)}">${icon('copy')}</button>
-        ${isChatMode ? `<button type="button" class="msg-copy chat-to-code-btn" title="Send this plan to a Code mode chat" data-action="send-plan-to-code" data-text="${esc(fullText)}">${icon('code')}<span>Send this plan to a code chat</span></button>` : ''}
+        ${isLastTurn && !diffState?.isBusy ? `<button type="button" class="msg-copy chat-regen-btn" title="Regenerate response" data-action="regenerate-reply">${icon('refreshCw')}</button>` : ''}
+        ${showSendPlan ? `<button type="button" class="msg-copy chat-to-code-btn" title="Send this plan to a new Code mode chat" data-action="send-plan-to-code" data-text="${esc(fullText)}">${icon('code')}<span>Send this plan to a code chat</span></button>` : ''}
         <button type="button" class="msg-feedback${fb === 1 ? ' active' : ''}" title="Helpful" data-action="thumbs" data-id="${esc(lastSeg.id)}" data-vote="1">${icon('thumbsUp')}</button>
         <button type="button" class="msg-feedback${fb === -1 ? ' active' : ''}" title="Needs work" data-action="thumbs" data-id="${esc(lastSeg.id)}" data-vote="-1">${icon('thumbsDown')}</button>
         ${turnId > 0 ? `<button type="button" class="msg-copy msg-fork" title="Fork session from here" data-action="fork-turn" data-turn="${turnId}">${icon('gitFork')}</button>` : ''}
@@ -666,13 +1079,18 @@ function renderTurnGroup(turnItems, diffState, html) {
   const elapsedShort = showLiveElapsed ? extractElapsedShort(diffState) : '';
   const liveElapsedHtml = elapsedShort ? `<span class="acts-live-elapsed">${esc(elapsedShort)}</span>` : '';
 
+  const isChatMode = Boolean(diffState?.isChatMode);
+  const calmStatusLabel = isChatMode && isTurnRunning ? getCalmChatStatusLabel(nonProseActs, finalReplySegs) : '';
+
   if (showActsBlock) {
     const timelineHtml = open && hasProgress ? renderProgressTimeline(progressTimeline, turnId, diffState) : '';
     const showHeadRow = !isTurnRunning || !hasWorkOrReply;
     let headRowHtml = '';
     if (showHeadRow) {
       const headInner = isTurnRunning
-        ? `${ccStarburstSvg()}<span class="acts-label cc-live-action cc-shimmer-word ai-whimsy-word" data-text="Pondering…">Pondering…</span>`
+        ? (isChatMode
+            ? `<span class="chat-thinking-dot" aria-hidden="true"></span><span class="acts-label chat-thinking-label" data-cc-static="1">${esc(calmStatusLabel)}</span>`
+            : `${ccStarburstSvg()}<span class="acts-label cc-live-action cc-shimmer-word ai-whimsy-word" data-text="Pondering…">Pondering…</span>`)
         : `<span class="acts-label">${esc(renderFinishedTitle(kind1Item, nonProseActs))}</span>${
             hasProgress ? `<span class="acts-caret${open ? ' open' : ''}">${icon('chevronRight')}</span>` : ''
           }`;
@@ -694,7 +1112,11 @@ function renderTurnGroup(turnItems, diffState, html) {
   }
 
   if (isTurnRunning && hasWorkOrReply) {
-    html.push(`<div class="acts-live-foot">${ccStarburstSvg()}<span class="cc-shimmer-word ai-whimsy-word" data-text="Cogitating…">Cogitating…</span>${liveElapsedHtml}</div>`);
+    if (isChatMode) {
+      html.push(`<div class="acts-live-foot chat-thinking-foot"><span class="chat-thinking-dot" aria-hidden="true"></span><span class="chat-thinking-label" data-cc-static="1">${esc(calmStatusLabel)}</span>${liveElapsedHtml}</div>`);
+    } else {
+      html.push(`<div class="acts-live-foot">${ccStarburstSvg()}<span class="cc-shimmer-word ai-whimsy-word" data-text="Cogitating…">Cogitating…</span>${liveElapsedHtml}</div>`);
+    }
   }
 
   if (!isTurnRunning && !diffState?.isChatMode) {
@@ -738,6 +1160,8 @@ function isCompactionItem(item) {
 export function renderTranscriptBlocks(items, diffState = {}) {
   const allItems = (Array.isArray(items) ? items : []).filter((it) => !isCompactionItem(it));
   if (!allItems.length) return [];
+  const lastTurnId = allItems.reduce((mx, it) => Math.max(mx, Number(it?.turnId) || 0), 0);
+  diffState = { ...diffState, lastTurnId };
 
   let lastRunningIdx = -1;
   for (let k = allItems.length - 1; k >= 0; k -= 1) {
@@ -758,7 +1182,7 @@ export function renderTranscriptBlocks(items, diffState = {}) {
         <div class="msg-footer">
           <div class="msg-actions">
             <button type="button" class="msg-copy" title="Copy prompt" data-action="copy-text" data-text="${esc(it.body)}">${icon('copy')}</button>
-            <button type="button" class="msg-copy" title="Edit in composer" data-action="edit-user" data-text="${esc(it.body)}">${icon('pencil')}</button>
+            <button type="button" class="msg-copy" title="Edit in composer" data-action="edit-user" data-text="${esc(it.body)}" data-turn="${it.turnId || 0}">${icon('pencil')}</button>
             ${it.turnId > 0 && !diffState?.isChatMode ? `<button type="button" class="msg-copy msg-revert" title="Revert files to before this turn" data-action="revert-turn" data-turn="${it.turnId}">${icon('rotateCcw')}</button>` : ''}
           </div>
         </div>

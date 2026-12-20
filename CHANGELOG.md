@@ -2,6 +2,57 @@
 
 All notable changes to **Wiggle** (by Tervixa Corporation) are documented in this file.
 
+## [1.2.0] - 2026-12-20
+
+Full comparison vs. `v1.1.0` (`77170ab`): **25 modified files** (`+6,478 / -872` lines before doc/version updates) spanning 14 commits (`9b6764e..db97820`) plus the complete standalone Chat Mode overhaul and security hardening pass.
+
+### Standalone Chat Mode (True Separation from Code Mode)
+- **Projectless Chats & Separated Navigation (`main.rs`, `ui_model.rs`, `app.js`, `overlays.js`, `studio.css`)**:
+  - Exempted Chat mode from the `New project` modal in both Rust and JS so first messages work immediately without creating a project folder.
+  - Added `workspaceMode` on `SessionItem`, separated **Chats** (`New chat`, no fake folder wrapper or git-fork icon) from Code **Workspaces**, removed workspace/branch breadcrumbs from the Chat topbar, and cleaned up empty-`workspaceMode` legacy Code session classification.
+  - Fixed `#right-explorer-el` CSS hiding so **Web Preview** (`0`), **Usage** (`4`), and the new **Artifacts** panel (`7`) work live in Chat mode while **Files** (`1`), **Term** (`2`), **Diff** (`3`), and **Skills** (`5`) stay hidden.
+  - Tailored the Chat command palette, Actions menu (**Copy full conversation**, **Export chat (.md)**), and Help modal (hides `@file` hint in Chat).
+- **Hard Engine-Side Chat Permissions Lock (`engine_env.rs`, `fast_chat.rs`, `mcp_server.rs`, `main.rs`, `wiring.rs`)**:
+  - Default-denied `agent.chat.tools` (`"*": false`) with explicit locks on all filesystem, edit, write, patch, shell, spawn, LSP, skill, question, and mutating `wiggle_*` tools — keeping only `webfetch` and `websearch` on the ACP Chat agent.
+  - Restricted `fast_chat` exclusively to zero-filesystem helpers (`web_search`, `web_fetch`, `create_artifact`, `suggest_followups`), refusing every mutating/shell/filesystem tool call before execution with `"Chat mode cannot change files or run commands. Switch to Code mode."`.
+  - Added fail-closed live UI-bridge Chat-mode enforcement inside `mcp_server.rs` (`is_chat_mode_live` + `WIGGLE_CHAT_MODE=1`) and blocked `terminal_run`, `terminal_read`, `terminal_echo`, `browser_open`, `browser_actuate`, `ui_open`, and `memory_save` on the GUI bridge in Chat mode.
+  - Disabled `@file` mentions, inline `!` shell commands, `/undo`, `/redo`, `/review`, and `/persistent` in Chat mode; updated the Chat system prompt to state clearly that Chat has no filesystem, cannot read/edit/write/run anything, must not show diffs or claim edits were applied, and should point to Code mode for changes.
+  - Fixed `is_chat_permission_blocked` false positives on web queries/URLs containing words like `readme` or `reddit`, while restoring strict danger checks (including underscore tool names such as `write_file`, `edit_file`, `apply_patch`, `str_replace`, `delete_file`, and `remove_file`).
+  - Stopped `chat_prompt_needs_acp_mcp` from silently hijacking normal Chat prompts mentioning `"browser pane"` or `"terminal pane"` to ACP without history.
+- **In-Memory Artifacts, Offline Mermaid SVG & Citations (`fast_chat.rs`, `sessions.rs`, `transcript.rs`, `markdown.js`, `explorer.js`, `studio.css`, `icons.js`)**:
+  - Added zero-disk **`create_artifact`** tool (`html`, `svg`, `mermaid`, `markdown`, `csv`, `json`) with unique IDs, capped at 20 artifacts / 2 MiB per session and persisted in `sessions.json`.
+  - Auto-detected fenced `html`/`htm`, `svg`, `mermaid`/`mmd`, and `csv` blocks in Chat assistant prose as clickable inline Artifact Cards (Code mode `<pre><code>` blocks remain untouched), with `Enter`/`Space` keyboard activation.
+  - Added right-side **Artifacts** tab (`right_tab = 7`) featuring:
+    - CSP-locked sandboxed iframes (`sandbox="allow-scripts"` for HTML, `sandbox=""` for SVG, `referrerpolicy="no-referrer"`, no `allow-same-origin` or network/form exfiltration).
+    - Formatted **Markdown** preview (`renderMarkdownDocument()` with balanced-paren safe links, tables, lists, blockquotes, and dynamic backtick fences).
+    - Zero-network offline **Mermaid** SVG renderer (`flowchart`/`graph` `TD`/`TB`/`LR`/`RL`/`BT` + `sequenceDiagram`, escaped SVG `<text>`, dual-theme CSS variables, `Code` toggle fallback).
+    - RFC-4180 **CSV** table parser with HTML escaping and 200-row truncation notice.
+    - Preview/Code toggle, Copy, and async native Download dialog (`core::workspace::save_file`).
+  - Fixed `exec_web_search` to return real result URLs (skipping DuckDuckGo redirect links), added strict `digits + ". "` source parsing (`parse_web_sources_from_tool_update`), clickable **Web Sources** citation pills, and fixed `transcript.rs` + `markdown.js` regex classification so lookup steps render cleanly as `Searched the web` / `Fetched web page` / `Created artifact`.
+- **Contextual Follow-Ups, Multimodal Vision & Async LLM `/compact` (`providers/mod.rs`, `openai_compat.rs`, `fast_chat.rs`, `runner.rs`, `swarm.rs`, `tui.rs`)**:
+  - Added model-driven **`suggest_followups`** tool (up to 3 answer-specific chips, persisted per session) replacing static Chat placeholders.
+  - Added backward-compatible `image_urls: Vec<String>` (`#[serde(default)]`) on `ChatMessage` and `SavedChatMessage`, encoding `<= 4 MiB` PNG/JPEG/WebP/GIF attachments as `image_url` data URLs for vision-capable models and falling back cleanly for text-only models.
+  - Added dedicated non-blocking async LLM **`/compact`** summarization task (20s timeout, zero tools, `max_tokens: 800`, `turn_epoch` guard) with automatic fallback to mechanical pruning on error/timeout.
+  - Fixed the `404 | 502 | 503` operator-precedence bug in `fast_chat.rs`, gated `include_reasoning` on `supports_reasoning`, and removed unreachable `list_dir`/`read_file` tool arms and unused `BgTaskEvent::InlineShell*` variants (zero compiler warnings).
+- **Read-Only Attachments, Full Message Actions & Clean Code Handoff (`workspace.rs`, `wiring.rs`, `app.js`, `markdown.js`, `overlays.js`)**:
+  - Added clickable **Attachment Copy Viewer** modal (`"Attached copy (not the live file)"`) backed by strict allowlisted, 64 KiB UTF-8-safe `read_attachment_copy_preview`.
+  - Added drag-and-drop for non-image native files via `attach_dropped_file` (with text-only filter on the WebView2 `readAsText` fallback so binaries never paste mojibake), defaulted Chat's paperclip picker to `Downloads` without an open project, and kept ACP `question` prompts interactive so Chat never stalls.
+  - Added **Regenerate** on the latest reply, fixed **Edit** on any earlier turn to rewind by exact `turn_id` (and truncate `session.fast_chat_history` even when `rt.fast_chat` is `None`), persisted thumbs `block_feedback` in `sessions.json`, and added **Copy full conversation** + **Export chat (.md)** using dynamic backtick fences.
+  - Upgraded **`Send this plan to a code chat`** to always open a **brand-new Code session** (`workspace_mode = "code"`) leaving the original Chat session untouched and preserving 100% raw Markdown (headings, lists, tables, dynamic code fences).
+  - Replaced Code mode's whimsical spinner in Chat mode with a calm indicator (`Thinking…`, `Searching the web…`, `Fetching web page…`, `Drafting artifact…`, `Writing response…`); Code mode's starburst/whimsy timeline stays unchanged.
+
+### New Project Flow, Sidebar Context Menus & UI Fixes
+- **New Project Dialog (`c1166f8`, `39d62d3`, `e08f133`)**: Prompt users to create or pick a project on the first Code-mode message when no explicit project is active (rejecting bare home directories as implicit projects), keep the dialog open while typing, add refined template options, and fix modal backdrop flicker/blur/timing (`npScrimIn`/`npPanelIn` smooth enter & exit transitions).
+- **Startup Splash Toggle (`e08f133`)**: Added **Show startup splash screen** toggle in Settings and fixed the black-screen issue when disabled by removing `#wiggle-splash` cleanly.
+- **Sidebar Context Menus & Delete Confirmations (`87bc67c`, `0c4b392`, `f313e50`, `b17951e`, `5a84399`, `90ff871`, `106e3a1`)**: Added right-click context menus (`mousedown` in WebView2) for sidebar sessions and projects with working actions, keyboard shortcuts, neutral gray styling (`wiggle_overrides.css` loaded cleanly), and confirmation dialogs before deleting sessions or projects.
+- **Prompt & Readability Refinements (`9b6764e`, `c1879f3`, `55d38ca`)**: Increased chat transcript line spacing, added concise plain-language final-summary rule to Chat/Code prompts, and dropped unnecessary `wiggle_context` boilerplate injection so only the user's prompt is sent.
+
+### Security Hardening
+- **SSRF Protection (`fast_chat.rs`)**: Added `validate_public_http_url` blocking loopback, RFC1918, CGNAT, link-local, metadata, IPv6 ULA/mapped, non-canonical numeric hosts, and private DNS resolutions before/after `web_fetch`; enforced lowercase `http://`/`https://` checks and percent-encoded Wikipedia URLs.
+- **Command & Path Injection Fixes (`workspace.rs`, `wiring.rs`)**: Eliminated PowerShell string interpolation in `save_file` (static script reading `$env:WIGGLE_SAVE_NAME` / `$env:WIGGLE_SAVE_TITLE`), moved exports/downloads off the UI thread with Windows reserved-name sanitization (`CON`/`PRN`/`AUX`/`NUL`/`COM1–9`/`LPT1–9`), strictly restricted `open_external` to `http://`/`https://`, blocked UNC paths in `resolve_workspace_html_preview` before `canonicalize()` (preventing SMB NetNTLMv2 leaks), and enforced `safe_join` + canonical root confinement in `pick_mention_file`.
+
+---
+
 ## [1.1.0] - 2026-12-14
 
 Full comparison vs. `v1.0.0` (`0c1ff0a`): **25 modified core files** (`+7,851 / -954` whitespace-ignored lines) + **4 new Rust modules** (`engine_env.rs`, `persistent.rs`, `mcp_server.rs`, `ui_bridge.rs`).

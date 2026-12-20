@@ -11,19 +11,19 @@ wigglecode wraps an isolated, bundled AI coding engine inside a sleek native des
 
 ---
 
-## Download Latest Release (`v1.1.0`)
+## Download Latest Release (`v1.2.0`)
 
 Grab the right installer or archive for your PC from [**GitHub Releases**](https://github.com/Tervixa-corp/wigglecode/releases/latest):
 
 | Platform | Architecture | Package |
 |---|---|---|
-| **Windows 10/11** | x64 | `Wiggle-1.1.0-Setup.exe` (Recommended installer, bundles engine) |
-| **Windows 10/11** | x64 | `Wiggle-1.1.0-Windows-x64-Portable.zip` |
-| **macOS** | Apple Silicon (`M1/M2/M3/M4`, `arm64`) | `Wiggle-1.1.0-macOS-arm64.dmg` / `.tar.gz` |
-| **macOS** | Intel (`x64`) | `Wiggle-1.1.0-macOS-x64.dmg` / `.tar.gz` |
-| **Linux** | x64 (`x86_64`) | `Wiggle-1.1.0-Linux-x64.tar.gz` |
+| **Windows 10/11** | x64 | `Wiggle-1.2.0-Setup.exe` (Recommended installer, bundles engine) |
+| **Windows 10/11** | x64 | `Wiggle-1.2.0-Windows-x64-Portable.zip` |
+| **macOS** | Apple Silicon (`M1/M2/M3/M4`, `arm64`) | `Wiggle-1.2.0-macOS-arm64.dmg` / `.zip` |
+| **macOS** | Intel (`x64`) | `Wiggle-1.2.0-macOS-x64.dmg` / `.zip` |
+| **Linux** | x64 (`x86_64`) | `Wiggle-1.2.0-Linux-x64.tar.gz` / `.deb` / `.AppImage` |
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete list of changes between `v1.0.0` and `v1.1.0`.
+See [CHANGELOG.md](CHANGELOG.md) for the complete list of changes between `v1.1.0` and `v1.2.0`.
 
 ---
 

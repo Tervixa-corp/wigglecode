@@ -307,6 +307,8 @@ pub struct SessionItem {
     pub has_branch: bool,
     pub unread: bool,
     pub pinned: bool,
+    #[serde(default)]
+    pub workspace_mode: SharedString,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -583,10 +585,17 @@ pub struct UiSnapshot {
     pub models: ModelRc<OptionItem>,
     pub efforts: ModelRc<OptionItem>,
     pub model_efforts_json: SharedString,
+    pub chat_artifacts_json: SharedString,
+    pub chat_sources_json: SharedString,
+    pub active_artifact_id: SharedString,
     pub modes: ModelRc<OptionItem>,
     pub slash_commands: ModelRc<OptionItem>,
     pub mention_files: ModelRc<OptionItem>,
     pub attachments: ModelRc<OptionItem>,
+    pub attachment_preview_open: bool,
+    pub attachment_preview_title: SharedString,
+    pub attachment_preview_meta: SharedString,
+    pub attachment_preview_body: SharedString,
     pub palettes: ModelRc<OptionItem>,
     pub git_branches: ModelRc<OptionItem>,
     pub recent_projects: ModelRc<OptionItem>,
@@ -762,10 +771,17 @@ impl Default for UiSnapshot {
             models: ModelRc::default(),
             efforts: ModelRc::default(),
             model_efforts_json: "{}".into(),
+            chat_artifacts_json: "[]".into(),
+            chat_sources_json: "[]".into(),
+            active_artifact_id: SharedString::default(),
             modes: ModelRc::default(),
             slash_commands: ModelRc::default(),
             mention_files: ModelRc::default(),
             attachments: ModelRc::default(),
+            attachment_preview_open: false,
+            attachment_preview_title: SharedString::default(),
+            attachment_preview_meta: SharedString::default(),
+            attachment_preview_body: SharedString::default(),
             palettes: ModelRc::default(),
             git_branches: ModelRc::default(),
             recent_projects: ModelRc::default(),
@@ -927,6 +943,11 @@ struct CallbackRegistry {
     nav_back: Cb0,
     nav_forward: Cb0,
     toggle_code_chat_mode: CbI32,
+    regenerate_last_reply: Cb0,
+    send_plan_to_code: CbStr,
+    open_chat_artifact: CbStr,
+    download_chat_artifact: CbStr,
+    export_chat_markdown: Cb0,
     select_tab: CbI32,
     close_tab: CbI32,
     close_active_tab: Cb0,
@@ -991,6 +1012,9 @@ struct CallbackRegistry {
     run_review: Cb0,
     pick_attachment: Cb0,
     remove_attachment: CbStr,
+    attach_dropped_file: CbStr,
+    preview_attachment_copy: CbStr,
+    close_attachment_preview: Cb0,
     pick_slash_command: CbStr,
     pick_mention_file: CbStr,
     insert_skill: CbStr,
@@ -1003,6 +1027,7 @@ struct CallbackRegistry {
     close_file_preview: Cb0,
     open_in_explorer: CbStr,
     open_external: CbStr,
+    open_workspace_html: CbStr,
     run_shell: CbStr,
     stop_shell: Cb0,
     shell_history: CbI32,
@@ -1041,6 +1066,7 @@ struct CallbackRegistry {
     add_diff_comment: CbStrStr,
     remove_diff_comment: CbStr,
     edit_user_message: CbStr,
+    edit_user_turn: CbStrI32,
     revert_turn: CbI32,
     checkout_new_branch: CbStr,
     switch_worktree: CbStr,
@@ -1269,6 +1295,13 @@ impl AppWindow {
             "sidebarOpen" | "sidebar_open" => set_if_diff!(d.sidebar_open, b(v)),
             "auxOpen" | "aux_open" => set_if_diff!(d.aux_open, b(v)),
             "codeChatMode" | "code_chat_mode" => set_if_diff!(d.code_chat_mode, i(v)),
+            "chatArtifactsJson" | "chat_artifacts_json" => set_if_diff!(d.chat_artifacts_json, s(v)),
+            "chatSourcesJson" | "chat_sources_json" => set_if_diff!(d.chat_sources_json, s(v)),
+            "activeArtifactId" | "active_artifact_id" => set_if_diff!(d.active_artifact_id, s(v)),
+            "attachmentPreviewOpen" | "attachment_preview_open" => set_if_diff!(d.attachment_preview_open, b(v)),
+            "attachmentPreviewTitle" | "attachment_preview_title" => set_if_diff!(d.attachment_preview_title, s(v)),
+            "attachmentPreviewMeta" | "attachment_preview_meta" => set_if_diff!(d.attachment_preview_meta, s(v)),
+            "attachmentPreviewBody" | "attachment_preview_body" => set_if_diff!(d.attachment_preview_body, s(v)),
             "rightTab" | "right_tab" => set_if_diff!(d.right_tab, i(v)),
             "settingsOpen" | "settings_open" => set_if_diff!(d.settings_open, b(v)),
             "settingsSection" | "settings_section" => set_if_diff!(d.settings_section, i(v)),
@@ -1323,6 +1356,11 @@ impl AppWindow {
             "nav_back" | "navBack" => self.invoke_nav_back(),
             "nav_forward" | "navForward" => self.invoke_nav_forward(),
             "toggle_code_chat_mode" | "toggleCodeChatMode" => self.invoke_toggle_code_chat_mode(i32_arg(0)),
+            "regenerate_last_reply" | "regenerateLastReply" => self.invoke_regenerate_last_reply(),
+            "send_plan_to_code" | "sendPlanToCode" => self.invoke_send_plan_to_code(str_arg(0)),
+            "open_chat_artifact" | "openChatArtifact" => self.invoke_open_chat_artifact(str_arg(0)),
+            "download_chat_artifact" | "downloadChatArtifact" => self.invoke_download_chat_artifact(str_arg(0)),
+            "export_chat_markdown" | "exportChatMarkdown" => self.invoke_export_chat_markdown(),
             "select_tab" | "selectTab" => self.invoke_select_tab(i32_arg(0)),
             "close_tab" | "closeTab" => self.invoke_close_tab(i32_arg(0)),
             "close_active_tab" | "closeActiveTab" => self.invoke_close_active_tab(),
@@ -1389,6 +1427,9 @@ impl AppWindow {
             "run_review" | "runReview" => self.invoke_run_review(),
             "pick_attachment" | "pickAttachment" => self.invoke_pick_attachment(),
             "remove_attachment" | "removeAttachment" => self.invoke_remove_attachment(str_arg(0)),
+            "attach_dropped_file" | "attachDroppedFile" => self.invoke_attach_dropped_file(str_arg(0)),
+            "preview_attachment_copy" | "previewAttachmentCopy" => self.invoke_preview_attachment_copy(str_arg(0)),
+            "close_attachment_preview" | "closeAttachmentPreview" => self.invoke_close_attachment_preview(),
             "pick_slash_command" | "pickSlashCommand" => self.invoke_pick_slash_command(str_arg(0)),
             "pick_mention_file" | "pickMentionFile" => self.invoke_pick_mention_file(str_arg(0)),
             "insert_skill" | "insertSkill" => self.invoke_insert_skill(str_arg(0)),
@@ -1401,6 +1442,7 @@ impl AppWindow {
             "close_file_preview" | "closeFilePreview" => self.invoke_close_file_preview(),
             "open_in_explorer" | "openInExplorer" => self.invoke_open_in_explorer(str_arg(0)),
             "open_external" | "openExternal" => self.invoke_open_external(str_arg(0)),
+            "open_workspace_html" | "openWorkspaceHtml" => self.invoke_open_workspace_html(str_arg(0)),
             "run_shell" | "runShell" => self.invoke_run_shell(str_arg(0)),
             "stop_shell" | "stopShell" => self.invoke_stop_shell(),
             "shell_history" | "shellHistory" => self.invoke_shell_history(i32_arg(0)),
@@ -1440,7 +1482,14 @@ impl AppWindow {
             "answer_permission_option" | "answerPermissionOption" => self.invoke_answer_permission_option(str_arg(0)),
             "add_diff_comment" | "addDiffComment" => self.invoke_add_diff_comment(str_arg(0), str_arg(1)),
             "remove_diff_comment" | "removeDiffComment" => self.invoke_remove_diff_comment(str_arg(0)),
-            "edit_user_message" | "editUserMessage" => self.invoke_edit_user_message(str_arg(0)),
+            "edit_user_message" | "editUserMessage" => {
+                if let Some(tid) = args.get(1).and_then(|v| v.as_i64()).filter(|&t| t > 0) {
+                    self.invoke_edit_user_turn(str_arg(0), tid as i32);
+                } else {
+                    self.invoke_edit_user_message(str_arg(0));
+                }
+            }
+            "edit_user_turn" | "editUserTurn" => self.invoke_edit_user_turn(str_arg(0), i32_arg(1)),
             "revert_turn" | "revertTurn" => self.invoke_revert_turn(i32_arg(0)),
             "checkout_new_branch" | "checkoutNewBranch" => self.invoke_checkout_new_branch(str_arg(0)),
             "switch_worktree" | "switchWorktree" => self.invoke_switch_worktree(str_arg(0)),
@@ -1514,10 +1563,17 @@ impl AppWindow {
     prop_acc!(get_models, set_models, models, ModelRc<OptionItem>);
     prop_acc!(get_efforts, set_efforts, efforts, ModelRc<OptionItem>);
     prop_acc!(get_model_efforts_json, set_model_efforts_json, model_efforts_json, SharedString);
+    prop_acc!(get_chat_artifacts_json, set_chat_artifacts_json, chat_artifacts_json, SharedString);
+    prop_acc!(get_chat_sources_json, set_chat_sources_json, chat_sources_json, SharedString);
+    prop_acc!(get_active_artifact_id, set_active_artifact_id, active_artifact_id, SharedString);
     prop_acc!(get_modes, set_modes, modes, ModelRc<OptionItem>);
     prop_acc!(get_slash_commands, set_slash_commands, slash_commands, ModelRc<OptionItem>);
     prop_acc!(get_mention_files, set_mention_files, mention_files, ModelRc<OptionItem>);
     prop_acc!(get_attachments, set_attachments, attachments, ModelRc<OptionItem>);
+    prop_acc!(get_attachment_preview_open, set_attachment_preview_open, attachment_preview_open, bool);
+    prop_acc!(get_attachment_preview_title, set_attachment_preview_title, attachment_preview_title, SharedString);
+    prop_acc!(get_attachment_preview_meta, set_attachment_preview_meta, attachment_preview_meta, SharedString);
+    prop_acc!(get_attachment_preview_body, set_attachment_preview_body, attachment_preview_body, SharedString);
     prop_acc!(get_palettes, set_palettes, palettes, ModelRc<OptionItem>);
     prop_acc!(get_git_branches, set_git_branches, git_branches, ModelRc<OptionItem>);
     prop_acc!(get_recent_projects, set_recent_projects, recent_projects, ModelRc<OptionItem>);
@@ -1665,6 +1721,11 @@ impl AppWindow {
     cb_0!(on_nav_back, invoke_nav_back, nav_back);
     cb_0!(on_nav_forward, invoke_nav_forward, nav_forward);
     cb_1!(on_toggle_code_chat_mode, invoke_toggle_code_chat_mode, toggle_code_chat_mode, i32);
+    cb_0!(on_regenerate_last_reply, invoke_regenerate_last_reply, regenerate_last_reply);
+    cb_1!(on_send_plan_to_code, invoke_send_plan_to_code, send_plan_to_code, SharedString);
+    cb_1!(on_open_chat_artifact, invoke_open_chat_artifact, open_chat_artifact, SharedString);
+    cb_1!(on_download_chat_artifact, invoke_download_chat_artifact, download_chat_artifact, SharedString);
+    cb_0!(on_export_chat_markdown, invoke_export_chat_markdown, export_chat_markdown);
     cb_1!(on_select_tab, invoke_select_tab, select_tab, i32);
     cb_1!(on_close_tab, invoke_close_tab, close_tab, i32);
     cb_0!(on_close_active_tab, invoke_close_active_tab, close_active_tab);
@@ -1729,6 +1790,9 @@ impl AppWindow {
     cb_0!(on_run_review, invoke_run_review, run_review);
     cb_0!(on_pick_attachment, invoke_pick_attachment, pick_attachment);
     cb_1!(on_remove_attachment, invoke_remove_attachment, remove_attachment, SharedString);
+    cb_1!(on_attach_dropped_file, invoke_attach_dropped_file, attach_dropped_file, SharedString);
+    cb_1!(on_preview_attachment_copy, invoke_preview_attachment_copy, preview_attachment_copy, SharedString);
+    cb_0!(on_close_attachment_preview, invoke_close_attachment_preview, close_attachment_preview);
     cb_1!(on_pick_slash_command, invoke_pick_slash_command, pick_slash_command, SharedString);
     cb_1!(on_pick_mention_file, invoke_pick_mention_file, pick_mention_file, SharedString);
     cb_1!(on_insert_skill, invoke_insert_skill, insert_skill, SharedString);
@@ -1741,6 +1805,7 @@ impl AppWindow {
     cb_0!(on_close_file_preview, invoke_close_file_preview, close_file_preview);
     cb_1!(on_open_in_explorer, invoke_open_in_explorer, open_in_explorer, SharedString);
     cb_1!(on_open_external, invoke_open_external, open_external, SharedString);
+    cb_1!(on_open_workspace_html, invoke_open_workspace_html, open_workspace_html, SharedString);
     cb_1!(on_run_shell, invoke_run_shell, run_shell, SharedString);
     cb_0!(on_stop_shell, invoke_stop_shell, stop_shell);
     cb_1!(on_shell_history, invoke_shell_history, shell_history, i32);
@@ -1779,6 +1844,7 @@ impl AppWindow {
     cb_2!(on_add_diff_comment, invoke_add_diff_comment, add_diff_comment, SharedString, SharedString);
     cb_1!(on_remove_diff_comment, invoke_remove_diff_comment, remove_diff_comment, SharedString);
     cb_1!(on_edit_user_message, invoke_edit_user_message, edit_user_message, SharedString);
+    cb_2!(on_edit_user_turn, invoke_edit_user_turn, edit_user_turn, SharedString, i32);
     cb_1!(on_revert_turn, invoke_revert_turn, revert_turn, i32);
     cb_1!(on_checkout_new_branch, invoke_checkout_new_branch, checkout_new_branch, SharedString);
     cb_1!(on_switch_worktree, invoke_switch_worktree, switch_worktree, SharedString);
@@ -1839,5 +1905,45 @@ mod tests {
         ui.dispatch_ipc_json(r#"{"type":"call","name":"select_right_tab","args":[4]}"#)
             .expect("select_right_tab");
         assert_eq!(switched_tab.get(), 4);
+
+        let previewed = Rc::new(RefCell::new(String::new()));
+        let previewed_clone = previewed.clone();
+        ui.on_preview_attachment_copy(move |p| *previewed_clone.borrow_mut() = p.to_string());
+        ui.dispatch_ipc_json(
+            r#"{"type":"call","name":"preview_attachment_copy","args":["C:\\tmp\\notes.txt"]}"#,
+        )
+        .expect("preview_attachment_copy");
+        assert_eq!(previewed.borrow().as_str(), "C:\\tmp\\notes.txt");
+
+        let closed = Rc::new(Cell::new(false));
+        let closed_clone = closed.clone();
+        ui.on_close_attachment_preview(move || closed_clone.set(true));
+        ui.dispatch_ipc_json(r#"{"type":"call","name":"close_attachment_preview","args":[]}"#)
+            .expect("close_attachment_preview");
+        assert!(closed.get());
+
+        ui.dispatch_ipc_json(
+            r#"{"type":"set","prop":"attachmentPreviewOpen","value":true}"#,
+        )
+        .expect("set attachmentPreviewOpen");
+        assert!(ui.get_attachment_preview_open());
+
+        let dropped = Rc::new(RefCell::new(String::new()));
+        let dropped_clone = dropped.clone();
+        ui.on_attach_dropped_file(move |p| *dropped_clone.borrow_mut() = p.to_string());
+        ui.dispatch_ipc_json(
+            r#"{"type":"call","name":"attach_dropped_file","args":["C:\\tmp\\a@b.txt"]}"#,
+        )
+        .expect("attach_dropped_file");
+        assert_eq!(dropped.borrow().as_str(), "C:\\tmp\\a@b.txt");
+
+        let edited_turn = Rc::new(Cell::new(-1));
+        let edited_turn_clone = edited_turn.clone();
+        ui.on_edit_user_turn(move |_txt, tid| edited_turn_clone.set(tid));
+        ui.dispatch_ipc_json(
+            r#"{"type":"call","name":"edit_user_message","args":["yes", 7]}"#,
+        )
+        .expect("edit_user_message with turnId");
+        assert_eq!(edited_turn.get(), 7);
     }
 }

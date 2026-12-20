@@ -164,6 +164,7 @@ pub async fn run_tui(workspace: &Path) -> anyhow::Result<()> {
                                         content: compiled.user_prompt.clone(),
                                         tool_call_id: None,
                                         tool_calls: vec![],
+                                        image_urls: Vec::new(),
                                     }],
                                     tools: compiled.tools,
                                     temperature: Some(0.2),

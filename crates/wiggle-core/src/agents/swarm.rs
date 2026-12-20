@@ -127,6 +127,7 @@ impl SwarmOrchestrator {
                         content: task.goal,
                         tool_call_id: None,
                         tool_calls: vec![],
+                        image_urls: Vec::new(),
                     }],
                     tools: builtin_tool_definitions(),
                     tool_ctx: &ctx,

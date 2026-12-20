@@ -420,9 +420,27 @@ impl OpenAiCompatProvider {
                 MessageRole::Tool => "tool",
                 MessageRole::System => "system",
             };
+            let content_val = if m.role == MessageRole::User && !m.image_urls.is_empty() {
+                let mut parts = Vec::with_capacity(1 + m.image_urls.len());
+                if !m.content.is_empty() {
+                    parts.push(json!({
+                        "type": "text",
+                        "text": m.content
+                    }));
+                }
+                for url in &m.image_urls {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": url }
+                    }));
+                }
+                json!(parts)
+            } else {
+                json!(m.content)
+            };
             let mut obj = json!({
                 "role": role,
-                "content": m.content
+                "content": content_val
             });
             if let Some(tc_id) = &m.tool_call_id {
                 obj["tool_call_id"] = json!(tc_id);
@@ -508,6 +526,77 @@ impl OpenAiCompatProvider {
         Err(ProviderError::InvalidResponse(
             "expected 'data' array from /models endpoint".to_string(),
         ))
+    }
+
+    /// Send a non-streaming chat completion request with optional gateway-specific JSON fields.
+    pub async fn complete_with_extra(
+        &self,
+        request: &LlmRequest,
+        extra_body: Option<&serde_json::Value>,
+    ) -> Result<LlmResponse, ProviderError> {
+        let payload = self.build_payload(request, false, extra_body);
+        let builder = self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .header("Content-Type", "application/json");
+        let resp = self.apply_headers(builder).json(&payload).send().await?;
+        let status = resp.status();
+        let rl_headers = RateLimitHeaders::from_headers(resp.headers());
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format_api_error_with_headers(
+                status.as_u16(),
+                &text,
+                "OpenAI-compatible request failed",
+                &rl_headers,
+            ));
+        }
+
+        let data: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| ProviderError::InvalidResponse(format!("completion JSON parse error: {e}")))?;
+        if let Some((err_status, err_msg)) = extract_inband_error(&data) {
+            return Err(ProviderError::Api {
+                status: err_status,
+                message: match rl_headers.format_summary() {
+                    Some(summary) => format!("{err_msg} [{summary}]"),
+                    None => err_msg,
+                },
+            });
+        }
+
+        let choice = &data["choices"][0]["message"];
+        let content = choice["content"].as_str().unwrap_or_default().to_string();
+        let thinking = extract_reasoning_text(choice);
+        let mut tool_calls = Vec::new();
+        if let Some(arr) = choice["tool_calls"].as_array() {
+            for (idx, tc) in arr.iter().enumerate() {
+                let fn_args = &tc["function"]["arguments"];
+                let args = parse_tool_arguments(fn_args.as_str(), Some(fn_args));
+                let id = tc["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("call_{idx}"));
+                tool_calls.push(ToolCall {
+                    id,
+                    name: tc["function"]["name"].as_str().unwrap_or_default().to_string(),
+                    arguments: args,
+                });
+            }
+        }
+
+        let usage = parse_usage_json(&data["usage"]).unwrap_or_else(|| TokenUsage {
+            input_tokens: estimate_tokens(&request.system_prompt),
+            output_tokens: estimate_tokens(&content),
+            cache_read_tokens: 0,
+        });
+
+        Ok(LlmResponse {
+            content,
+            thinking,
+            tool_calls,
+            usage,
+        })
     }
 
     /// Stream chat completions with optional gateway-specific JSON fields merged into the request body.
@@ -646,69 +735,7 @@ impl LlmProvider for OpenAiCompatProvider {
     }
 
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, ProviderError> {
-        let payload = self.build_payload(request, false, None);
-        let builder = self
-            .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .header("Content-Type", "application/json");
-        let resp = self.apply_headers(builder).json(&payload).send().await?;
-        let status = resp.status();
-        let rl_headers = RateLimitHeaders::from_headers(resp.headers());
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format_api_error_with_headers(
-                status.as_u16(),
-                &text,
-                "OpenAI-compatible request failed",
-                &rl_headers,
-            ));
-        }
-
-        let data: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| ProviderError::InvalidResponse(format!("completion JSON parse error: {e}")))?;
-        if let Some((err_status, err_msg)) = extract_inband_error(&data) {
-            return Err(ProviderError::Api {
-                status: err_status,
-                message: match rl_headers.format_summary() {
-                    Some(summary) => format!("{err_msg} [{summary}]"),
-                    None => err_msg,
-                },
-            });
-        }
-
-        let choice = &data["choices"][0]["message"];
-        let content = choice["content"].as_str().unwrap_or_default().to_string();
-        let thinking = extract_reasoning_text(choice);
-        let mut tool_calls = Vec::new();
-        if let Some(arr) = choice["tool_calls"].as_array() {
-            for (idx, tc) in arr.iter().enumerate() {
-                let fn_args = &tc["function"]["arguments"];
-                let args = parse_tool_arguments(fn_args.as_str(), Some(fn_args));
-                let id = tc["id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("call_{idx}"));
-                tool_calls.push(ToolCall {
-                    id,
-                    name: tc["function"]["name"].as_str().unwrap_or_default().to_string(),
-                    arguments: args,
-                });
-            }
-        }
-
-        let usage = parse_usage_json(&data["usage"]).unwrap_or_else(|| TokenUsage {
-            input_tokens: estimate_tokens(&request.system_prompt),
-            output_tokens: estimate_tokens(&content),
-            cache_read_tokens: 0,
-        });
-
-        Ok(LlmResponse {
-            content,
-            thinking,
-            tool_calls,
-            usage,
-        })
+        self.complete_with_extra(request, None).await
     }
 
     async fn stream(
@@ -821,5 +848,53 @@ mod tests {
             }
             other => panic!("expected ProviderError::Api, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn build_payload_serializes_image_urls_only_when_present() {
+        use crate::providers::ChatMessage;
+
+        let provider = OpenAiCompatProvider::new("test", "http://127.0.0.1:9/v1", "");
+        let data_url = "data:image/png;base64,iVBORw0KGgo=";
+        let req = LlmRequest {
+            model: "nvidia/nemotron-3.5-super-vl:free".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![
+                ChatMessage {
+                    role: MessageRole::User,
+                    content: "plain text".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    image_urls: Vec::new(),
+                },
+                ChatMessage {
+                    role: MessageRole::User,
+                    content: "Describe this".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    image_urls: vec![data_url.to_string()],
+                },
+            ],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            extended_thinking: false,
+        };
+
+        let payload = provider.build_payload(&req, false, None);
+        assert_eq!(payload["messages"][1]["content"], json!("plain text"));
+        assert_eq!(
+            payload["messages"][2]["content"],
+            json!([
+                { "type": "text", "text": "Describe this" },
+                { "type": "image_url", "image_url": { "url": data_url } }
+            ])
+        );
+
+        let serialized_text = serde_json::to_string(&req.messages[0]).expect("serialize text");
+        assert!(!serialized_text.contains("image_urls"));
+        let legacy: ChatMessage = serde_json::from_str(r#"{"role":"user","content":"old"}"#)
+            .expect("deserialize legacy");
+        assert!(legacy.image_urls.is_empty());
     }
 }

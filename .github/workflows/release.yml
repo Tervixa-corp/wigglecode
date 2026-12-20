@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without the leading v (for example 1.1.0)'
+        description: 'Release version without the leading v (for example 1.2.0)'
         required: true
-        default: '1.1.0'
+        default: '1.2.0'
         type: string
 
 permissions:
@@ -30,7 +30,7 @@ jobs:
             VERSION="${{ inputs.version }}"
             VERSION="${VERSION#v}"
           fi
-          VERSION="${VERSION:-1.1.0}"
+          VERSION="${VERSION:-1.2.0}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "Releasing v$VERSION"

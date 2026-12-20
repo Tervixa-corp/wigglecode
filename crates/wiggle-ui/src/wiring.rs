@@ -1366,6 +1366,12 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             ui.set_slash_menu_open(true);
             ui.set_mention_menu_open(false);
         } else if let Some(at_pos) = raw.rfind('@') {
+            if state.code_chat_mode == 1 {
+                MENTION_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ui.set_mention_menu_open(false);
+                ui.set_slash_menu_open(false);
+                return;
+            }
             let token = &raw[at_pos + 1..];
             if !token.contains(' ') {
                 let root = state.settings.workspace();

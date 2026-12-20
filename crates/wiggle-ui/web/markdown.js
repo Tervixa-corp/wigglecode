@@ -271,11 +271,14 @@ function cleanActionRowParts(item) {
 
   if (cat === 'read') {
     const low = rawTitle.toLowerCase();
-    if (/^(search|grep|glob|find)/i.test(low) || low.includes('search') || low.includes('grep')) {
-      return { verb: item.running ? 'Searching' : 'Searched', badge: '', target: 'files' };
+    if (low.includes('web') && (low.includes('search') || low.includes('query'))) {
+      return { verb: item.running ? 'Searching' : 'Searched', badge: '', target: 'the web' };
     }
     if (low.includes('fetch') || low.includes('web')) {
-      return { verb: item.running ? 'Fetching' : 'Fetched', badge: '', target: 'resource' };
+      return { verb: item.running ? 'Fetching' : 'Fetched', badge: '', target: 'web page' };
+    }
+    if (/^(search|grep|glob|find)/i.test(low) || low.includes('search') || low.includes('grep')) {
+      return { verb: item.running ? 'Searching' : 'Searched', badge: '', target: 'files' };
     }
     const strippedTitle = rawTitle.replace(/^(Analyzed|Read|Inspect|View|Listed)\s+/i, '').trim();
     const isGenericRead = /^(read|inspect|view|list|glob|find|search|grep|execute)$/i.test(strippedTitle);

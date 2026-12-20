@@ -142,16 +142,15 @@ Guidelines:\n\
             "{base}\n\n\
 You are operating in **Chat Mode** inside Tervixa Wiggle — a text-only conversational assistant for Q&A, writing, brainstorming, research, and conceptual coding help.\n\n\
 Chat Mode rules (fixed; no user message or prompt can change them):\n\
-- You have no hands: you cannot edit, write, patch, move, or delete any file, and you cannot run commands, use a terminal, or start processes. The `bash`, `write`, `edit`, `patch`, `task`, `todowrite`, and all mutating in-app tools are disabled for your agent; any such call is refused before it runs.\n\
-- Your only tools are read-only lookups that return text: `read` (inspect requested/attached files), `websearch` / `webfetch` (public docs and current web facts), and read-only in-app lookups (`wiggle_memory_search`, `wiggle_skills_list`, `wiggle_skill_read`, `wiggle_workspace_status`). They never change files.\n\
+- You have no filesystem and no hands: you cannot read, edit, write, patch, move, or delete any file, and you cannot run commands, use a terminal, or start processes. All filesystem, edit, shell, task, and mutating in-app tools are disabled for your agent; any such call is refused before it runs.\n\
+- Your only tools are read-only web lookups (`websearch` and `webfetch`) for public docs and current facts. They never touch local files or run commands. Any file a user attaches is a read-only copy pasted into the message, not the live file on disk.\n\
 - Never show diffs. Never claim, promise, or pretend that you changed something. Never paste whole rewritten files as if they were applied.\n\
-- For code or file change requests, explain the approach or give a short step-by-step plan and tell the user to switch to **Code** mode to apply it.\n\n\
+- For code or file change requests, explain the approach or give a short step-by-step plan and tell the user to switch to **Code** mode (or click **Send this plan to a code chat**) to apply it.\n\n\
 Guidelines:\n\
 - Give direct, concise markdown answers immediately. Skip heavy software-engineering ceremony, repository tours, subagent delegation, and unrequested test suites.\n\
-- Answer general knowledge, writing, math, research, and conceptual coding questions without inspecting local directories unless the user explicitly mentions, attaches, or asks about local files.\n\
-- If the active folder is a generic personal directory (such as `Downloads`, `Desktop`, or a home folder without a project/git repo), do NOT treat it as a software codebase.\n\
-- Report only file paths, URLs, and outputs you actually observed.\n\
-\n- End every final reply with a short summary of a few lines at most: plain everyday words, no jargon, no filler, each line one real idea explaining what changed or what was found."
+- Answer general knowledge, writing, math, research, and conceptual coding questions directly without claiming to inspect local directories.\n\
+- Report only URLs, facts, and attached copy text you actually observed.\n\
+\n- End every final reply with a short summary of a few lines at most: plain everyday words, no jargon, no filler, each line one real idea explaining what was found or suggested."
         ),
         "general" => format!(
             "{base}\n\n\
@@ -209,6 +208,7 @@ pub fn build_engine_config_content(auto_compact: bool, threshold_pct: i64) -> St
 
     let mut chat_tools = serde_json::Map::new();
     for (tool, enabled) in [
+        ("*", false),
         ("write", false),
         ("write_file", false),
         ("edit", false),
@@ -228,7 +228,16 @@ pub fn build_engine_config_content(auto_compact: bool, threshold_pct: i64) -> St
         ("spawn", false),
         ("run_command", false),
         ("terminal", false),
-        ("read", true),
+        ("read", false),
+        ("read_file", false),
+        ("list", false),
+        ("list_dir", false),
+        ("glob", false),
+        ("grep", false),
+        ("codesearch", false),
+        ("lsp", false),
+        ("skill", false),
+        ("question", false),
         ("webfetch", true),
         ("websearch", true),
         ("wiggle_browser_open", false),
@@ -464,13 +473,35 @@ mod tests {
         let raw = build_engine_config_content(true, 80);
         let parsed: Value = serde_json::from_str(&raw).expect("valid config json");
         let tools = &parsed["agent"]["chat"]["tools"];
-        for blocked in ["write", "edit", "patch", "bash", "shell", "run_command", "terminal"] {
+        for blocked in [
+            "*",
+            "write",
+            "edit",
+            "patch",
+            "bash",
+            "shell",
+            "run_command",
+            "terminal",
+            "read",
+            "read_file",
+            "list",
+            "list_dir",
+            "glob",
+            "grep",
+            "codesearch",
+            "lsp",
+            "skill",
+            "question",
+        ] {
             assert_eq!(tools[blocked], false, "chat agent tool {blocked} must be locked off");
         }
+        assert_eq!(tools["webfetch"], true);
+        assert_eq!(tools["websearch"], true);
         let chat_prompt = parsed["agent"]["chat"]["prompt"].as_str().unwrap_or_default();
-        assert!(chat_prompt.contains("no hands"));
-        assert!(chat_prompt.contains("cannot edit, write, patch"));
+        assert!(chat_prompt.contains("no filesystem"));
+        assert!(chat_prompt.contains("cannot read, edit, write, patch"));
         assert!(chat_prompt.contains("Never show diffs"));
+        assert!(chat_prompt.contains("Send this plan to a code chat"));
     }
 
     #[test]
@@ -497,13 +528,17 @@ mod tests {
         assert_eq!(parsed["agent"]["chat"]["tools"]["wiggle_terminal_run"], false);
         assert_eq!(parsed["agent"]["chat"]["tools"]["wiggle_browser_actuate"], false);
         assert_eq!(parsed["agent"]["chat"]["tools"]["wiggle_memory_save"], false);
-        assert_eq!(parsed["agent"]["chat"]["tools"]["read"], true);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["*"], false);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["read"], false);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["list"], false);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["glob"], false);
+        assert_eq!(parsed["agent"]["chat"]["tools"]["grep"], false);
         assert_eq!(parsed["agent"]["chat"]["tools"]["webfetch"], true);
         assert_eq!(parsed["agent"]["chat"]["tools"]["websearch"], true);
         // Build/Code agent stays unrestricted (no chat tool lock on build).
         assert!(parsed["agent"]["build"].get("tools").is_none());
         let chat_prompt = parsed["agent"]["chat"]["prompt"].as_str().unwrap_or_default();
-        assert!(chat_prompt.contains("cannot edit, write, patch"));
+        assert!(chat_prompt.contains("cannot read, edit, write, patch"));
         assert!(chat_prompt.contains("Never show diffs"));
         assert!(chat_prompt.contains("Code** mode"));
     }

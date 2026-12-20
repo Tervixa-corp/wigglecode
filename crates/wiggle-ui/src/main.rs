@@ -1210,7 +1210,7 @@ fn is_high_risk_operation(title: &str, detail: &str) -> bool {
 fn is_chat_permission_blocked(kind: &str, title: &str) -> bool {
     let k = kind.trim().to_ascii_lowercase();
     let t = title.trim().to_ascii_lowercase();
-    let is_safe_read_only = matches!(k.as_str(), "read" | "fetch" | "search" | "think" | "list")
+    let is_safe_read_only = matches!(k.as_str(), "fetch" | "webfetch" | "websearch" | "think")
         && !t.contains("write")
         && !t.contains("edit")
         && !t.contains("patch")
@@ -1219,7 +1219,8 @@ fn is_chat_permission_blocked(kind: &str, title: &str) -> bool {
         && !t.contains("bash")
         && !t.contains("shell")
         && !t.contains("terminal")
-        && !t.contains("command");
+        && !t.contains("command")
+        && !t.contains("read");
     !is_safe_read_only
 }
 
@@ -1420,6 +1421,10 @@ pub(crate) fn set_code_chat_mode(
         }
         state.code_chat_mode = 1;
         state.aux_open = false;
+        if matches!(state.right_tab, 1 | 2 | 3) {
+            state.right_tab = 0;
+            ui.set_right_tab(0);
+        }
         ui.set_aux_open(false);
         ui.set_code_chat_mode(1);
     } else {
@@ -1647,7 +1652,7 @@ fn build_slash_commands(app: &App, filter: &str) -> Vec<crate::OptionItem> {
     }
     all.into_iter()
         .filter(|c| {
-            if is_chat_mode && matches!(c.name.as_str(), "review" | "persistent") {
+            if is_chat_mode && matches!(c.name.as_str(), "review" | "persistent" | "undo" | "redo") {
                 return false;
             }
             needle.is_empty()
@@ -3173,6 +3178,14 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     if trimmed == "/undo" {
         ui.set_composer("".into());
         ui.set_slash_menu_open(false);
+        if app.borrow().code_chat_mode == 1 {
+            show_notice(
+                ui,
+                "/undo is available in Code mode — switch to Code mode to rewind file changes.",
+                false,
+            );
+            return;
+        }
         let tid = app.borrow().active_rt().current_turn_id;
         if tid > 0 {
             ui.invoke_revert_turn(tid);
@@ -3184,6 +3197,14 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     if trimmed == "/redo" {
         ui.set_composer("".into());
         ui.set_slash_menu_open(false);
+        if app.borrow().code_chat_mode == 1 {
+            show_notice(
+                ui,
+                "/redo is available in Code mode — switch to Code mode to reapply file changes.",
+                false,
+            );
+            return;
+        }
         perform_redo(app, ui);
         return;
     }
@@ -4371,6 +4392,24 @@ fn handle_ui_bridge_request(
     let id = req.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() {
+        return;
+    }
+
+    // Hard Rust-side Chat mode gate: refuse any mutating/terminal/browser-actuation bridge action.
+    if app.borrow().code_chat_mode == 1
+        && matches!(
+            action,
+            "terminal_run" | "terminal_read" | "browser_open" | "browser_actuate" | "ui_open" | "memory_save"
+        )
+    {
+        ui_bridge::write_bridge_response(
+            &bridge_dir,
+            &id,
+            serde_json::json!({
+                "ok": false,
+                "error": engine::fast_chat::CHAT_MODE_BLOCKED_MESSAGE
+            }),
+        );
         return;
     }
 
@@ -7600,6 +7639,9 @@ mod tests {
     #[test]
     fn chat_permission_gate_blocks_mutating_and_allows_read_only() {
         for (kind, title) in [
+            ("read", "Read README.md"),
+            ("list", "List workspace files"),
+            ("search", "Search workspace files"),
             ("edit", "Edit main.rs"),
             ("write", "Write notes.txt"),
             ("execute", "Run cargo build"),
@@ -7607,7 +7649,7 @@ mod tests {
             ("delete", "Delete foo.rs"),
             ("move", "Move a.rs to b.rs"),
             ("other", "Unknown tool"),
-            ("read", "Run bash command"),
+            ("fetch", "Run bash command"),
         ] {
             assert!(
                 is_chat_permission_blocked(kind, title),
@@ -7615,10 +7657,10 @@ mod tests {
             );
         }
         for (kind, title) in [
-            ("read", "Read README.md"),
             ("fetch", "Fetch public docs"),
-            ("search", "Search web for Rust docs"),
-            ("list", "List workspace files"),
+            ("webfetch", "Fetch https://example.com"),
+            ("websearch", "Search docs"),
+            ("think", "Thinking"),
         ] {
             assert!(
                 !is_chat_permission_blocked(kind, title),

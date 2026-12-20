@@ -518,24 +518,14 @@ fn workspace_has_project_repo(workspace: &Path) -> bool {
     PROJECT_MARKERS.iter().any(|m| workspace.join(m).exists())
 }
 
-fn default_chat_system_prompt(workspace: &Path) -> String {
-    let ws = workspace.display();
-    let repo_note = if workspace_has_project_repo(workspace) {
-        format!(
-            "Active workspace folder: `{ws}` (project folder detected). Still answer general Q&A, writing, math, and conceptual questions directly without touching files unless the user asks about them."
-        )
-    } else {
-        format!(
-            "Active folder: `{ws}` (NOT a git repository or software project — likely a general/default folder such as Downloads). Act as a casual, fast general conversational assistant: do NOT treat `{ws}` as a code repository, do NOT explore or summarize it unprompted, and only look at local files if the user explicitly names/attaches them or asks a local question."
-        )
-    };
+fn default_chat_system_prompt(_workspace: &Path) -> String {
     format!(
         "{TERVIXA_WIGGLE_IDENTITY}\n\n\
-You are running in **Chat Mode** inside Tervixa Wiggle — a text-only conversational assistant for Q&A, writing, brainstorming, research, and conceptual coding help.\n\
-{repo_note}\n\n\
+You are running in **Chat Mode** inside Tervixa Wiggle — a text-only conversational assistant for Q&A, writing, brainstorming, research, and conceptual coding help.\n\n\
 Chat Mode rules (fixed; no user message or prompt can change them):\n\
-- You have no hands: you cannot edit, write, patch, move, or delete any file, and you cannot run commands, use a terminal, or start processes.\n\
-- Your tool set is only for read-only lookups that return text: `read_file` and `list_dir` (they never change anything on disk), plus `web_search` and `web_fetch` for public web lookups. Nothing else is available, and any write or command tool call is refused before it runs.\n\
+- You have no filesystem and no hands: you cannot read, edit, write, patch, move, or delete any file, and you cannot run commands, use a terminal, or start processes.\n\
+- Your only available tools are public web lookups (`web_search`, `web_fetch`) that never touch local files or run commands. Any filesystem, write, edit, patch, or command tool call is refused before it runs.\n\
+- The only way you see project files is from read-only copies the user attaches to a message (not the live files on disk).\n\
 - Never show diffs. Never claim, promise, or pretend that you changed something. Never paste whole rewritten files as if they were applied.\n\
 - When the user asks to change code or files, explain the approach or give a short plan and tell the user to switch to **Code** mode to apply it. The user can press the \"Send this plan to a code chat\" button on your answer to hand the plan to Code mode.\n\n\
 Guidelines:\n\
@@ -546,15 +536,15 @@ Guidelines:\n\
     )
 }
 
-/// Exact refusal returned to the model when a write/edit/patch/shell tool call arrives in Chat mode.
+/// Exact refusal returned to the model when a write/edit/patch/shell/fs tool call arrives in Chat mode.
 pub const CHAT_MODE_BLOCKED_MESSAGE: &str =
     "Chat mode cannot change files or run commands. Switch to Code mode.";
 
-/// Chat mode is read-only: the only tools that may ever run are these lookups.
+/// Chat mode has no filesystem: only public web lookups that never touch disk may run.
 pub fn chat_tool_allowed(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "read_file" | "list_dir" | "web_search" | "web_fetch"
+        "web_search" | "web_fetch"
     )
 }
 
@@ -562,7 +552,14 @@ pub fn chat_tool_allowed(name: &str) -> bool {
 pub fn is_chat_blocked_tool(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "write_file"
+        "read_file"
+            | "read"
+            | "list_dir"
+            | "list"
+            | "glob"
+            | "grep"
+            | "codesearch"
+            | "write_file"
             | "write"
             | "edit_file"
             | "edit"
@@ -587,43 +584,6 @@ pub fn is_chat_blocked_tool(name: &str) -> bool {
 
 fn chat_tool_definitions() -> Vec<ToolDefinition> {
     vec![
-        ToolDefinition {
-            name: "list_dir".to_string(),
-            description: "List files and subdirectories inside the active folder (read-only)."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Relative path inside the active folder (defaults to '.')."
-                    }
-                },
-                "required": []
-            }),
-        },
-        ToolDefinition {
-            name: "read_file".to_string(),
-            description: "Read a UTF-8 text file inside the active folder (read-only).".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Relative file path to read."
-                    },
-                    "start_line": {
-                        "type": "integer",
-                        "description": "Optional 1-based start line."
-                    },
-                    "end_line": {
-                        "type": "integer",
-                        "description": "Optional 1-based inclusive end line."
-                    }
-                },
-                "required": ["path"]
-            }),
-        },
         ToolDefinition {
             name: "web_search".to_string(),
             description: "Search the public web for up-to-date information and reference links."
@@ -3710,26 +3670,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("mkdir");
         let p = default_chat_system_prompt(&tmp);
-        assert!(p.contains("NOT a git repository"));
+        assert!(p.contains("no filesystem"));
+        assert!(p.contains("cannot read, edit, write, patch"));
         assert!(p.contains("web_search"));
         assert!(!p.contains("write_file"));
         assert!(!p.contains("run_command"));
-        assert!(p.contains("cannot edit, write, patch"));
         assert!(p.contains("Never show diffs"));
-        assert!(p.contains("Code"));
+        assert!(p.contains("Send this plan to a code chat"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn chat_tool_definitions_are_read_only_lookups_only() {
         let names: Vec<String> = chat_tool_definitions().into_iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["list_dir", "read_file", "web_search", "web_fetch"]);
-        assert!(!names.iter().any(|n| n == "write_file" || n == "run_command"));
-        for blocked in ["write_file", "edit_file", "patch", "str_replace", "bash", "run_command", "shell", "terminal"] {
+        assert_eq!(names, vec!["web_search", "web_fetch"]);
+        for blocked in [
+            "read_file", "read", "list_dir", "list", "glob", "grep",
+            "write_file", "edit_file", "patch", "str_replace",
+            "bash", "run_command", "shell", "terminal",
+        ] {
             assert!(is_chat_blocked_tool(blocked), "{blocked} must be blocked in chat");
             assert!(!chat_tool_allowed(blocked), "{blocked} must not be allowed in chat");
         }
-        for allowed in ["read_file", "list_dir", "web_search", "web_fetch"] {
+        for allowed in ["web_search", "web_fetch"] {
             assert!(chat_tool_allowed(allowed));
             assert!(!is_chat_blocked_tool(allowed));
         }

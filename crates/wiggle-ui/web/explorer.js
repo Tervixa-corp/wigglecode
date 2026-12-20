@@ -359,7 +359,7 @@ export function renderLocalBrowserHomeHtml(s) {
       </div>
     </div>
 
-    <div class="control-card overview-card">
+    ${(s.codeChatMode ?? 0) === 1 ? '' : `<div class="control-card overview-card">
       <div class="overview-card-head">
         <strong class="overview-card-title">AI Browser Automation (MCP)</strong>
         <span class="tab-badge" style="color:${pwMcp && pwMcp.enabled ? 'var(--ok)' : 'var(--faint)'}">${pwMcp ? (pwMcp.enabled ? 'Playwright ready' : 'Disabled') : 'Not set'}</span>
@@ -374,7 +374,7 @@ export function renderLocalBrowserHomeHtml(s) {
     <details class="local-browser-overview-drawer">
       <summary>Workspace &amp; Engine Overview</summary>
       ${renderOverview(s)}
-    </details>
+    </details>`}
   </div>`;
 }
 

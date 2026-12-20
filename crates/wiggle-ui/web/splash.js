@@ -1053,4 +1053,17 @@ export function playSplash({ replay = false } = {}) {
 window.__wigglePlaySplash = playSplash;
 
 // Boot immediately at initial page evaluation so first paint starts cleanly at t = 0
-playSplash({ replay: false });
+let _skipSplashOnBoot = false;
+try {
+  _skipSplashOnBoot = window.localStorage?.getItem('wiggle.showSplashScreen') === '0';
+} catch {}
+if (_skipSplashOnBoot) {
+  document.getElementById('wiggle-splash')?.remove();
+  window.__wiggleSplashActive = false;
+  try {
+    window.ipc?.postMessage?.(JSON.stringify({ type: 'splash_ready' }));
+    window.ipc?.postMessage?.(JSON.stringify({ type: 'splash_done' }));
+  } catch {}
+} else {
+  playSplash({ replay: false });
+}

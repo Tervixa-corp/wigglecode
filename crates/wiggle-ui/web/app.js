@@ -113,6 +113,16 @@ function prefillComposerAndFocus(text) {
   callRust('composer_edited', [val]);
 }
 
+function willOpenNewProjectModal(rawVal) {
+  if (!currentState || currentState.hasActiveProject) return false;
+  const trimmed = String(rawVal || '').trim();
+  if (!trimmed || trimmed === '/new' || trimmed === '/clear' || trimmed === '/model' || trimmed === '/help') {
+    return false;
+  }
+  const hasItems = Array.isArray(currentState.items) && currentState.items.length > 0;
+  return !hasItems;
+}
+
 function submitComposerValue(rawVal) {
   const val = String(rawVal ?? '');
   if ((currentState?.codeChatMode ?? 0) === 1 && val.trim().startsWith('!')) {
@@ -126,7 +136,7 @@ function submitComposerValue(rawVal) {
   }
   composerHistoryMode = false;
   showComposerHint('');
-  if (!isInlineComposerCommand(val)) {
+  if (!isInlineComposerCommand(val) && !willOpenNewProjectModal(val)) {
     playSendTransition(val);
     document.querySelectorAll('.composer-box').forEach((b) => b.classList.add('is-glow-off'));
   }
@@ -2021,10 +2031,10 @@ function patchTopBar(s) {
     <button type="button" class="icon-button quiet${s.sidebarOpen ? ' is-active' : ''}" data-action="toggle-sidebar" title="${s.sidebarOpen ? 'Collapse left sidebar (Ctrl+B)' : 'Expand left sidebar (Ctrl+B)'}" aria-label="${s.sidebarOpen ? 'Collapse left sidebar' : 'Expand left sidebar'}" aria-pressed="${s.sidebarOpen ? 'true' : 'false'}">${icon('panelLeft')}</button>
     <button type="button" class="icon-button quiet" data-action="nav-back" ${s.canGoBack ? '' : 'disabled'} title="Back">${icon('arrowLeft')}</button>
     <button type="button" class="icon-button quiet" data-action="nav-forward" ${s.canGoForward ? '' : 'disabled'} title="Forward">${icon('arrowRight')}</button>
-    <button type="button" class="studio-breadcrumb-pill" data-action="pick-project" title="${esc(s.workspaceFull || s.workspace)} · Switch workspace">
+    <button type="button" class="studio-breadcrumb-pill" data-action="${s.hasActiveProject ? 'pick-project' : 'open-new-project'}" title="${esc(s.hasActiveProject ? ((s.workspaceFull || s.workspace) + ' · Switch workspace') : 'Create or choose a project')}">
       ${icon('folderOpen')}
-      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.workspace || 'Workspace')}</span>
-      ${s.branch ? `<span class="crumb-sep">/</span><span class="crumb-branch">${esc(s.branch)}</span>` : ''}
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.hasActiveProject ? (s.workspace || 'Workspace') : 'New project')}</span>
+      ${s.hasActiveProject && s.branch ? `<span class="crumb-sep">/</span><span class="crumb-branch">${esc(s.branch)}</span>` : ''}
     </button>
     <div style="position:relative">
       <button type="button" class="studio-session-pill" data-action="toggle-thread-menu" title="Open sessions & tabs">
@@ -2424,16 +2434,16 @@ function patchComposerSection(s, isHome) {
           </div>`)
     : '';
 
-  const chipsHtml = (s.attachments && s.attachments.length) || (s.diffComments && s.diffComments.length)
+  const chipsHtml = (s.attachments && s.attachments.length) || (!isChatMode && s.diffComments && s.diffComments.length)
     ? `<div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px 12px 0">
         ${(s.attachments || []).map((a) => `<span class="attachment-chip" style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:var(--radius-round);background:var(--raised);border:1px solid var(--border);font-size:var(--font-size-label)">
           ${esc(a.label)}${isChatMode ? ' <span class="attachment-copy-tag" title="Chat mode uses a copy, not the live file">copy, not the live file</span>' : ''}
           <button type="button" style="border:0;background:none;color:var(--faint);cursor:pointer;padding:0" data-action="remove-attachment" data-val="${esc(a.value)}">✕</button>
         </span>`).join('')}
-        ${(s.diffComments || []).map((dc) => `<span class="comment-chip" style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:var(--radius-round);background:var(--raised);border:1px solid var(--border);font-size:var(--font-size-label)">
+        ${!isChatMode ? (s.diffComments || []).map((dc) => `<span class="comment-chip" style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:var(--radius-round);background:var(--raised);border:1px solid var(--border);font-size:var(--font-size-label)">
           ${esc(dc.label)}
           <button type="button" style="border:0;background:none;color:var(--faint);cursor:pointer;padding:0" data-action="remove-diff-comment" data-target="${esc(dc.value)}">✕</button>
-        </span>`).join('')}
+        </span>`).join('') : ''}
       </div>`
     : '';
 
@@ -2697,7 +2707,7 @@ function modelBrandIcon(val, label) {
     boxEl.classList.toggle('persistent-mode', (s.modeId || 'build') === 'persistent');
   }
   patchRegion('composer-chips-slot', chipsHtml);
-  patchRegion('composer-shell-pill-slot', isShellCmd ? `<div style="padding:6px 12px 0"><span class="shell-mode-pill">${icon('terminal')} ${isChatMode ? 'Quick shell command (!)' : 'ConPTY shell command (!)'}</span></div>` : '');
+  patchRegion('composer-shell-pill-slot', isShellCmd ? `<div style="padding:6px 12px 0"><span class="shell-mode-pill">${icon('terminal')} ConPTY shell command (!)</span></div>` : '');
 
   const inp = document.getElementById('composer-input');
   const nextComposer = s.composer || '';
@@ -2756,6 +2766,10 @@ function modelBrandIcon(val, label) {
     </button>
     ${localPopHtml}`);
 
+  const ringSlot = document.getElementById('composer-ring-slot');
+  if (ringSlot) {
+    ringSlot.style.display = isChatMode ? 'none' : '';
+  }
   const ringBtn = document.getElementById('composer-ring-btn');
   if (ringBtn) {
     const pct = Math.min(100, Math.max(0, Number(s.contextPercent) || 0));
@@ -2941,6 +2955,7 @@ function patchExplorerHead(s) {
     5: { label: 'Skills', icon: 'bookOpen' },
     6: { label: 'Tools', icon: 'layoutGrid' },
   };
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
   const activeMeta = metaMap[s.rightTab] || metaMap[6];
   const pills = [
     { id: 0, lbl: 'Web' },
@@ -2949,7 +2964,7 @@ function patchExplorerHead(s) {
     { id: 3, lbl: (s.changedFiles || []).length ? `Diff (${s.changedFiles.length})` : 'Diff' },
     { id: 4, lbl: 'Usage' },
     { id: 5, lbl: 'Skills' },
-  ];
+  ].filter((p) => !isChatMode || ![1, 2, 3].includes(p.id));
   patchRegion('explorer-head-slot', `<div class="explorer-head-title">
       ${icon(activeMeta.icon)}
       <span>${esc(activeMeta.label)}</span>
@@ -3134,6 +3149,11 @@ function wireDrawerBoundsSync() {
 
 function render(s) {
   currentState = s;
+  if (typeof s.showSplashScreen === 'boolean') {
+    try {
+      window.localStorage?.setItem('wiggle.showSplashScreen', s.showSplashScreen ? '1' : '0');
+    } catch {}
+  }
   if (typeof window.__wiggleSyncSplashBoot === 'function') {
     window.__wiggleSyncSplashBoot(s);
   }
@@ -3348,7 +3368,34 @@ function render(s) {
   }
   const rustModalHtml = renderModals(s);
   if (rustModalHtml) {
-    patchRegion('modals-slot', rustModalHtml);
+    if (currModalKey === 'newproject' && prevModalKey === 'newproject' && modalsSlot?.querySelector('.np-modal-backdrop')) {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = rustModalHtml;
+      const nextBody = tpl.content.querySelector('.np-modal-body');
+      const curBody = modalsSlot.querySelector('.np-modal-body');
+      const nextFoot = tpl.content.querySelector('.np-modal-foot');
+      const curFoot = modalsSlot.querySelector('.np-modal-foot');
+      if (nextBody && curBody && curBody.innerHTML !== nextBody.innerHTML) {
+        const hadFocus = document.activeElement?.id === 'new-project-name';
+        const selStart = hadFocus ? document.activeElement.selectionStart : null;
+        const selEnd = hadFocus ? document.activeElement.selectionEnd : null;
+        curBody.innerHTML = nextBody.innerHTML;
+        if (hadFocus) {
+          const inp = document.getElementById('new-project-name');
+          if (inp) {
+            inp.focus();
+            if (selStart !== null && selEnd !== null) {
+              try { inp.setSelectionRange(selStart, selEnd); } catch {}
+            }
+          }
+        }
+      }
+      if (nextFoot && curFoot && curFoot.innerHTML !== nextFoot.innerHTML) {
+        curFoot.innerHTML = nextFoot.innerHTML;
+      }
+    } else {
+      patchRegion('modals-slot', rustModalHtml);
+    }
   } else if (localPop.cmdk) {
     if (document.getElementById('wiggle-cmdk') && document.getElementById('cmdk-list')) {
       patchRegion('cmdk-list', renderCmdkListHtml(s));
@@ -3360,7 +3407,12 @@ function render(s) {
     patchRegion('modals-slot', '');
   }
   if (currModalKey && currModalKey !== prevModalKey && modalsSlot) {
-    playBackdropEnter(modalsSlot.querySelector('.modal-backdrop'));
+    if (currModalKey === 'newproject') {
+      // CSS @keyframes npScrimIn / npPanelIn with fill-mode:both handle frame-0 entrance with zero blink.
+      setTimeout(() => document.getElementById('new-project-name')?.focus(), 0);
+    } else {
+      playBackdropEnter(modalsSlot.querySelector('.modal-backdrop'));
+    }
   }
   prevModalKey = currModalKey;
 
@@ -3675,11 +3727,30 @@ document.addEventListener('click', (e) => {
       setProp('deleteConfirmOpen', false);
       break;
     }
+    case 'open-new-project':
+      setProp('projectPickerOpen', false);
+      setProp('newProjectOpen', true);
+      setProp('newProjectTab', 0);
+      setProp('newProjectTemplate', 'web');
+      break;
     case 'pick-new-project-folder': callRust('pick_new_project_folder'); break;
-    case 'new-project-tab': setProp('newProjectTab', Number(btn.getAttribute('data-tab'))); break;
+    case 'clear-new-project-folder':
+      setProp('newProjectFolder', '');
+      break;
+    case 'new-project-tab':
+      setProp('newProjectTab', Number(btn.getAttribute('data-tab')));
+      setTimeout(() => document.getElementById('new-project-name')?.focus(), 0);
+      break;
+    case 'select-new-project-template':
+      setProp('newProjectTemplate', btn.getAttribute('data-val') || 'web');
+      break;
     case 'create-new-project': {
-      const name = document.getElementById('new-project-name')?.value || currentState?.newProjectName || '';
-      const folder = currentState?.newProjectFolder || '';
+      const name = (document.getElementById('new-project-name')?.value || currentState?.newProjectName || '').trim();
+      const folder = (currentState?.newProjectFolder || '').trim();
+      if (!name && !folder) {
+        document.getElementById('new-project-name')?.focus();
+        break;
+      }
       callRust('create_new_project', [name, folder]);
       break;
     }
@@ -3739,7 +3810,7 @@ document.addEventListener('click', (e) => {
         break;
       }
       showComposerHint('');
-      if (!isInlineComposerCommand(promptText)) {
+      if (!isInlineComposerCommand(promptText) && !willOpenNewProjectModal(promptText)) {
         playSendTransition(promptText);
         document.querySelectorAll('.composer-box').forEach((b) => b.classList.add('is-glow-off'));
       }
@@ -3784,6 +3855,14 @@ document.addEventListener('click', (e) => {
     case 'set-approval': closeMenus(); callRust('set_approval_mode', [btn.getAttribute('data-mode') || 'suggest']); break;
     case 'set-persistent-max-hours': callRust('set_persistent_max_hours', [Number(btn.getAttribute('data-val') ?? 48)]); break;
     case 'toggle-persistent-keep-awake': callRust('set_persistent_keep_awake', [!currentState?.persistentKeepAwake]); break;
+    case 'toggle-show-splash-screen': {
+      const next = currentState?.showSplashScreen === false;
+      try {
+        window.localStorage?.setItem('wiggle.showSplashScreen', next ? '1' : '0');
+      } catch {}
+      callRust('set_show_splash_screen', [next]);
+      break;
+    }
     case 'persistent-pause-toggle': callRust('persistent_pause_toggle'); break;
     case 'persistent-stop': callRust('persistent_stop'); break;
     case 'persistent-resume': callRust('persistent_resume'); break;
@@ -4110,9 +4189,17 @@ document.addEventListener('input', (e) => {
     case 'new-file-input':
       setProp('newFileName', el.value, true);
       break;
-    case 'new-project-name':
+    case 'new-project-name': {
       setProp('newProjectName', el.value, true);
+      const createBtn = document.getElementById('new-project-create-btn');
+      if (createBtn) {
+        const ready = Boolean(el.value.trim() || (currentState?.newProjectFolder || '').trim());
+        createBtn.classList.toggle('is-ready', ready);
+        if (ready) createBtn.removeAttribute('aria-disabled');
+        else createBtn.setAttribute('aria-disabled', 'true');
+      }
       break;
+    }
     case 'diff-comment-draft-input':
       setProp('diffCommentDraft', el.value, true);
       break;

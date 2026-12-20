@@ -1852,14 +1852,8 @@ html, body, #root {
   animation: wigglePopMorphIn 400ms cubic-bezier(0.22, 1, 0.36, 1);
   transform-origin: top center;
 }
-.modal-backdrop {
-  background: var(--scrim);
-  backdrop-filter: blur(8px);
-  animation: wiggleBackdropIn 440ms ease-out;
-}
-.modal {
-  animation: wiggleModalMorphIn 500ms cubic-bezier(0.22, 1, 0.36, 1);
-}
+/* Modal backdrop and panel animations are owned exclusively by studio.css + motion.js
+   so legacy blur(8px) / 440ms wiggleBackdropIn rules never stack, blink, or replay on exit. */
 .toast {
   animation: wiggleToastSlideIn 460ms cubic-bezier(0.22, 1, 0.36, 1);
 }

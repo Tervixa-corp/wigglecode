@@ -575,12 +575,24 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
 {
     let app = app.clone();
     ui.on_pick_new_project_folder(move || {
-        let (tx, ws) = {
+        let (tx, start_dir) = {
             let s = app.borrow();
-            (s.bg_tx.clone(), s.settings.workspace())
+            let base = if s.settings.has_explicit_project() {
+                s.settings.workspace()
+            } else {
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(PathBuf::from)
+                    .map(|h| {
+                        let docs = h.join("Documents");
+                        if docs.is_dir() { docs } else { h }
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."))
+            };
+            (s.bg_tx.clone(), base)
         };
         std::thread::spawn(move || {
-            if let Some(folder) = core::workspace::pick_folder(&ws) {
+            if let Some(folder) = core::workspace::pick_folder(&start_dir) {
                 let _ = tx.send(BgTaskEvent::PickedNewProjectFolder(folder));
             }
         });
@@ -610,41 +622,160 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_create_new_project(move |name, folder| {
         let Some(ui) = weak.upgrade() else { return };
         let name = name.to_string().trim().to_string();
-        if name.is_empty() {
-            show_notice(&ui, "Project name is required", true);
+        let folder_raw = folder.to_string().trim().to_string();
+        let tab = ui.get_new_project_tab();
+        let template_id = ui.get_new_project_template().to_string();
+        if name.is_empty() && folder_raw.is_empty() {
+            show_notice(&ui, "Enter a project name or choose a folder", true);
             return;
         }
-        let parent = if folder.to_string().trim().is_empty() {
-            app.borrow().settings.workspace()
-        } else {
-            PathBuf::from(folder.to_string())
-        };
         let safe_name: String = name
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
-        let project_path = parent.join(safe_name.trim());
-        let _ = std::fs::create_dir_all(&project_path);
+        let safe_name = safe_name.trim().trim_matches('.').to_string();
+        let project_path = if !safe_name.is_empty() {
+            let parent = if folder_raw.is_empty() {
+                core::settings::default_projects_root()
+            } else {
+                PathBuf::from(&folder_raw)
+            };
+            parent.join(&safe_name)
+        } else {
+            let chosen = PathBuf::from(&folder_raw);
+            if core::settings::is_unassigned_workspace(&chosen) {
+                show_notice(&ui, "Please choose a dedicated project folder (not your home or system directory)", true);
+                return;
+            }
+            chosen
+        };
+        if let Err(err) = std::fs::create_dir_all(&project_path) {
+            show_notice(&ui, &format!("Could not create project folder: {err}"), true);
+            return;
+        }
+        if tab == 1 {
+            let proj_title = project_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "project".to_string());
+            let is_empty = std::fs::read_dir(&project_path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if is_empty {
+                match template_id.as_str() {
+                    "python" => {
+                        let _ = std::fs::write(
+                            project_path.join("main.py"),
+                            format!("def main():\n    print(\"Hello from {proj_title}!\")\n\n\nif __name__ == \"__main__\":\n    main()\n"),
+                        );
+                        let _ = std::fs::write(
+                            project_path.join("README.md"),
+                            format!("# {proj_title}\n\nPython starter project created with wigglecode.\n"),
+                        );
+                    }
+                    "node" => {
+                        let slug = proj_title.to_lowercase().replace(' ', "-");
+                        let _ = std::fs::write(
+                            project_path.join("package.json"),
+                            format!("{{\n  \"name\": \"{slug}\",\n  \"version\": \"1.0.0\",\n  \"type\": \"module\",\n  \"scripts\": {{\n    \"start\": \"node index.js\"\n  }}\n}}\n"),
+                        );
+                        let _ = std::fs::write(
+                            project_path.join("index.js"),
+                            format!("console.log('Hello from {proj_title}!');\n"),
+                        );
+                    }
+                    "rust" => {
+                        let slug: String = proj_title
+                            .to_lowercase()
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                            .collect();
+                        let _ = std::fs::create_dir_all(project_path.join("src"));
+                        let _ = std::fs::write(
+                            project_path.join("Cargo.toml"),
+                            format!("[package]\nname = \"{slug}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+                        );
+                        let _ = std::fs::write(
+                            project_path.join("src").join("main.rs"),
+                            format!("fn main() {{\n    println!(\"Hello from {proj_title}!\");\n}}\n"),
+                        );
+                    }
+                    _ => {
+                        let _ = std::fs::write(
+                            project_path.join("index.html"),
+                            format!("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n  <title>{proj_title}</title>\n  <link rel=\"stylesheet\" href=\"styles.css\" />\n</head>\n<body>\n  <main>\n    <h1>{proj_title}</h1>\n    <p>Ready to build.</p>\n  </main>\n  <script src=\"app.js\"></script>\n</body>\n</html>\n"),
+                        );
+                        let _ = std::fs::write(
+                            project_path.join("styles.css"),
+                            "body { font-family: system-ui, sans-serif; background: #0c0d10; color: #f5f7fa; display: grid; place-items: center; min-height: 100vh; margin: 0; }\n",
+                        );
+                        let _ = std::fs::write(
+                            project_path.join("app.js"),
+                            format!("console.log('{proj_title} ready');\n"),
+                        );
+                    }
+                }
+            }
+        }
         {
             let mut state = app.borrow_mut();
             let active_idx = state.active;
             let active_key = state.active_key.clone();
-            if let Some(sess) = state.store.sessions.get_mut(active_idx) {
-                sess.cwd = project_path.display().to_string();
-            }
-            if let Some(rt) = state.runtimes.get_mut(&active_key) {
-                rt.cwd = project_path.clone();
-            }
             let folder_str = project_path.display().to_string();
-            state.settings.last_workspace = folder_str.clone();
-            state.settings.recent_workspaces.retain(|w| !w.eq_ignore_ascii_case(&folder_str));
-            state.settings.recent_workspaces.insert(0, folder_str);
-            state.settings.recent_workspaces.truncate(10);
-            state.persist_settings();
+            if let Some(sess) = state.store.sessions.get_mut(active_idx) {
+                sess.cwd = folder_str.clone();
+            }
+            let (is_chat_mode, model, chat_model, chat_effort) = (
+                state.code_chat_mode == 1,
+                engine_model(&state.settings),
+                state.chat_model.clone(),
+                state.chat_effort.clone(),
+            );
+            if let Some(rt) = state.runtimes.get_mut(&active_key) {
+                let cwd_changed = rt.cwd != project_path;
+                rt.cwd = project_path.clone();
+                if let Some(fc) = rt.fast_chat.as_ref() {
+                    fc.set_workspace(project_path.clone());
+                }
+                if cwd_changed {
+                    rt.engine = None;
+                    if is_chat_mode {
+                        if !engine::fast_chat::is_kilo_free_model(&chat_model) {
+                            let worker = engine::worker::EngineWorker::start_with(
+                                engine::worker::InitialSession::New {
+                                    workspace: project_path.clone(),
+                                    model: Some(chat_model),
+                                },
+                            );
+                            worker.set_config("mode", "chat");
+                            if !chat_effort.is_empty() {
+                                worker.set_config("effort", chat_effort);
+                            }
+                            rt.engine = Some(worker);
+                        }
+                    } else {
+                        rt.engine = Some(engine::worker::EngineWorker::start_with(
+                            engine::worker::InitialSession::New {
+                                workspace: project_path.clone(),
+                                model,
+                            },
+                        ));
+                    }
+                }
+            }
+            activate_workspace_views_only(&mut state, &ui, project_path.clone());
             state.persist_sessions();
             ui.set_new_project_open(false);
             ui.set_new_project_name("".into());
             ui.set_new_project_folder("".into());
+            ui.set_new_project_tab(0);
+            ui.set_new_project_template("web".into());
         }
         let pending = app.borrow_mut().pending_new_project_prompt.take();
         refresh(&ui, &app.borrow());
@@ -2225,6 +2356,18 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         state.settings.persistent_keep_awake = enabled;
         state.persist_settings();
         sync_persistent_keep_awake(&mut state);
+        refresh(&ui, &state);
+    });
+}
+
+{
+    let app = app.clone();
+    let weak = ui.as_weak();
+    ui.on_set_show_splash_screen(move |enabled| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut state = app.borrow_mut();
+        state.settings.show_splash_screen = enabled;
+        state.persist_settings();
         refresh(&ui, &state);
     });
 }

@@ -119,7 +119,10 @@ export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDuration
   ghost.style.height = `${rect.height}px`;
   ghost.style.margin = '0';
   ghost.style.pointerEvents = 'none';
-  ghost.style.contain = 'layout style paint';
+  ghost.style.animation = 'none';
+  if (variant !== 'modal-backdrop') {
+    ghost.style.contain = 'layout style paint';
+  }
 
   // Preserve trigger origin for popover exits if present
   const ox = sourceEl.style.getPropertyValue('--origin-x');
@@ -138,7 +141,7 @@ export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDuration
     'panel-back': 195,
     'popover': 155,
     'tab-chip': 170,
-    'modal-backdrop': 185,
+    'modal-backdrop': 190,
   };
   const dur = customDurationMs || defaultDurs[variant] || 200;
 
@@ -171,28 +174,36 @@ export function spawnExitGhost(sourceEl, variant = 'screen-fade', customDuration
         { opacity: 0, transform: 'scale(0.78) translate3d(0, 2px, 0)', filter: 'blur(5px)' },
       ],
       'modal-backdrop': [
-        { opacity: 1, backdropFilter: 'blur(10px)' },
-        { opacity: 0, backdropFilter: 'blur(0px)' },
+        { opacity: 1 },
+        { opacity: 0 },
       ],
     };
-    const frames = keyframesByVariant[variant] || keyframesByVariant['screen-fade'];
+    const hasScrimChild = variant === 'modal-backdrop' && Boolean(ghost.querySelector('.np-modal-scrim'));
+    const frames = hasScrimChild
+      ? [{ opacity: 1 }, { opacity: 1 }]
+      : (keyframesByVariant[variant] || keyframesByVariant['screen-fade']);
     const anim = ghost.animate(frames, { duration: dur, easing: EASING_EXIT, fill: 'forwards' });
     if (variant === 'modal-backdrop') {
+      const scrim = ghost.querySelector('.np-modal-scrim');
+      if (scrim && typeof scrim.animate === 'function') {
+        scrim.style.animation = 'none';
+        scrim.animate(
+          [{ opacity: 1 }, { opacity: 0 }],
+          { duration: dur, easing: EASING_EXIT, fill: 'forwards' }
+        );
+      }
       const panel = ghost.querySelector('.modal-panel');
       if (panel && typeof panel.animate === 'function') {
+        panel.style.animation = 'none';
         panel.animate(
           [
             {
               opacity: 1,
               transform: 'scale(1) translate3d(0, 0, 0)',
-              filter: 'blur(0px)',
-              clipPath: 'inset(0% 0% 0% 0% round 16px)',
             },
             {
               opacity: 0,
-              transform: 'scale(0.935) translate3d(0, 10px, 0)',
-              filter: 'blur(9px)',
-              clipPath: 'inset(4% 3% 4% 3% round 22px)',
+              transform: 'scale(0.97) translate3d(0, 6px, 0)',
             },
           ],
           { duration: dur, easing: EASING_EXIT, fill: 'forwards' }
@@ -250,20 +261,16 @@ export function playEnterMorph(el, variant = 'screen', customDurationMs = 0) {
       ],
     },
     'modal': {
-      dur: 270,
-      easing: EASING_SPRING,
+      dur: 135,
+      easing: EASING_MORPH,
       frames: [
         {
           opacity: 0,
-          transform: 'scale(0.92) translate3d(0, 14px, 0)',
-          filter: 'blur(10px)',
-          clipPath: 'inset(4% 3% 4% 3% round 22px)',
+          transform: 'scale(0.965) translate3d(0, 8px, 0)',
         },
         {
           opacity: 1,
           transform: 'scale(1) translate3d(0, 0, 0)',
-          filter: 'blur(0px)',
-          clipPath: 'inset(0% 0% 0% 0% round 16px)',
         },
       ],
     },
@@ -304,16 +311,16 @@ export function playBackdropEnter(backdropEl) {
     backdropEl,
     backdropEl.animate(
       [
-        { opacity: 0, backdropFilter: 'blur(0px)' },
-        { opacity: 1, backdropFilter: 'blur(10px)' },
+        { opacity: 0 },
+        { opacity: 1 },
       ],
-      { duration: 235, easing: EASING_SPRING, fill: 'none' }
+      { duration: 120, easing: EASING_MORPH, fill: 'both' }
     )
   );
   const panel = backdropEl.querySelector('.modal-panel');
   if (panel) {
     playEnterMorph(panel, 'modal');
-    staggerReveal(panel, '.cmdk-item, .project-picker-row, .modal-body > *', 18, 8);
+    staggerReveal(panel, '.cmdk-item, .project-picker-row', 18, 8);
   }
 }
 

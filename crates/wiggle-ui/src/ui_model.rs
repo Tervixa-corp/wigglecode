@@ -638,6 +638,7 @@ pub struct UiSnapshot {
     pub auto_compact_threshold: i32,
     pub persistent_max_hours: i32,
     pub persistent_keep_awake: bool,
+    pub show_splash_screen: bool,
     pub persistent_active: bool,
     pub persistent_status: SharedString,
     pub persistent_phase: SharedString,
@@ -658,6 +659,7 @@ pub struct UiSnapshot {
     pub settings_open: bool,
     pub settings_section: i32,
     pub project_picker_open: bool,
+    pub has_active_project: bool,
     pub new_project_open: bool,
     pub new_project_name: SharedString,
     pub delete_confirm_open: bool,
@@ -665,6 +667,7 @@ pub struct UiSnapshot {
     pub delete_confirm_target: SharedString,
     pub new_project_folder: SharedString,
     pub new_project_tab: i32,
+    pub new_project_template: SharedString,
     pub help_modal_open: bool,
     pub search_focus_tick: i32,
     pub composer_focus_tick: i32,
@@ -814,6 +817,7 @@ impl Default for UiSnapshot {
             auto_compact_threshold: 80,
             persistent_max_hours: 48,
             persistent_keep_awake: true,
+            show_splash_screen: true,
             persistent_active: false,
             persistent_status: "idle".into(),
             persistent_phase: "".into(),
@@ -834,6 +838,7 @@ impl Default for UiSnapshot {
             settings_open: false,
             settings_section: 0,
             project_picker_open: false,
+            has_active_project: false,
             new_project_open: false,
             new_project_name: SharedString::default(),
             delete_confirm_open: false,
@@ -841,6 +846,7 @@ impl Default for UiSnapshot {
             delete_confirm_target: SharedString::default(),
             new_project_folder: SharedString::default(),
             new_project_tab: 0,
+            new_project_template: SharedString::from("web"),
             help_modal_open: false,
             search_focus_tick: 0,
             composer_focus_tick: 0,
@@ -974,6 +980,7 @@ struct CallbackRegistry {
     set_auto_compact_threshold: CbI32,
     set_persistent_max_hours: CbI32,
     set_persistent_keep_awake: CbBool,
+    set_show_splash_screen: CbBool,
     persistent_pause_toggle: Cb0,
     persistent_stop: Cb0,
     persistent_resume: Cb0,
@@ -1266,6 +1273,7 @@ impl AppWindow {
             "settingsOpen" | "settings_open" => set_if_diff!(d.settings_open, b(v)),
             "settingsSection" | "settings_section" => set_if_diff!(d.settings_section, i(v)),
             "projectPickerOpen" | "project_picker_open" => set_if_diff!(d.project_picker_open, b(v)),
+            "hasActiveProject" | "has_active_project" => set_if_diff!(d.has_active_project, b(v)),
             "newProjectOpen" | "new_project_open" => set_if_diff!(d.new_project_open, b(v)),
             "newProjectName" | "new_project_name" => set_if_diff!(d.new_project_name, s(v)),
             "deleteConfirmOpen" | "delete_confirm_open" => set_if_diff!(d.delete_confirm_open, b(v)),
@@ -1273,6 +1281,7 @@ impl AppWindow {
             "deleteConfirmTarget" | "delete_confirm_target" => set_if_diff!(d.delete_confirm_target, s(v)),
             "newProjectFolder" | "new_project_folder" => set_if_diff!(d.new_project_folder, s(v)),
             "newProjectTab" | "new_project_tab" => set_if_diff!(d.new_project_tab, i(v)),
+            "newProjectTemplate" | "new_project_template" => set_if_diff!(d.new_project_template, s(v)),
             "helpModalOpen" | "help_modal_open" => set_if_diff!(d.help_modal_open, b(v)),
             "slashMenuOpen" | "slash_menu_open" => set_if_diff!(d.slash_menu_open, b(v)),
             "mentionMenuOpen" | "mention_menu_open" => set_if_diff!(d.mention_menu_open, b(v)),
@@ -1369,6 +1378,7 @@ impl AppWindow {
             "set_auto_compact_threshold" | "setAutoCompactThreshold" => self.invoke_set_auto_compact_threshold(i32_arg(0)),
             "set_persistent_max_hours" | "setPersistentMaxHours" => self.invoke_set_persistent_max_hours(i32_arg(0)),
             "set_persistent_keep_awake" | "setPersistentKeepAwake" => self.invoke_set_persistent_keep_awake(bool_arg(0)),
+            "set_show_splash_screen" | "setShowSplashScreen" => self.invoke_set_show_splash_screen(bool_arg(0)),
             "persistent_pause_toggle" | "persistentPauseToggle" => self.invoke_persistent_pause_toggle(),
             "persistent_stop" | "persistentStop" => self.invoke_persistent_stop(),
             "persistent_resume" | "persistentResume" => self.invoke_persistent_resume(),
@@ -1559,6 +1569,7 @@ impl AppWindow {
     prop_acc!(get_auto_compact_threshold, set_auto_compact_threshold, auto_compact_threshold, i32);
     prop_acc!(get_persistent_max_hours, set_persistent_max_hours, persistent_max_hours, i32);
     prop_acc!(get_persistent_keep_awake, set_persistent_keep_awake, persistent_keep_awake, bool);
+    prop_acc!(get_show_splash_screen, set_show_splash_screen, show_splash_screen, bool);
     prop_acc!(get_persistent_active, set_persistent_active, persistent_active, bool);
     prop_acc!(get_persistent_status, set_persistent_status, persistent_status, SharedString);
     prop_acc!(get_persistent_phase, set_persistent_phase, persistent_phase, SharedString);
@@ -1579,6 +1590,7 @@ impl AppWindow {
     prop_acc!(get_settings_open, set_settings_open, settings_open, bool);
     prop_acc!(get_settings_section, set_settings_section, settings_section, i32);
     prop_acc!(get_project_picker_open, set_project_picker_open, project_picker_open, bool);
+    prop_acc!(get_has_active_project, set_has_active_project, has_active_project, bool);
     prop_acc!(get_new_project_open, set_new_project_open, new_project_open, bool);
     prop_acc!(get_new_project_name, set_new_project_name, new_project_name, SharedString);
     prop_acc!(get_delete_confirm_open, set_delete_confirm_open, delete_confirm_open, bool);
@@ -1586,6 +1598,7 @@ impl AppWindow {
     prop_acc!(get_delete_confirm_target, set_delete_confirm_target, delete_confirm_target, SharedString);
     prop_acc!(get_new_project_folder, set_new_project_folder, new_project_folder, SharedString);
     prop_acc!(get_new_project_tab, set_new_project_tab, new_project_tab, i32);
+    prop_acc!(get_new_project_template, set_new_project_template, new_project_template, SharedString);
     prop_acc!(get_help_modal_open, set_help_modal_open, help_modal_open, bool);
     prop_acc!(get_search_focus_tick, set_search_focus_tick, search_focus_tick, i32);
     prop_acc!(get_composer_focus_tick, set_composer_focus_tick, composer_focus_tick, i32);
@@ -1705,6 +1718,7 @@ impl AppWindow {
     cb_1!(on_set_auto_compact_threshold, invoke_set_auto_compact_threshold, set_auto_compact_threshold, i32);
     cb_1!(on_set_persistent_max_hours, invoke_set_persistent_max_hours, set_persistent_max_hours, i32);
     cb_1!(on_set_persistent_keep_awake, invoke_set_persistent_keep_awake, set_persistent_keep_awake, bool);
+    cb_1!(on_set_show_splash_screen, invoke_set_show_splash_screen, set_show_splash_screen, bool);
     cb_0!(on_persistent_pause_toggle, invoke_persistent_pause_toggle, persistent_pause_toggle);
     cb_0!(on_persistent_stop, invoke_persistent_stop, persistent_stop);
     cb_0!(on_persistent_resume, invoke_persistent_resume, persistent_resume);

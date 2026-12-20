@@ -77,6 +77,7 @@ function renderSettingsBody(s, sec) {
         </div>
       </div>
       ${switchRow('Keep PC awake in Persistent Mode', 'Prevent system sleep while 48h+ autonomous invention cycles are running.', s.persistentKeepAwake !== false, 'toggle-persistent-keep-awake')}
+      ${switchRow('Show startup splash screen', 'Play the opening animation when launching wigglecode.', s.showSplashScreen !== false, 'toggle-show-splash-screen')}
       ${switchRow('Compact density', 'Tighten sidebar and tree row heights for high information density.', s.isCompact, 'toggle-compact-density')}
       ${switchRow('Strong border contrast', 'Crisper panel dividers and edge contrast.', s.isHighContrast, 'toggle-high-contrast')}
     </div>
@@ -563,32 +564,51 @@ export function renderModals(s) {
 
   if (s.newProjectOpen) {
     const tab = s.newProjectTab ?? 0;
-    return `<div class="modal-backdrop" data-action="close-new-project">
-      <div class="modal modal-panel" style="max-width:460px">
-        <div class="modal-head">
-          <div class="modal-heading"><h3 class="modal-title">New project</h3></div>
-          <button type="button" class="icon-button" data-action="close-new-project" aria-label="Close">${icon('x')}</button>
+    const tpl = s.newProjectTemplate || 'web';
+    const rawName = (s.newProjectName || '').trim();
+    const rawFolder = (s.newProjectFolder || '').trim();
+    const canCreate = Boolean(rawName || rawFolder);
+    const templates = [
+      { id: 'web', label: 'Web App', desc: 'HTML, CSS & JS starter' },
+      { id: 'python', label: 'Python', desc: 'main.py & README' },
+      { id: 'node', label: 'Node.js', desc: 'package.json & index.js' },
+      { id: 'rust', label: 'Rust CLI', desc: 'Cargo.toml & src/main.rs' },
+    ];
+    return `<div class="modal-backdrop np-modal-backdrop" data-action="close-new-project">
+      <div class="np-modal-scrim" aria-hidden="true"></div>
+      <div class="modal-panel np-modal-panel" role="dialog" aria-modal="true" aria-label="New project">
+        <div class="np-modal-head">
+          <h3 class="np-modal-title">New project</h3>
+          <button type="button" class="np-close-btn" data-action="close-new-project" aria-label="Close">${icon('x')}</button>
         </div>
-        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
-          <div style="display:flex;gap:6px">
-            <button type="button" class="btn ${tab === 0 ? 'primary' : ''}" data-action="new-project-tab" data-tab="0" style="flex:1;margin:0">From scratch</button>
-            <button type="button" class="btn" data-action="new-project-tab" data-tab="1" style="flex:1;margin:0" disabled>Template</button>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:6px">
-            <label style="font-size:var(--font-size-label);color:var(--muted)">Project name</label>
-            <input id="new-project-name" class="control-input" type="text" placeholder="Project name" value="${esc(s.newProjectName || '')}" />
-          </div>
-          <div style="display:flex;flex-direction:column;gap:6px">
-            <label style="font-size:var(--font-size-label);color:var(--muted)">Choose folder</label>
-            <button type="button" class="btn" data-action="pick-new-project-folder" style="display:flex;align-items:center;gap:8px;justify-content:flex-start;margin:0;width:100%">
-              ${icon('folderOpen')}
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.newProjectFolder || 'Choose folder')}</span>
+        <div class="np-modal-body">
+          <div class="np-seg" role="tablist" aria-label="Project source">
+            <button type="button" role="tab" aria-selected="${tab === 0 ? 'true' : 'false'}" class="np-seg-btn${tab === 0 ? ' is-active' : ''}" data-action="new-project-tab" data-tab="0">
+              ${icon('plus')}
+              <span>From scratch</span>
+            </button>
+            <button type="button" role="tab" aria-selected="${tab === 1 ? 'true' : 'false'}" class="np-seg-btn${tab === 1 ? ' is-active' : ''}" data-action="new-project-tab" data-tab="1">
+              ${icon('layoutGrid')}
+              <span>Template</span>
             </button>
           </div>
+          ${tab === 1 ? `<div class="np-tpl-grid">
+            ${templates.map((t) => `<button type="button" class="np-tpl-card${tpl === t.id ? ' is-active' : ''}" data-action="select-new-project-template" data-val="${t.id}">
+              <span class="np-tpl-name">${esc(t.label)}</span>
+              <span class="np-tpl-desc">${esc(t.desc)}</span>
+            </button>`).join('')}
+          </div>` : ''}
+          <input id="new-project-name" class="np-name-input" type="text" placeholder="Project name" autocomplete="off" value="${esc(s.newProjectName || '')}" />
+          <div class="np-folder-row">
+            <button type="button" class="np-folder-btn${rawFolder ? ' has-folder' : ''}" data-action="pick-new-project-folder" title="${esc(rawFolder || 'Choose a folder on your PC')}">
+              ${icon('folder')}
+              <span class="np-folder-label">${esc(rawFolder || 'Choose folder')}</span>
+            </button>
+            ${rawFolder ? `<button type="button" class="np-folder-clear" data-action="clear-new-project-folder" title="Clear folder" aria-label="Clear folder">${icon('x')}</button>` : ''}
+          </div>
         </div>
-        <div class="modal-foot" style="display:flex;justify-content:flex-end;gap:8px">
-          <button type="button" class="btn" data-action="close-new-project" style="margin:0">Cancel</button>
-          <button type="button" class="btn primary" data-action="create-new-project" style="margin:0">Create project</button>
+        <div class="np-modal-foot">
+          <button type="button" id="new-project-create-btn" class="np-create-btn${canCreate ? ' is-ready' : ''}" data-action="create-new-project" ${canCreate ? '' : 'aria-disabled="true"'}>Create project</button>
         </div>
       </div>
     </div>`;

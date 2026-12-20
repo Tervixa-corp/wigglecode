@@ -43,6 +43,8 @@ pub struct Settings {
     pub persistent_auto_approve: bool,
     /// Prevent Windows from sleeping while Persistent Mode is actively running.
     pub persistent_keep_awake: bool,
+    /// Show the animated startup splash screen when launching the app.
+    pub show_splash_screen: bool,
     pub daily_date: String,
     pub daily_secs: u64,
     pub show_changed_files: bool,
@@ -81,6 +83,7 @@ impl Default for Settings {
             persistent_max_hours: 48,
             persistent_auto_approve: true,
             persistent_keep_awake: true,
+            show_splash_screen: true,
             daily_date: String::new(),
             daily_secs: 0,
             show_changed_files: true,
@@ -153,6 +156,10 @@ impl Settings {
         root.insert(
             "persistentKeepAwake".into(),
             Value::Bool(self.persistent_keep_awake),
+        );
+        root.insert(
+            "showSplashScreen".into(),
+            Value::Bool(self.show_splash_screen),
         );
         root.insert("dailyDate".into(), Value::String(self.daily_date.clone()));
         root.insert("dailySecs".into(), Value::Number(self.daily_secs.into()));
@@ -255,6 +262,9 @@ impl Settings {
         if let Some(ka) = value.get("persistentKeepAwake").and_then(Value::as_bool) {
             self.persistent_keep_awake = ka;
         }
+        if let Some(ss) = value.get("showSplashScreen").and_then(Value::as_bool) {
+            self.show_splash_screen = ss;
+        }
         self.daily_date = text(value, "dailyDate").unwrap_or_default();
         if let Some(ds) = value.get("dailySecs").and_then(Value::as_u64) {
             self.daily_secs = ds;
@@ -266,7 +276,7 @@ impl Settings {
             self.recent_workspaces = arr
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
-                .filter(|p| !p.is_empty())
+                .filter(|p| !p.is_empty() && !is_unassigned_workspace(Path::new(p)))
                 .collect();
         }
         if let Some(arr) = value.get("pinnedProjects").and_then(Value::as_array) {
@@ -297,7 +307,12 @@ impl Settings {
         if let Some(sv) = value.get("diffSplitView").and_then(Value::as_bool) {
             self.diff_split_view = sv;
         }
-        self.last_workspace = text(value, "lastWorkspace").unwrap_or_default();
+        let raw_last = text(value, "lastWorkspace").unwrap_or_default();
+        self.last_workspace = if !raw_last.is_empty() && is_unassigned_workspace(Path::new(&raw_last)) {
+            String::new()
+        } else {
+            raw_last
+        };
         if let Some(zoom) = value.get("uiZoom").and_then(Value::as_i64) {
             self.ui_zoom = zoom.clamp(50, 250);
         }
@@ -348,24 +363,44 @@ impl Settings {
         }
     }
 
+    /// Returns true only when the user has explicitly created or selected a real
+    /// project folder (never a system dir, install dir, or bare home directory).
+    pub fn has_explicit_project(&self) -> bool {
+        let last = self.last_workspace.trim();
+        if !last.is_empty() {
+            let p = Path::new(last);
+            if p.is_dir() && !is_unassigned_workspace(p) {
+                return true;
+            }
+        }
+        self.recent_workspaces.iter().any(|w| {
+            let trimmed = w.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let p = Path::new(trimmed);
+            p.is_dir() && !is_unassigned_workspace(p)
+        })
+    }
+
     /// Workspace path shown in the sidebar header. Avoids Windows system dirs
     /// (e.g. `C:\Windows\System32` when launched from shortcuts), falling back
     /// cleanly to the most recent project or the user's home/Downloads folder.
     pub fn workspace(&self) -> PathBuf {
         if !self.last_workspace.is_empty() {
             let candidate = PathBuf::from(&self.last_workspace);
-            if candidate.is_dir() && !is_system_workspace(&candidate) {
+            if candidate.is_dir() && !is_unassigned_workspace(&candidate) {
                 return candidate;
             }
         }
         for recent in &self.recent_workspaces {
             let candidate = PathBuf::from(recent);
-            if candidate.is_dir() && !is_system_workspace(&candidate) {
+            if candidate.is_dir() && !is_unassigned_workspace(&candidate) {
                 return candidate;
             }
         }
         if let Ok(cwd) = std::env::current_dir() {
-            if cwd.is_dir() && !is_system_workspace(&cwd) {
+            if cwd.is_dir() && !is_unassigned_workspace(&cwd) {
                 return cwd;
             }
         }
@@ -392,6 +427,46 @@ impl Settings {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| workspace.display().to_string())
     }
+}
+
+pub fn is_bare_home_dir(p: &Path) -> bool {
+    let norm = |path: &Path| {
+        path.to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_string()
+    };
+    let target = norm(p);
+    if target.is_empty() {
+        return false;
+    }
+    for var in ["USERPROFILE", "HOME"] {
+        if let Some(val) = std::env::var_os(var) {
+            if target == norm(Path::new(&val)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_unassigned_workspace(p: &Path) -> bool {
+    is_system_workspace(p) || is_bare_home_dir(p)
+}
+
+/// Default parent directory where new projects created "From scratch" live when
+/// the user does not pick a custom parent folder.
+pub fn default_projects_root() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let docs = home.join("Documents");
+    if docs.is_dir() {
+        return docs.join("Wiggle Projects");
+    }
+    home.join("Wiggle Projects")
 }
 
 fn is_system_workspace(p: &Path) -> bool {
@@ -491,6 +566,25 @@ mod tests {
         assert!(is_system_workspace(Path::new(r"C:\Users\Remya\AppData\Local\Programs\Wiggle")));
         assert!(is_system_workspace(Path::new(r"C:\Users\Remya\AppData\Local\Programs\wigglecode")));
         assert!(!is_system_workspace(Path::new(r"C:\Users\Remya\Downloads\wiggle-ai")));
+    }
+
+    #[test]
+    fn bare_home_dir_is_not_treated_as_explicit_project() {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .expect("home env var");
+        let home_str = PathBuf::from(&home).display().to_string();
+        assert!(is_bare_home_dir(Path::new(&home_str)));
+        assert!(is_unassigned_workspace(Path::new(&home_str)));
+
+        let mut s = Settings::default();
+        s.read_from(&serde_json::json!({
+            "lastWorkspace": home_str,
+            "recentWorkspaces": [home_str]
+        }));
+        assert!(s.last_workspace.is_empty());
+        assert!(s.recent_workspaces.is_empty());
+        assert!(!s.has_explicit_project());
     }
 
     #[test]

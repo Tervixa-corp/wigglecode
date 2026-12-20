@@ -860,12 +860,13 @@ impl App {
         let active_ws = self.settings.workspace().display().to_string();
         let needle = self.query.trim().to_lowercase();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        let has_explicit_ws = !self.settings.last_workspace.trim().is_empty()
-            || self
-                .settings
-                .recent_workspaces
-                .iter()
-                .any(|w| w.trim().eq_ignore_ascii_case(&active_ws));
+        let has_explicit_ws = !core::settings::is_unassigned_workspace(Path::new(&active_ws))
+            && (!self.settings.last_workspace.trim().is_empty()
+                || self
+                    .settings
+                    .recent_workspaces
+                    .iter()
+                    .any(|w| w.trim().eq_ignore_ascii_case(&active_ws)));
         if has_explicit_ws {
             counts.entry(active_ws.clone()).or_insert(0);
         }
@@ -881,6 +882,9 @@ impl App {
                 continue;
             }
             let cwd = self.normalized_session_cwd(session);
+            if core::settings::is_unassigned_workspace(Path::new(&cwd)) {
+                continue;
+            }
             *counts.entry(cwd).or_insert(0) += 1;
         }
 
@@ -1201,6 +1205,22 @@ fn is_high_risk_operation(title: &str, detail: &str) -> bool {
         return true;
     }
     false
+}
+
+fn is_chat_permission_blocked(kind: &str, title: &str) -> bool {
+    let k = kind.trim().to_ascii_lowercase();
+    let t = title.trim().to_ascii_lowercase();
+    let is_safe_read_only = matches!(k.as_str(), "read" | "fetch" | "search" | "think" | "list")
+        && !t.contains("write")
+        && !t.contains("edit")
+        && !t.contains("patch")
+        && !t.contains("delete")
+        && !t.contains("remove")
+        && !t.contains("bash")
+        && !t.contains("shell")
+        && !t.contains("terminal")
+        && !t.contains("command");
+    !is_safe_read_only
 }
 
 fn should_auto_approve_permission(
@@ -2053,9 +2073,16 @@ fn apply_branch_to_ui(ui: &AppWindow, app: &App) {
 }
 
 fn sync_workspace_views(ui: &AppWindow, app: &App) {
+    let has_project = app.settings.has_explicit_project();
     let root = app.settings.workspace();
-    ui.set_workspace(app.settings.workspace_name().into());
-    ui.set_workspace_full(root.display().to_string().into());
+    ui.set_has_active_project(has_project);
+    if has_project {
+        ui.set_workspace(app.settings.workspace_name().into());
+        ui.set_workspace_full(root.display().to_string().into());
+    } else {
+        ui.set_workspace("New project".into());
+        ui.set_workspace_full("".into());
+    }
     apply_branch_to_ui(ui, app);
     ui.set_current_rel_dir(app.current_rel_dir.clone().into());
 
@@ -2600,6 +2627,7 @@ fn refresh(ui: &AppWindow, app: &App) {
     ui.set_right_tabs(ModelRc::new(VecModel::from(app.right_tab_rows())));
     ui.set_right_tab(app.right_tab);
     ui.set_aux_open(app.aux_open);
+    ui.set_has_active_project(app.settings.has_explicit_project());
     ui.set_code_chat_mode(app.code_chat_mode);
     ui.set_active_name(app.active_name().into());
     ui.set_session_count(app.store.sessions.len() as i32);
@@ -2614,6 +2642,7 @@ fn refresh(ui: &AppWindow, app: &App) {
     ui.set_auto_compact_threshold(app.settings.auto_compact_threshold as i32);
     ui.set_persistent_max_hours(app.settings.persistent_max_hours as i32);
     ui.set_persistent_keep_awake(app.settings.persistent_keep_awake);
+    ui.set_show_splash_screen(app.settings.show_splash_screen);
     if let Some(ref p) = rt.persistent {
         ui.set_persistent_active(p.status.is_live() || p.status == core::persistent::PersistentStatus::Paused);
         ui.set_persistent_status(p.status.as_str().into());
@@ -3063,37 +3092,6 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
     if trimmed.is_empty() {
         return;
     }
-    // If this is the first message in a chat with no chosen project, prompt
-    // the user to create a project first instead of sending right away.
-    {
-        let state = app.borrow();
-        let sess = state.store.sessions.get(state.active);
-        let untouched = sess
-            .map(|s| s.messages.is_empty() && s.fast_chat_history.is_empty())
-            .unwrap_or(true);
-        let cwd = sess.map(|s| s.cwd.clone()).unwrap_or_default();
-        let chosen = !cwd.trim().is_empty()
-            && (state
-                .settings
-                .recent_workspaces
-                .iter()
-                .any(|w| w.eq_ignore_ascii_case(&cwd))
-                || (!state.settings.last_workspace.is_empty()
-                    && state.settings.last_workspace.eq_ignore_ascii_case(&cwd)));
-        if untouched && !chosen {
-            drop(state);
-            let mut state = app.borrow_mut();
-            state.pending_new_project_prompt = Some(trimmed.clone());
-            drop(state);
-            ui.set_new_project_open(true);
-            ui.set_new_project_name(SharedString::default());
-            ui.set_new_project_folder(SharedString::default());
-            ui.set_new_project_tab(0);
-            ui.set_status("Create a project to start chatting".into());
-            refresh(ui, &app.borrow());
-            return;
-        }
-    }
     if trimmed == "/new" {
         ui.set_composer("".into());
         ui.set_slash_menu_open(false);
@@ -3117,6 +3115,40 @@ fn start_prompt_turn(app: &Rc<RefCell<App>>, ui: &AppWindow, raw: &str) {
         ui.set_slash_menu_open(false);
         ui.set_help_modal_open(true);
         return;
+    }
+    // If this is the first message in a chat with no chosen project, prompt
+    // the user to create a project first instead of sending right away.
+    {
+        let state = app.borrow();
+        let sess = state.store.sessions.get(state.active);
+        let untouched = sess
+            .map(|s| s.messages.is_empty() && s.fast_chat_history.is_empty())
+            .unwrap_or(true);
+        let cwd = sess.map(|s| s.cwd.clone()).unwrap_or_default();
+        let chosen = !cwd.trim().is_empty()
+            && !core::settings::is_unassigned_workspace(Path::new(&cwd))
+            && (state
+                .settings
+                .recent_workspaces
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&cwd))
+                || (!state.settings.last_workspace.is_empty()
+                    && state.settings.last_workspace.eq_ignore_ascii_case(&cwd)));
+        if untouched && !chosen {
+            drop(state);
+            let mut state = app.borrow_mut();
+            state.pending_new_project_prompt = Some(trimmed.clone());
+            drop(state);
+            ui.set_composer("".into());
+            ui.set_new_project_open(true);
+            ui.set_new_project_name(SharedString::default());
+            ui.set_new_project_folder(SharedString::default());
+            ui.set_new_project_tab(0);
+            ui.set_new_project_template(SharedString::from("web"));
+            ui.set_status("Create a project to start chatting".into());
+            refresh(ui, &app.borrow());
+            return;
+        }
     }
     if trimmed == "/compact" || trimmed.starts_with("/compact ") {
         ui.set_composer("".into());
@@ -5814,6 +5846,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     | "reject_always"
                                             )
                                         });
+                                    let is_chat_session = state
+                                        .store
+                                        .sessions
+                                        .iter()
+                                        .find(|s| s.id == current_key)
+                                        .and_then(|s| s.resolved_workspace_mode())
+                                        .unwrap_or(is_active && state.code_chat_mode == 1);
+                                    if is_chat_session && !is_question && is_chat_permission_blocked(&kind, &title) {
+                                        state.work_seq += 1;
+                                        let id = format!("chat_blocked_{}", state.work_seq);
+                                        if let Some(rt) = state.runtime_mut(&current_key) {
+                                            if let Some(fc) = rt
+                                                .fast_chat
+                                                .as_ref()
+                                                .filter(|fc| fc.owns_permission_request(request_id))
+                                            {
+                                                fc.answer_permission(request_id, PermissionChoice::Reject);
+                                            } else if request_id < 1_000_000 {
+                                                if let Some(engine) = rt.engine.as_ref() {
+                                                    engine.answer_permission(request_id, PermissionChoice::Reject);
+                                                }
+                                            }
+                                            let tid = rt.current_turn_id;
+                                            push_block_rt(
+                                                rt,
+                                                TranscriptBlock {
+                                                    id,
+                                                    kind: 7,
+                                                    title: String::new(),
+                                                    subtitle: String::new(),
+                                                    file_path: String::new(),
+                                                    body: engine::fast_chat::CHAT_MODE_BLOCKED_MESSAGE.to_string(),
+                                                    expanded: false,
+                                                    running: false,
+                                                    failed: false,
+                                                    diff_added: 0,
+                                                    diff_removed: 0,
+                                                    turn_id: tid,
+                                                },
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     let pers_auto_ok = state.settings.persistent_auto_approve
                                         && state
                                             .runtime(&current_key)
@@ -7520,5 +7595,35 @@ mod tests {
         assert_eq!(hist.len(), 3);
         assert!(hist[0].content.starts_with("<compacted_context>"));
         assert_eq!(hist[2].content, "Answer 1");
+    }
+
+    #[test]
+    fn chat_permission_gate_blocks_mutating_and_allows_read_only() {
+        for (kind, title) in [
+            ("edit", "Edit main.rs"),
+            ("write", "Write notes.txt"),
+            ("execute", "Run cargo build"),
+            ("bash", "rm -rf tmp"),
+            ("delete", "Delete foo.rs"),
+            ("move", "Move a.rs to b.rs"),
+            ("other", "Unknown tool"),
+            ("read", "Run bash command"),
+        ] {
+            assert!(
+                is_chat_permission_blocked(kind, title),
+                "expected ({kind}, {title}) to be blocked in chat mode"
+            );
+        }
+        for (kind, title) in [
+            ("read", "Read README.md"),
+            ("fetch", "Fetch public docs"),
+            ("search", "Search web for Rust docs"),
+            ("list", "List workspace files"),
+        ] {
+            assert!(
+                !is_chat_permission_blocked(kind, title),
+                "expected ({kind}, {title}) to be allowed in chat mode"
+            );
+        }
     }
 }

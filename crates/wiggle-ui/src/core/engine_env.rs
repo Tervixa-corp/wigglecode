@@ -207,6 +207,46 @@ pub fn build_engine_config_content(auto_compact: bool, threshold_pct: i64) -> St
     let buffer_pct = (100 - threshold).clamp(5, 50);
     let sys_path = system_instructions_path();
 
+    let mut chat_tools = serde_json::Map::new();
+    for (tool, enabled) in [
+        ("write", false),
+        ("write_file", false),
+        ("edit", false),
+        ("edit_file", false),
+        ("create_file", false),
+        ("delete_file", false),
+        ("move_file", false),
+        ("patch", false),
+        ("apply_patch", false),
+        ("str_replace", false),
+        ("multi_edit", false),
+        ("task", false),
+        ("todowrite", false),
+        ("bash", false),
+        ("shell", false),
+        ("exec", false),
+        ("spawn", false),
+        ("run_command", false),
+        ("terminal", false),
+        ("read", true),
+        ("webfetch", true),
+        ("websearch", true),
+        ("wiggle_browser_open", false),
+        ("wiggle_browser_actuate", false),
+        ("wiggle_terminal_run", false),
+        ("wiggle_terminal_read", false),
+        ("wiggle_memory_save", false),
+        ("wiggle_ui_open", false),
+        ("wiggle_wiggle_browser_open", false),
+        ("wiggle_wiggle_browser_actuate", false),
+        ("wiggle_wiggle_terminal_run", false),
+        ("wiggle_wiggle_terminal_read", false),
+        ("wiggle_wiggle_memory_save", false),
+        ("wiggle_wiggle_ui_open", false),
+    ] {
+        chat_tools.insert(tool.to_string(), serde_json::Value::Bool(enabled));
+    }
+
     let cfg = serde_json::json!({
         "instructions": [sys_path.to_string_lossy()],
         "compaction": {
@@ -225,35 +265,7 @@ pub fn build_engine_config_content(auto_compact: bool, threshold_pct: i64) -> St
                 "mode": "primary",
                 "description": "Text-only conversational assistant for Q&A, research, writing, and conceptual coding help (read-only lookups; no file writes or shell)",
                 "prompt": agent_role_prompt("chat"),
-                "tools": {
-                    "write": false,
-                    "edit": false,
-                    "patch": false,
-                    "apply_patch": false,
-                    "str_replace": false,
-                    "multi_edit": false,
-                    "task": false,
-                    "todowrite": false,
-                    "bash": false,
-                    "shell": false,
-                    "run_command": false,
-                    "terminal": false,
-                    "read": true,
-                    "webfetch": true,
-                    "websearch": true,
-                    "wiggle_browser_open": false,
-                    "wiggle_browser_actuate": false,
-                    "wiggle_terminal_run": false,
-                    "wiggle_terminal_read": false,
-                    "wiggle_memory_save": false,
-                    "wiggle_ui_open": false,
-                    "wiggle_wiggle_browser_open": false,
-                    "wiggle_wiggle_browser_actuate": false,
-                    "wiggle_wiggle_terminal_run": false,
-                    "wiggle_wiggle_terminal_read": false,
-                    "wiggle_wiggle_memory_save": false,
-                    "wiggle_wiggle_ui_open": false
-                }
+                "tools": chat_tools
             },
             "explore": { "prompt": agent_role_prompt("explore") },
             "general": { "prompt": agent_role_prompt("general") }

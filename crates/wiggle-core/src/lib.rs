@@ -15,6 +15,7 @@ pub mod providers;
 pub mod skills;
 pub mod tools;
 pub mod undo;
+pub mod updater;
 
 pub use identity::{compile_prompt, IdentityGuard, IDENTITY, TERVIXA_WIGGLE_IDENTITY};
 pub use prompt_compiler::{CompiledPrompt, ExecutionRoute, PromptCompiler};

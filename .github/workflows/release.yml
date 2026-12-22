@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without the leading v (for example 1.2.0)'
+        description: 'Release version without the leading v (for example 1.3.0)'
         required: true
-        default: '1.2.0'
+        default: '1.3.0'
         type: string
 
 permissions:
@@ -323,6 +323,61 @@ jobs:
             "Wiggle-${APP_VERSION}-Linux-x64.AppImage"; do
             test -s "artifacts/$f" || { echo "Missing release asset: $f"; exit 1; }
           done
+      - name: Generate latest.json manifest
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.meta.outputs.version }}
+          APP_TAG: ${{ needs.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          ver = os.environ["APP_VERSION"]
+          tag = os.environ["APP_TAG"]
+          repo = os.environ["REPO"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          artifacts = pathlib.Path("artifacts")
+
+          def entry(filename):
+              p = artifacts / filename
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return {
+                  "url": f"{base}/{filename}",
+                  "sha256": h.hexdigest(),
+                  "size": p.stat().st_size,
+              }
+
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if changelog.is_file():
+              notes = changelog.read_text(encoding="utf-8", errors="replace").strip()[:4000]
+
+          manifest = {
+              "version": ver,
+              "tag": tag,
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes": notes,
+              "platforms": {
+                  "windows-x86_64": entry(f"Wiggle-{ver}-Setup.exe"),
+                  "windows-x86_64-portable": entry(f"Wiggle-{ver}-Windows-x64-Portable.zip"),
+                  "darwin-aarch64": entry(f"Wiggle-{ver}-macOS-arm64.dmg"),
+                  "darwin-aarch64-zip": entry(f"Wiggle-{ver}-macOS-arm64.zip"),
+                  "darwin-x86_64": entry(f"Wiggle-{ver}-macOS-x64.dmg"),
+                  "darwin-x86_64-zip": entry(f"Wiggle-{ver}-macOS-x64.zip"),
+                  "linux-x86_64": entry(f"Wiggle-{ver}-Linux-x64.AppImage"),
+                  "linux-x86_64-deb": entry(f"Wiggle-{ver}-Linux-x64.deb"),
+                  "linux-x86_64-targz": entry(f"Wiggle-{ver}-Linux-x64.tar.gz"),
+              },
+          }
+          out = artifacts / "latest.json"
+          out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote {out} ({out.stat().st_size} bytes)")
+          PY
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

@@ -733,6 +733,17 @@ pub struct UiSnapshot {
     pub boot_workspace_ready: bool,
     pub boot_stage_label: SharedString,
     pub boot_progress: i32,
+    pub update_modal_open: bool,
+    pub update_status: SharedString,
+    pub update_version: SharedString,
+    pub update_notes: SharedString,
+    pub update_progress: i32,
+    pub update_size_label: SharedString,
+    pub update_error: SharedString,
+    pub update_release_url: SharedString,
+    pub update_asset_name: SharedString,
+    pub update_auto_install: bool,
+    pub update_countdown: i32,
 }
 
 impl Default for UiSnapshot {
@@ -919,6 +930,17 @@ impl Default for UiSnapshot {
             boot_workspace_ready: false,
             boot_stage_label: "starting wiggle engine · loading skills & mcp".into(),
             boot_progress: 12,
+            update_modal_open: false,
+            update_status: "idle".into(),
+            update_version: SharedString::default(),
+            update_notes: SharedString::default(),
+            update_progress: 0,
+            update_size_label: SharedString::default(),
+            update_error: SharedString::default(),
+            update_release_url: SharedString::default(),
+            update_asset_name: SharedString::default(),
+            update_auto_install: false,
+            update_countdown: 0,
         }
     }
 }
@@ -1090,6 +1112,12 @@ struct CallbackRegistry {
     answer_permission_text: CbStr,
     steer_turn: CbStr,
     open_app_folder: CbStr,
+    check_for_updates: Cb0,
+    start_update_download: Cb0,
+    cancel_update_download: Cb0,
+    install_update_now: Cb0,
+    dismiss_update_modal: Cb0,
+    open_update_modal: Cb0,
 }
 
 pub struct UiInner {
@@ -1326,6 +1354,7 @@ impl AppWindow {
                 d.focus_seq += 1;
                 changed = true;
             }
+            "updateModalOpen" | "update_modal_open" => set_if_diff!(d.update_modal_open, b(v)),
             _ => {}
         }
         if changed && mark_dirty {
@@ -1525,6 +1554,12 @@ impl AppWindow {
             }
             "steer_turn" | "steerTurn" => self.invoke_steer_turn(str_arg(0)),
             "open_app_folder" | "openAppFolder" => self.invoke_open_app_folder(str_arg(0)),
+            "check_for_updates" | "checkForUpdates" => self.invoke_check_for_updates(),
+            "start_update_download" | "startUpdateDownload" => self.invoke_start_update_download(),
+            "cancel_update_download" | "cancelUpdateDownload" => self.invoke_cancel_update_download(),
+            "install_update_now" | "installUpdateNow" => self.invoke_install_update_now(),
+            "dismiss_update_modal" | "dismissUpdateModal" => self.invoke_dismiss_update_modal(),
+            "open_update_modal" | "openUpdateModal" => self.invoke_open_update_modal(),
             _ => {}
         }
     }
@@ -1711,6 +1746,17 @@ impl AppWindow {
     prop_acc!(get_boot_workspace_ready, set_boot_workspace_ready, boot_workspace_ready, bool);
     prop_acc!(get_boot_stage_label, set_boot_stage_label, boot_stage_label, SharedString);
     prop_acc!(get_boot_progress, set_boot_progress, boot_progress, i32);
+    prop_acc!(get_update_modal_open, set_update_modal_open, update_modal_open, bool);
+    prop_acc!(get_update_status, set_update_status, update_status, SharedString);
+    prop_acc!(get_update_version, set_update_version, update_version, SharedString);
+    prop_acc!(get_update_notes, set_update_notes, update_notes, SharedString);
+    prop_acc!(get_update_progress, set_update_progress, update_progress, i32);
+    prop_acc!(get_update_size_label, set_update_size_label, update_size_label, SharedString);
+    prop_acc!(get_update_error, set_update_error, update_error, SharedString);
+    prop_acc!(get_update_release_url, set_update_release_url, update_release_url, SharedString);
+    prop_acc!(get_update_asset_name, set_update_asset_name, update_asset_name, SharedString);
+    prop_acc!(get_update_auto_install, set_update_auto_install, update_auto_install, bool);
+    prop_acc!(get_update_countdown, set_update_countdown, update_countdown, i32);
 
     // --- Callbacks ---
     cb_0!(on_start_drag, invoke_start_drag, start_drag);
@@ -1868,6 +1914,12 @@ impl AppWindow {
     cb_1!(on_answer_permission_text, invoke_answer_permission_text, answer_permission_text, SharedString);
     cb_1!(on_steer_turn, invoke_steer_turn, steer_turn, SharedString);
     cb_1!(on_open_app_folder, invoke_open_app_folder, open_app_folder, SharedString);
+    cb_0!(on_check_for_updates, invoke_check_for_updates, check_for_updates);
+    cb_0!(on_start_update_download, invoke_start_update_download, start_update_download);
+    cb_0!(on_cancel_update_download, invoke_cancel_update_download, cancel_update_download);
+    cb_0!(on_install_update_now, invoke_install_update_now, install_update_now);
+    cb_0!(on_dismiss_update_modal, invoke_dismiss_update_modal, dismiss_update_modal);
+    cb_0!(on_open_update_modal, invoke_open_update_modal, open_update_modal);
 }
 
 #[cfg(test)]

@@ -625,6 +625,7 @@ function syncNativeBrowserBounds(s) {
     s.modelPickerOpen ||
     s.deleteConfirmOpen ||
     s.newProjectOpen ||
+    s.updateModalOpen ||
     s.attachmentPreviewOpen ||
     s.permissionPending
   );
@@ -1040,9 +1041,12 @@ export function setProp(prop, value, silent = false) {
   ipc('set', { prop, value, silent });
 }
 
+let pendingDeleteConfirm = { kind: '', target: '' };
+
 function openDeleteConfirm(kind, target) {
-  setProp('deleteConfirmKind', kind);
-  setProp('deleteConfirmTarget', String(target));
+  pendingDeleteConfirm = { kind: String(kind || ''), target: String(target ?? '') };
+  setProp('deleteConfirmKind', pendingDeleteConfirm.kind);
+  setProp('deleteConfirmTarget', pendingDeleteConfirm.target);
   setProp('deleteConfirmOpen', true);
 }
 
@@ -2305,11 +2309,10 @@ function patchSidebar(s) {
       if (x.active && x.name === 'New chat' && !x.running && (!s.items || s.items.length === 0)) return false;
       return x.workspaceMode === 'chat';
     });
-    const codeRows = sessions.filter((x) => x.workspaceMode !== 'chat');
-    listHtml = (chatRows.length ? chatRows.map((sess) => renderThreadRow(sess, true)).join('') : '<div class="explorer-empty">No chats yet — say hi below.</div>')
-      + (codeRows.length ? `<div class="sidebar-section-label">Code threads</div>${codeRows.slice(0, 6).map((sess) => renderThreadRow(sess, false)).join('')}` : '');
+    listHtml = chatRows.length
+      ? chatRows.map((sess) => renderThreadRow(sess, true)).join('')
+      : '<div class="explorer-empty">No chats yet — say hi below.</div>';
   } else {
-    const standaloneChats = sessions.filter((x) => x.workspaceMode === 'chat' && !(projects.some((p) => (x.cwd || '').toLowerCase() === (p.path || '').toLowerCase())));
     const groupedHtml = projects.map((proj) => {
       const pSessions = sessions.filter((x) => {
         if ((x.cwd || '').toLowerCase() !== (proj.path || '').toLowerCase()) return false;
@@ -2330,7 +2333,7 @@ function patchSidebar(s) {
         ${proj.expanded ? pSessions.map((sess) => renderThreadRow(sess, false)).join('') : ''}
       </div>`;
     }).join('');
-    listHtml = groupedHtml + (standaloneChats.length ? `<div class="sidebar-section-label">Chats</div>${standaloneChats.map((sess) => renderThreadRow(sess, true)).join('')}` : '');
+    listHtml = groupedHtml;
   }
 
   patchRegion('sb-projects-slot', listHtml || '<div class="explorer-empty">No threads yet.</div>');
@@ -2789,12 +2792,55 @@ function modelBrandIcon(val, label) {
       : efforts;
     return Array.isArray(known) && known.length > 0;
   })();
+  const chatEffortStops = [
+    { value: 'minimal', label: 'Instant', color: 'var(--text)' },
+    { value: 'low', label: 'Balanced', color: '#7dd3fc' },
+    { value: 'high', label: 'High', color: '#c4b5fd' },
+    { value: 'max', label: 'Max', color: '#a78bfa' },
+  ];
+  const curEffortLow = String(s.effortLabel || 'Instant').toLowerCase();
+  const activeStopIdx = Math.max(
+    0,
+    chatEffortStops.findIndex((st) => st.label.toLowerCase() === curEffortLow || st.value === curEffortLow)
+  );
+  const activeStop = chatEffortStops[activeStopIdx] || chatEffortStops[0];
+  const activeRatio = activeStopIdx / (chatEffortStops.length - 1);
+  const thumbLeft = `calc(19px + (100% - 38px) * ${activeRatio.toFixed(4)})`;
+  const fillPct = activeStopIdx === 0 ? 0 : Math.round(activeRatio * 100);
+  const chatEffortPop = isChatMode && localPop.effortMenu
+    ? `<div class="chat-effort-popover" data-pop-key="effortMenu">
+        <div class="chat-effort-head">
+          <span class="chat-effort-title" style="color:${activeStop.color}">${esc(activeStop.label)}</span>
+        </div>
+        <div class="chat-effort-track" role="radiogroup" aria-label="Effort level">
+          <div class="chat-effort-fill" style="width:${fillPct}%"></div>
+          ${chatEffortStops.map((st, idx) => {
+            const pct = (idx / (chatEffortStops.length - 1)) * 100;
+            const isSel = idx === activeStopIdx;
+            return `<button type="button" class="chat-effort-stop${isSel ? ' is-active' : ''}" role="radio" aria-checked="${isSel ? 'true' : 'false'}" style="left:${pct}%" data-action="select-effort" data-val="${esc(st.value)}" title="${esc(st.label)}">
+              <span class="chat-effort-dot"></span>
+            </button>`;
+          }).join('')}
+          <span class="chat-effort-thumb" style="left:${thumbLeft}" aria-hidden="true"></span>
+        </div>
+        <div class="chat-effort-labels">
+          ${chatEffortStops.map((st, idx) => `<button type="button" class="chat-effort-lbl${idx === activeStopIdx ? ' is-active' : ''}" data-action="select-effort" data-val="${esc(st.value)}">${esc(st.label)}</button>`).join('')}
+        </div>
+      </div>`
+    : '';
   patchRegion('composer-agent-slot', `<button type="button" class="icon-button" data-action="pick-attachment" title="Attach file or image">${icon('paperclip')}</button>
     ${isChatMode
-      ? chatModeBadgeHtml
+      ? `${chatModeBadgeHtml}
+    <div class="context-group chat-effort-anchor">
+      <button type="button" class="agent-trigger" data-action="toggle-effort-menu" title="Select effort level">
+        <span class="agent-name">${esc(s.effortLabel || 'Instant')}</span>
+        ${icon('chevronDown')}
+      </button>
+      ${chatEffortPop}
+    </div>`
       : `<div class="mode-pills">
       ${modes.map((m) => `<button type="button" class="mode-pill${(s.modeId || 'build') === m.value ? ' active' : ''}" data-action="select-mode" data-val="${esc(m.value)}">${esc(m.label)}</button>`).join('')}
-    </div>`}
+    </div>
     <div class="context-group" style="position:relative">
       <button type="button" class="agent-trigger" data-action="toggle-model-picker">
         <span class="model-ref-ico">${modelBrandIcon(activeModelObj.value || '', s.modelLabel || '')}</span>
@@ -2802,8 +2848,11 @@ function modelBrandIcon(val, label) {
         ${icon('chevronDown')}
       </button>
       ${modelPop}
-    </div>`);
-  if (s.modelPickerOpen) {
+    </div>`}`);
+  if (isChatMode && localPop.effortMenu) {
+    wireChatEffortSlider(document.querySelector('.chat-effort-popover'));
+  }
+  if (!isChatMode && s.modelPickerOpen) {
     wireModelPickerHover(document.getElementById('model-picker-el'));
   }
 
@@ -3075,6 +3124,98 @@ function captureClosingPopGhosts(nextPops) {
       if (el) spawnExitGhost(el, 'popover');
     }
   }
+}
+
+function wireChatEffortSlider(popEl) {
+  if (!popEl) return;
+  const track = popEl.querySelector('.chat-effort-track');
+  if (!track || track.dataset.sliderWired === '1') return;
+  track.dataset.sliderWired = '1';
+
+  const stops = [
+    { value: 'minimal', label: 'Instant', color: 'var(--text)' },
+    { value: 'low', label: 'Balanced', color: '#7dd3fc' },
+    { value: 'high', label: 'High', color: '#c4b5fd' },
+    { value: 'max', label: 'Max', color: '#a78bfa' },
+  ];
+  const fill = track.querySelector('.chat-effort-fill');
+  const thumb = track.querySelector('.chat-effort-thumb');
+  const title = popEl.querySelector('.chat-effort-title');
+  const stopBtns = Array.from(track.querySelectorAll('.chat-effort-stop'));
+  const lblBtns = Array.from(popEl.querySelectorAll('.chat-effort-lbl'));
+
+  let dragging = false;
+  let lastIdx = -1;
+
+  const stopFromClientX = (clientX) => {
+    const rect = track.getBoundingClientRect();
+    if (!rect.width) return 0;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * (stops.length - 1));
+  };
+
+  const previewIdx = (idx, ratioOverride) => {
+    const st = stops[idx] || stops[0];
+    const ratio = ratioOverride != null
+      ? Math.max(0, Math.min(1, ratioOverride))
+      : (idx / (stops.length - 1));
+    const pct = ratioOverride != null
+      ? ratio * 100
+      : (idx === 0 ? 0 : Math.round(ratio * 100));
+    if (fill) fill.style.width = `${pct}%`;
+    if (thumb) thumb.style.left = `calc(19px + (100% - 38px) * ${ratio.toFixed(4)})`;
+    if (title) {
+      title.textContent = st.label;
+      title.style.color = st.color;
+    }
+    stopBtns.forEach((b, i) => {
+      const active = i === idx;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-checked', active ? 'true' : 'false');
+    });
+    lblBtns.forEach((b, i) => b.classList.toggle('is-active', i === idx));
+  };
+
+  const commitIdx = (idx) => {
+    const st = stops[idx] || stops[0];
+    previewIdx(idx, null);
+    if (idx !== lastIdx) {
+      lastIdx = idx;
+      callRust('select_effort', [st.value]);
+    }
+  };
+
+  track.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    dragging = true;
+    track.classList.add('is-dragging');
+    try { track.setPointerCapture(e.pointerId); } catch {}
+    const rect = track.getBoundingClientRect();
+    const ratio = rect.width ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+    const idx = Math.round(ratio * (stops.length - 1));
+    previewIdx(idx, ratio);
+    lastIdx = -1;
+  });
+
+  track.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const rect = track.getBoundingClientRect();
+    const ratio = rect.width ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+    const idx = Math.round(ratio * (stops.length - 1));
+    previewIdx(idx, ratio);
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    track.classList.remove('is-dragging');
+    try { track.releasePointerCapture(e.pointerId); } catch {}
+    commitIdx(stopFromClientX(e.clientX));
+  };
+
+  track.addEventListener('pointerup', endDrag);
+  track.addEventListener('pointercancel', endDrag);
 }
 
 function wireModelPickerHover(pickerEl) {
@@ -3434,7 +3575,7 @@ function render(s) {
     lastSettingsOpen = Boolean(s.settingsOpen);
   }
 
-  const currModalKey = s.attachmentPreviewOpen ? 'attachmentpreview' : s.deleteConfirmOpen ? 'deleteconfirm' : s.newProjectOpen ? 'newproject' : s.projectPickerOpen ? 'project' : s.helpModalOpen ? 'help' : localPop.cmdk ? 'cmdk' : '';
+  const currModalKey = s.updateModalOpen ? 'update' : s.attachmentPreviewOpen ? 'attachmentpreview' : s.deleteConfirmOpen ? 'deleteconfirm' : s.newProjectOpen ? 'newproject' : s.projectPickerOpen ? 'project' : s.helpModalOpen ? 'help' : localPop.cmdk ? 'cmdk' : '';
   const modalsSlot = document.getElementById('modals-slot');
   if (prevModalKey && prevModalKey !== currModalKey && modalsSlot) {
     const ghosted = spawnExitGhost(modalsSlot.querySelector('.modal-backdrop'), 'modal-backdrop');
@@ -3447,7 +3588,28 @@ function render(s) {
   }
   const rustModalHtml = renderModals(s);
   if (rustModalHtml) {
-    if (currModalKey === 'newproject' && prevModalKey === 'newproject' && modalsSlot?.querySelector('.np-modal-backdrop')) {
+    if (currModalKey === 'update' && prevModalKey === 'update' && modalsSlot?.querySelector('.upd-modal-backdrop')) {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = rustModalHtml;
+      const pairs = [
+        ['.upd-modal-head', '.upd-modal-head'],
+        ['.upd-progress-block', '.upd-progress-block'],
+        ['.upd-foot-actions', '.upd-foot-actions'],
+      ];
+      for (const [nextSel, curSel] of pairs) {
+        const n = tpl.content.querySelector(nextSel);
+        const c = modalsSlot.querySelector(curSel);
+        if (n && c && c.innerHTML !== n.innerHTML) c.innerHTML = n.innerHTML;
+      }
+      const nextNotes = tpl.content.querySelector('.upd-notes-wrap');
+      const curNotes = modalsSlot.querySelector('.upd-notes-wrap');
+      const curBody = modalsSlot.querySelector('.upd-modal-body');
+      if (nextNotes && !curNotes && curBody) {
+        curBody.appendChild(nextNotes);
+      } else if (!nextNotes && curNotes) {
+        curNotes.remove();
+      }
+    } else if (currModalKey === 'newproject' && prevModalKey === 'newproject' && modalsSlot?.querySelector('.np-modal-backdrop')) {
       const tpl = document.createElement('template');
       tpl.innerHTML = rustModalHtml;
       const nextBody = tpl.content.querySelector('.np-modal-body');
@@ -3489,6 +3651,8 @@ function render(s) {
     if (currModalKey === 'newproject') {
       // CSS @keyframes npScrimIn / npPanelIn with fill-mode:both handle frame-0 entrance with zero blink.
       setTimeout(() => document.getElementById('new-project-name')?.focus(), 0);
+    } else if (currModalKey === 'update') {
+      // CSS @keyframes npScrimIn / npPanelIn handle smooth zero-flicker entrance.
     } else {
       playBackdropEnter(modalsSlot.querySelector('.modal-backdrop'));
     }
@@ -3633,7 +3797,7 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  const insidePopover = Boolean(e.target.closest('.header-menu, .agent-menu, .effort-menu, .context-popover, .workspace-panel'));
+  const insidePopover = Boolean(e.target.closest('.header-menu, .agent-menu, .effort-menu, .chat-effort-popover, .context-popover, .workspace-panel'));
   const btn = e.target.closest('[data-action]');
   if (!btn) {
     if (!insidePopover) {
@@ -3782,6 +3946,7 @@ document.addEventListener('click', (e) => {
       render(currentState);
       break;
     case 'toggle-model-picker':
+      if ((currentState?.codeChatMode ?? 0) === 1) break;
       closeMenus();
       setProp('modelPickerOpen', !currentState.modelPickerOpen);
       break;
@@ -3796,14 +3961,27 @@ document.addEventListener('click', (e) => {
     case 'close-new-project':
       if (btn.classList.contains('modal-backdrop') && e.target.closest('.modal-panel')) break;
       setProp('newProjectOpen', false); callRust('cancel_new_project'); break;
+    case 'dismiss-update-modal':
+      if (btn.classList.contains('modal-backdrop') && e.target.closest('.modal-panel')) break;
+      if (currentState?.updateStatus === 'installing') break;
+      callRust('dismiss_update_modal'); break;
+    case 'check-for-updates': callRust('check_for_updates'); break;
+    case 'start-update-download': callRust('start_update_download'); break;
+    case 'cancel-update-download': callRust('cancel_update_download'); break;
+    case 'install-update-now': callRust('install_update_now'); break;
+    case 'open-update-modal': callRust('open_update_modal'); break;
     case 'close-delete-confirm':
       if (btn.classList.contains('modal-backdrop') && e.target.closest('.modal-panel')) break;
       setProp('deleteConfirmOpen', false); break;
     case 'confirm-delete': {
-      const kind = (currentState?.deleteConfirmKind || '');
-      const target = (currentState?.deleteConfirmTarget || '');
-      if (kind === 'project') callRust('delete_project', [target]);
-      else callRust('delete_session', [Number(target)]);
+      const kind = btn.getAttribute('data-kind') || pendingDeleteConfirm.kind || currentState?.deleteConfirmKind || '';
+      const target = btn.getAttribute('data-target') || pendingDeleteConfirm.target || currentState?.deleteConfirmTarget || '';
+      pendingDeleteConfirm = { kind: '', target: '' };
+      if (kind === 'project') {
+        if (target) callRust('delete_project', [target]);
+      } else {
+        callRust('delete_session', [Number(target)]);
+      }
       setProp('deleteConfirmOpen', false);
       break;
     }
@@ -4001,10 +4179,13 @@ document.addEventListener('click', (e) => {
     case 'select-model': setProp('modelPickerOpen', false); callRust('select_model', [btn.getAttribute('data-val') || '']); break;
     case 'toggle-free-only': callRust('toggle_free_only'); break;
     case 'select-effort': {
+      const inChatEffort = Boolean(btn.closest('.chat-effort-popover'));
       const targetModel = btn.closest('.model-effort-submenu')?.dataset?.targetModel || '';
       const activeModel = (currentState?.models || []).find((m) => m.selected)?.value || '';
-      closeMenus();
-      setProp('modelPickerOpen', false);
+      if (!inChatEffort) {
+        closeMenus();
+        setProp('modelPickerOpen', false);
+      }
       if (targetModel && targetModel !== activeModel) {
         callRust('select_model', [targetModel]);
       }
@@ -4749,6 +4930,9 @@ document.addEventListener('keydown', (e) => {
     setProp('newProjectOpen', false);
     callRust('cancel_new_project');
     setProp('deleteConfirmOpen', false);
+    if (currentState?.updateModalOpen && currentState?.updateStatus !== 'installing') {
+      callRust('dismiss_update_modal');
+    }
     if (currentState?.attachmentPreviewOpen) {
       callRust('close_attachment_preview', []);
       setProp('attachmentPreviewOpen', false);

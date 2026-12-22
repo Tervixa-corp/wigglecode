@@ -2,6 +2,24 @@
 
 All notable changes to **Wiggle** (by Tervixa Corporation) are documented in this file.
 
+## [1.3.0] - 2026-12-22
+
+Full comparison vs. `v1.2.0` (`132fcf0`): **13 modified files** (`+1,483 / -130` lines) + **1 new Rust module** (`crates/wiggle-core/src/updater.rs`).
+
+### Automatic GitHub Updates (`latest.json`)
+- **Built-in Auto-Updater (`crates/wiggle-core/src/updater.rs`)**: Automatically checks `https://github.com/Tervixa-corp/wigglecode/releases/latest/download/latest.json` (with fallback to `raw.githubusercontent.com/.../main/latest.json`) on every launch.
+- **Secure Downloads & Verification**: Enforces HTTPS + GitHub host allowlisting across fetches, redirects, and downloads, streams atomically to `%TEMP%\wiggle-updates`, enforces a 1 GB safety limit, and verifies byte size and SHA-256 checksums before install.
+- **Self-Install & Relaunch**: On Windows, launches the verified NSIS installer silently (`/S`) via a hidden detached helper and automatically relaunches `Wiggle.exe` after cleanly saving sessions and shutting down engines.
+- **Auto-Update Download Popup & Settings UI (`overlays.js`, `app.js`, `studio.css`, `ui_model.rs`, `main.rs`)**: Added a zero-flicker glass download popup with live progress bar, byte readout, release notes, and 3-second auto-install countdown (**Install & Restart**, **Hide / Later**, **Cancel**, **Retry Download**, **Release Page**), plus an **Automatic Updates** row in **Settings → Apps & downloads**.
+- **Release Pipeline (`release.yml`)**: Automatically generates and attaches `latest.json` containing SHA-256 checksums, sizes, changelog notes, and URLs for all 9 multi-platform release artifacts.
+
+### Isolation, Project Management & Chat Effort Slider
+- **Strict Chat vs Code Isolation**: Separated Chat and Code sessions, tabs, archived rows, sidebar groups (`Chats` / `Workspaces`), and memory extraction.
+- **Project Deletion & Ghost-Project Fixes**: Fixed project delete confirmation races, kept users in their current mode on delete, and eliminated automatic ghost-project recreation paths.
+- **Chat Effort Slider Popover**: Locked Chat mode to `kilo-auto/free` (hiding the model picker/name) and added an enlarged (`340px`), left-aligned, slidable 4-stop effort selector (`Instant`, `Balanced`, `High`, `Max`) with a smooth moving thumb that stays open while dragging or clicking inside.
+
+---
+
 ## [1.2.0] - 2026-12-20
 
 Full comparison vs. `v1.1.0` (`77170ab`): **25 modified files** (`+6,478 / -872` lines before doc/version updates) spanning 14 commits (`9b6764e..db97820`) plus the complete standalone Chat Mode overhaul and security hardening pass.

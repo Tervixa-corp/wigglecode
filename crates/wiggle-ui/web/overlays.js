@@ -450,6 +450,29 @@ function renderSettingsBody(s, sec) {
   }
 
   if (sec === 11) {
+    const updStatus = String(s.updateStatus || 'idle');
+    const updVer = String(s.updateVersion || '');
+    const updPct = Math.max(0, Math.min(100, Number(s.updateProgress) || 0));
+    const hasUpdateObj = updStatus === 'available' || updStatus === 'downloading' || updStatus === 'verifying' || updStatus === 'ready' || updStatus === 'installing';
+    const updSummary = updStatus === 'checking'
+      ? 'Checking GitHub latest.json for updates…'
+      : updStatus === 'up_to_date'
+        ? `You are on the latest version (v${esc(s.appVersion || '1.2.0')}).`
+        : updStatus === 'unavailable'
+          ? 'No public latest.json manifest published on GitHub yet.'
+          : updStatus === 'downloading'
+            ? `Downloading v${esc(updVer)} (${updPct}%) — ${esc(s.updateSizeLabel || '')}`
+            : updStatus === 'verifying'
+              ? `Verifying v${esc(updVer)} checksum…`
+              : updStatus === 'ready'
+                ? `v${esc(updVer)} is downloaded and ready to install.`
+                : updStatus === 'installing'
+                  ? `Installing v${esc(updVer)}…`
+                  : updStatus === 'available'
+                    ? `Update v${esc(updVer)} is available.`
+                    : updStatus === 'error'
+                      ? `Update check failed: ${esc(s.updateError || 'unknown error')}`
+                      : 'Automatically checks GitHub latest.json on every launch.';
     return `<div class="settings-card" style="margin-bottom:16px">
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
@@ -457,6 +480,16 @@ function renderSettingsBody(s, sec) {
           <div class="settings-section-description">Native WebView2 + Rust desktop client · Build v${esc(s.appVersion || '1.2.0')}</div>
         </div>
         <span class="tab-badge">v${esc(s.appVersion || '1.2.0')}</span>
+      </div>
+      <div class="settings-card-row settings-card-split">
+        <div class="settings-card-copy">
+          <div class="settings-section-title">Automatic Updates</div>
+          <div class="settings-section-description">${updSummary}</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0">
+          ${hasUpdateObj ? `<button type="button" class="btn primary" style="margin:0" data-action="open-update-modal">${updStatus === 'ready' ? 'Install Update' : 'View Download'}</button>` : ''}
+          <button type="button" class="btn" style="margin:0" data-action="check-for-updates"${updStatus === 'checking' || updStatus === 'downloading' ? ' disabled' : ''}>${updStatus === 'checking' ? 'Checking…' : 'Check for updates'}</button>
+        </div>
       </div>
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
@@ -546,6 +579,117 @@ export function renderSettingsOverlay(s, settingsQuery = '') {
 }
 
 export function renderModals(s) {
+  if (s.updateModalOpen) {
+    const status = String(s.updateStatus || 'available');
+    const curVer = String(s.appVersion || '1.2.0');
+    const nextVer = String(s.updateVersion || '');
+    const pct = Math.max(0, Math.min(100, Number(s.updateProgress) || 0));
+    const sizeLbl = String(s.updateSizeLabel || '');
+    const assetName = String(s.updateAssetName || '');
+    const notes = String(s.updateNotes || '').trim();
+    const errText = String(s.updateError || '');
+    const relUrl = String(s.updateReleaseUrl || 'https://github.com/Tervixa-corp/wigglecode/releases/latest');
+    const countdown = Number(s.updateCountdown) || 0;
+    const autoInst = Boolean(s.updateAutoInstall && status === 'ready' && countdown > 0);
+
+    const headIcon = status === 'ready'
+      ? icon('checkCircle')
+      : status === 'error'
+        ? icon('alertCircle')
+        : status === 'verifying'
+          ? icon('shieldCheck')
+          : icon('download');
+
+    const title = status === 'downloading'
+      ? 'Downloading update'
+      : status === 'verifying'
+        ? 'Verifying update'
+        : status === 'ready'
+          ? 'Update ready to install'
+          : status === 'installing'
+            ? 'Installing update'
+            : status === 'error'
+              ? 'Update failed'
+              : 'Update available';
+
+    const statusLine = status === 'downloading'
+      ? (sizeLbl || 'Connecting to GitHub releases…')
+      : status === 'verifying'
+        ? 'Validating SHA-256 integrity checksum…'
+        : status === 'ready'
+          ? (autoInst ? `Installing & restarting automatically in ${countdown}s…` : 'Verified and ready to install.')
+          : status === 'installing'
+            ? 'Applying update and restarting Wiggle…'
+            : status === 'error'
+              ? (errText || 'Could not complete the update download.')
+              : (assetName || 'Ready to download from GitHub releases.');
+
+    const barPct = status === 'verifying' || status === 'ready' || status === 'installing' ? 100 : pct;
+    const isBusyAnim = status === 'downloading' || status === 'verifying' || status === 'installing';
+    const pctText = status === 'verifying'
+      ? 'CHECK'
+      : status === 'installing'
+        ? 'INSTALL'
+        : status === 'error'
+          ? 'ERR'
+          : `${barPct}%`;
+
+    const footActions = status === 'downloading'
+      ? `<button type="button" class="btn" style="margin:0" data-action="dismiss-update-modal">Hide</button>
+         <button type="button" class="btn" style="margin:0;color:var(--danger-text,#f87171);border-color:rgba(248,113,113,0.35)" data-action="cancel-update-download">Cancel</button>`
+      : status === 'verifying'
+        ? `<button type="button" class="btn" style="margin:0" data-action="dismiss-update-modal">Hide</button>`
+        : status === 'ready'
+          ? `<button type="button" class="btn" style="margin:0" data-action="dismiss-update-modal">Later</button>
+             <button type="button" class="np-create-btn is-ready" data-action="install-update-now">Install &amp; Restart</button>`
+          : status === 'installing'
+            ? `<button type="button" class="np-create-btn" disabled aria-disabled="true">Restarting…</button>`
+            : status === 'error'
+              ? `<button type="button" class="btn" style="margin:0" data-ext-url="${esc(relUrl)}">${icon('externalLink')} Release Page</button>
+                 <button type="button" class="np-create-btn is-ready" data-action="start-update-download">Retry Download</button>`
+              : `<button type="button" class="btn" style="margin:0" data-action="dismiss-update-modal">Later</button>
+                 <button type="button" class="np-create-btn is-ready" data-action="start-update-download">Download &amp; Install</button>`;
+
+    return `<div class="modal-backdrop np-modal-backdrop upd-modal-backdrop" data-action="dismiss-update-modal">
+      <div class="np-modal-scrim" aria-hidden="true"></div>
+      <div class="modal-panel np-modal-panel upd-modal-panel" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <div class="np-modal-head upd-modal-head">
+          <div class="upd-head-left">
+            <span class="upd-icon-badge is-${esc(status)}">${headIcon}</span>
+            <div class="upd-head-copy">
+              <h3 class="np-modal-title">${esc(title)}</h3>
+              <div class="upd-version-line">
+                <span class="upd-ver-pill">v${esc(curVer)}</span>
+                ${nextVer ? `<span class="upd-ver-arrow">→</span><span class="upd-ver-pill is-next">v${esc(nextVer)}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          ${status !== 'installing' ? `<button type="button" class="np-close-btn" data-action="dismiss-update-modal" aria-label="Close update dialog">${icon('x')}</button>` : ''}
+        </div>
+        <div class="np-modal-body upd-modal-body">
+          <div class="upd-progress-block">
+            <div class="upd-progress-meta">
+              <span class="upd-status-text${status === 'error' ? ' is-error' : ''}">${esc(statusLine)}</span>
+              <span class="upd-pct-text">${esc(pctText)}</span>
+            </div>
+            <div class="upd-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${barPct}">
+              <div class="upd-progress-fill${isBusyAnim ? ' is-animated' : ''}${status === 'error' ? ' is-error' : status === 'ready' ? ' is-ready' : ''}" style="width:${barPct}%"></div>
+            </div>
+            ${assetName && status !== 'error' ? `<div class="upd-asset-meta">${esc(assetName)}</div>` : ''}
+          </div>
+          ${notes ? `<div class="upd-notes-wrap">
+            <div class="upd-notes-label">What&apos;s new</div>
+            <pre class="upd-notes-body">${esc(notes)}</pre>
+          </div>` : ''}
+        </div>
+        <div class="np-modal-foot upd-modal-foot">
+          <span class="upd-source-hint">GitHub · latest.json</span>
+          <div class="upd-foot-actions">${footActions}</div>
+        </div>
+      </div>
+    </div>`;
+  }
+
   if (s.attachmentPreviewOpen) {
     const fileTitle = String(s.attachmentPreviewTitle || 'Attachment');
     const meta = String(s.attachmentPreviewMeta || 'Attached copy — not the live file');
@@ -584,7 +728,7 @@ export function renderModals(s) {
         </div>
         <div class="modal-foot" style="display:flex;justify-content:flex-end;gap:8px;padding:12px 16px">
           <button type="button" class="btn" data-action="close-delete-confirm" style="margin:0;color:#ff4d4f;border-color:#ff4d4f">Cancel</button>
-          <button type="button" class="btn primary" data-action="confirm-delete" style="margin:0">Delete</button>
+          <button type="button" class="btn primary" data-action="confirm-delete" data-kind="${esc(s.deleteConfirmKind || '')}" data-target="${esc(s.deleteConfirmTarget || '')}" style="margin:0">Delete</button>
         </div>
       </div>
     </div>`;

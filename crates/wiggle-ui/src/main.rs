@@ -172,6 +172,23 @@ enum BgTaskEvent {
         npx_available: bool,
     },
     KiloModelsLoaded(Vec<engine::fast_chat::KiloFreeModel>),
+    UpdateCheckDone {
+        manual: bool,
+        result: Result<wiggle_core::updater::UpdateCheckResult, String>,
+    },
+    UpdateProgress(wiggle_core::updater::UpdateProgress),
+}
+
+#[derive(Default)]
+struct UpdateState {
+    checking: bool,
+    downloading: bool,
+    dismissed: bool,
+    available: Option<wiggle_core::updater::AvailableUpdate>,
+    downloaded_path: Option<PathBuf>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    auto_install_at: Option<Instant>,
+    last_countdown: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -446,6 +463,7 @@ struct App {
     boot_changes_ready: bool,
     boot_completed: bool,
     boot_started_at: Instant,
+    update: UpdateState,
     bg_tx: Sender<BgTaskEvent>,
     bg_rx: Receiver<BgTaskEvent>,
 }
@@ -534,12 +552,8 @@ impl App {
     }
 
     fn effective_chat_model(&self) -> &str {
-        let m = self.chat_model.trim();
-        if m.is_empty() {
-            engine::fast_chat::KILO_DEFAULT_MODEL
-        } else {
-            m
-        }
+        // Chat mode is always pinned to kilo-auto/free.
+        engine::fast_chat::KILO_DEFAULT_MODEL
     }
 
     fn effective_chat_effort(&self) -> &str {
@@ -624,13 +638,16 @@ impl App {
         if skip_fast_chat {
             return;
         }
+        let keep_engine_cwd = !cwd.trim().is_empty()
+            && !core::settings::is_unassigned_workspace(Path::new(cwd))
+            && self.settings.has_explicit_project();
         if old_key == new_key {
             if let Some(rt) = self.runtimes.get_mut(new_key) {
                 rt.is_remote_bound = true;
             }
             if let Some(sess) = self.store.sessions.iter_mut().find(|s| s.id == new_key) {
                 sess.is_opencode = true;
-                if !cwd.is_empty() {
+                if keep_engine_cwd && !sess.cwd.trim().is_empty() {
                     sess.cwd = cwd.to_string();
                 }
             }
@@ -645,7 +662,7 @@ impl App {
             if let Some(old_pos) = self.store.sessions.iter().position(|s| s.id == old_key) {
                 self.store.sessions[old_pos].id = new_key.to_string();
                 self.store.sessions[old_pos].is_opencode = true;
-                if !cwd.is_empty() {
+                if keep_engine_cwd && !self.store.sessions[old_pos].cwd.trim().is_empty() {
                     self.store.sessions[old_pos].cwd = cwd.to_string();
                 }
                 if self.store.sessions[old_pos].name == "New chat"
@@ -658,10 +675,10 @@ impl App {
         } else if let Some(old_pos) = self.store.sessions.iter().position(|s| s.id == old_key) {
             self.store.sessions[old_pos].id = new_key.to_string();
             self.store.sessions[old_pos].is_opencode = true;
-            if !cwd.is_empty() {
+            if keep_engine_cwd && !self.store.sessions[old_pos].cwd.trim().is_empty() {
                 self.store.sessions[old_pos].cwd = cwd.to_string();
             }
-        } else {
+        } else if keep_engine_cwd {
             let protected = self.protected_session_ids();
             self.store
                 .upsert_opencode_protected(new_key, "New chat", cwd, 0, &protected);
@@ -897,16 +914,20 @@ impl App {
             if session.archived {
                 continue;
             }
+            if session.resolved_workspace_mode() == Some(true) {
+                continue;
+            }
             if session.messages.is_empty() && session.fast_chat_history.is_empty() {
                 continue;
             }
             if !needle.is_empty() && !session.name.to_lowercase().contains(&needle) {
                 continue;
             }
-            let cwd = self.normalized_session_cwd(session);
-            if core::settings::is_unassigned_workspace(Path::new(&cwd)) {
+            let raw_cwd = session.cwd.trim();
+            if raw_cwd.is_empty() || core::settings::is_unassigned_workspace(Path::new(raw_cwd)) {
                 continue;
             }
+            let cwd = raw_cwd.to_string();
             *counts.entry(cwd).or_insert(0) += 1;
         }
 
@@ -936,6 +957,7 @@ impl App {
 
     fn rows(&self) -> Vec<crate::SessionItem> {
         let needle = self.query.trim().to_lowercase();
+        let want_chat = self.code_chat_mode == 1;
         let active_ws = self.settings.workspace().display().to_string();
         let branch_label = self.branch.clone();
         let has_git_branch = !branch_label.is_empty() && branch_label != "local";
@@ -946,7 +968,9 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, session)| {
+                let is_chat_sess = session.resolved_workspace_mode() == Some(true);
                 !session.archived
+                    && is_chat_sess == want_chat
                     && (needle.is_empty() || session.name.to_lowercase().contains(&needle))
             })
             .collect();
@@ -1008,11 +1032,15 @@ impl App {
     }
 
     fn archived_rows(&self) -> Vec<crate::SessionItem> {
+        let want_chat = self.code_chat_mode == 1;
         self.store
             .sessions
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.archived)
+            .filter(|(_, s)| {
+                let is_chat_sess = s.resolved_workspace_mode() == Some(true);
+                s.archived && is_chat_sess == want_chat
+            })
             .map(|(index, session)| crate::SessionItem {
                 id: index as i32,
                 name: session.name.clone().into(),
@@ -1038,6 +1066,7 @@ impl App {
     fn tab_rows(&self) -> Vec<crate::TabItem> {
         let active_ws = self.settings.workspace().display().to_string();
         let active_has_branch = !self.branch.is_empty() && self.branch != "local";
+        let want_chat = self.code_chat_mode == 1;
 
         let mut tabs = Vec::new();
         for sid in &self.open_tab_ids {
@@ -1048,6 +1077,10 @@ impl App {
                 .enumerate()
                 .find(|(_, s)| s.id == *sid)
             {
+                let is_chat_sess = sess.resolved_workspace_mode() == Some(true);
+                if is_chat_sess != want_chat {
+                    continue;
+                }
                 let is_active = idx == self.active;
                 let is_running = self.is_session_running(&sess.id);
                 let has_error = self.session_has_error(&sess.id);
@@ -1530,6 +1563,110 @@ fn spawn_kilo_models_refresh(tx: Sender<BgTaskEvent>) {
     });
 }
 
+fn spawn_update_check(tx: Sender<BgTaskEvent>, manual: bool) {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    std::thread::spawn(move || {
+        let result = wiggle_core::updater::check_for_update_blocking(&current);
+        let _ = tx.send(BgTaskEvent::UpdateCheckDone { manual, result });
+    });
+}
+
+fn spawn_update_download(
+    tx: Sender<BgTaskEvent>,
+    update: wiggle_core::updater::AvailableUpdate,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let tx_prog = tx.clone();
+        let cancel_check = cancel.clone();
+        let res = wiggle_core::updater::download_update_blocking(&update, cancel, move |prog| {
+            let _ = tx_prog.send(BgTaskEvent::UpdateProgress(prog));
+        });
+        if let Err(err) = res {
+            if !cancel_check.load(Ordering::Acquire) {
+                let _ = tx.send(BgTaskEvent::UpdateProgress(
+                    wiggle_core::updater::UpdateProgress::Error(err),
+                ));
+            }
+        }
+    });
+}
+
+fn begin_update_download(state: &mut App, ui: &AppWindow, open_modal: bool) {
+    let Some(upd) = state.update.available.clone() else { return };
+    if state.update.downloading {
+        if open_modal {
+            state.update.dismissed = false;
+            ui.set_update_modal_open(true);
+        }
+        return;
+    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state.update.cancel_flag = Some(cancel.clone());
+    state.update.downloading = true;
+    state.update.downloaded_path = None;
+    state.update.auto_install_at = None;
+    state.update.last_countdown = 0;
+    state.update.dismissed = !open_modal;
+    ui.set_update_version(upd.latest_version.clone().into());
+    ui.set_update_notes(upd.notes.clone().into());
+    ui.set_update_release_url(upd.release_url.clone().into());
+    ui.set_update_asset_name(upd.asset_name.clone().into());
+    ui.set_update_progress(0);
+    ui.set_update_error("".into());
+    ui.set_update_countdown(0);
+    ui.set_update_auto_install(true);
+    let total_label = upd
+        .asset
+        .size
+        .map(|s| format!("0 B / {}", wiggle_core::updater::format_bytes(s)))
+        .unwrap_or_else(|| "Starting download…".to_string());
+    ui.set_update_size_label(total_label.into());
+    ui.set_update_status("downloading".into());
+    if open_modal {
+        ui.set_update_modal_open(true);
+    }
+    spawn_update_download(state.bg_tx.clone(), upd, cancel);
+}
+
+fn trigger_update_install(state: &mut App, ui: &AppWindow, quit_flag: &Rc<Cell<bool>>) {
+    let Some(path) = state.update.downloaded_path.clone() else {
+        ui.set_update_status("error".into());
+        ui.set_update_error("No downloaded installer available.".into());
+        return;
+    };
+    state.update.auto_install_at = None;
+    state.update.last_countdown = 0;
+    ui.set_update_countdown(0);
+    ui.set_update_status("installing".into());
+    ui.set_update_error("".into());
+    match wiggle_core::updater::launch_installer_and_detach(&path) {
+        Ok(should_exit) => {
+            if should_exit {
+                state.save_active_local_blocks();
+                state.persist_sessions();
+                state.settings.daily_date = today_date_str();
+                state.settings.daily_secs = state.daily_active_secs;
+                state.persist_settings();
+                state.shutdown_all_engines();
+                quit_flag.set(true);
+                platform::chrome::close();
+            } else {
+                ui.set_update_status("ready".into());
+                ui.set_update_auto_install(false);
+                ui.set_settings_feedback(
+                    "Opened update package — follow the prompt to finish installing.".into(),
+                );
+            }
+        }
+        Err(err) => {
+            ui.set_update_status("error".into());
+            ui.set_update_auto_install(false);
+            ui.set_update_error(err.into());
+        }
+    }
+}
+
 fn strip_known_provider_prefix(raw: &str) -> &str {
     let t = raw.trim();
     for prefix in ["opencode/", "kilo/"] {
@@ -1737,7 +1874,7 @@ fn build_slash_commands(app: &App, filter: &str) -> Vec<crate::OptionItem> {
     }
     all.into_iter()
         .filter(|c| {
-            if is_chat_mode && matches!(c.name.as_str(), "review" | "persistent" | "undo" | "redo") {
+            if is_chat_mode && matches!(c.name.as_str(), "review" | "persistent" | "undo" | "redo" | "model") {
                 return false;
             }
             needle.is_empty()
@@ -4065,15 +4202,22 @@ fn turn_failure_notice(app: &App, detail: &str) -> String {
 fn activate_workspace_views_only(state: &mut App, ui: &AppWindow, folder: PathBuf) {
     let prev_ws = state.settings.workspace();
     let folder_str = folder.display().to_string();
-    let ws_changed = folder != prev_ws;
-    let recent_changed = state
-        .settings
-        .recent_workspaces
-        .first()
-        .is_none_or(|w| !w.eq_ignore_ascii_case(&folder_str));
+    let is_valid_project = !folder_str.trim().is_empty()
+        && folder.is_dir()
+        && !core::settings::is_unassigned_workspace(&folder);
+    let ws_changed = is_valid_project && folder != prev_ws;
+    let recent_changed = is_valid_project
+        && state
+            .settings
+            .recent_workspaces
+            .first()
+            .is_none_or(|w| !w.eq_ignore_ascii_case(&folder_str));
     if ws_changed || recent_changed {
         state.settings.last_workspace = folder_str.clone();
-        state.settings.recent_workspaces.retain(|w| !w.eq_ignore_ascii_case(&folder_str));
+        state
+            .settings
+            .recent_workspaces
+            .retain(|w| !w.trim().is_empty() && !w.eq_ignore_ascii_case(&folder_str));
         state.settings.recent_workspaces.insert(0, folder_str);
         state.settings.recent_workspaces.truncate(10);
         state.persist_settings();
@@ -4116,10 +4260,21 @@ fn open_new_session_in(
     status_msg: &str,
 ) {
     state.save_active_local_blocks();
+    let is_chat_mode = state.code_chat_mode == 1;
+    let is_explicit_project = !is_chat_mode
+        && !folder.as_os_str().is_empty()
+        && folder.is_dir()
+        && !core::settings::is_unassigned_workspace(&folder)
+        && state.settings.has_explicit_project();
+    let session_cwd = if is_explicit_project {
+        folder.display().to_string()
+    } else {
+        String::new()
+    };
     let protected = state.protected_session_ids();
     let idx = state
         .store
-        .create_in_workspace_protected(&folder.display().to_string(), &protected);
+        .create_in_workspace_protected(&session_cwd, &protected);
     state.active = idx;
     let sid = state
         .store
@@ -4128,7 +4283,6 @@ fn open_new_session_in(
         .map(|s| s.id.clone())
         .unwrap_or_default();
     state.active_key = sid.clone();
-    let is_chat_mode = state.code_chat_mode == 1;
     state.set_session_workspace_mode(&sid, is_chat_mode);
     let mut rt = SessionRuntime::new(sid.clone(), folder.clone(), false);
     if is_chat_mode {
@@ -4156,7 +4310,7 @@ fn open_new_session_in(
             }
             rt.engine = Some(worker);
         }
-    } else {
+    } else if is_explicit_project {
         let model = engine_model(&state.settings);
         rt.engine = Some(engine::worker::EngineWorker::start_with(
             engine::worker::InitialSession::New {
@@ -4170,7 +4324,9 @@ fn open_new_session_in(
     state.record_history(&sid);
     state.persist_sessions();
     state.transcript_fingerprint.set(None);
-    activate_workspace_views_only(state, ui, folder);
+    if is_explicit_project {
+        activate_workspace_views_only(state, ui, folder);
+    }
     sync_config_to_ui(ui, state);
     sync_active_session_bar(ui, state);
     ui.set_attachment_preview_open(false);
@@ -4193,8 +4349,11 @@ fn switch_to_session(state: &mut App, ui: &AppWindow, idx: usize, record_nav: bo
     state.unread_sessions.remove(&sid);
     let is_oc = sess_snapshot.is_opencode;
     let cwd_str = sess_snapshot.cwd.clone();
-    let ws = if !cwd_str.is_empty() && PathBuf::from(&cwd_str).is_dir() {
-        PathBuf::from(cwd_str)
+    let has_explicit_session_ws = !cwd_str.trim().is_empty()
+        && !core::settings::is_unassigned_workspace(Path::new(&cwd_str))
+        && PathBuf::from(&cwd_str).is_dir();
+    let ws = if has_explicit_session_ws {
+        PathBuf::from(&cwd_str)
     } else {
         state.settings.workspace()
     };
@@ -4213,7 +4372,9 @@ fn switch_to_session(state: &mut App, ui: &AppWindow, idx: usize, record_nav: bo
     ui.set_attachment_preview_title(SharedString::default());
     ui.set_attachment_preview_meta(SharedString::default());
     ui.set_attachment_preview_body(SharedString::default());
-    activate_workspace_views_only(state, ui, ws.clone());
+    if has_explicit_session_ws {
+        activate_workspace_views_only(state, ui, PathBuf::from(cwd_str));
+    }
 
     let is_chat_mode = state.code_chat_mode == 1;
     let chat_model = state.effective_chat_model().to_string();
@@ -4773,7 +4934,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0
     };
     let initial_ws = settings.workspace();
-    let initial_ws_str = initial_ws.display().to_string();
+    let initial_ws_str = if settings.has_explicit_project() {
+        initial_ws.display().to_string()
+    } else {
+        String::new()
+    };
 
     let (initial_active_idx, initial_key) = if let Some(pos) = store
         .sessions
@@ -4892,6 +5057,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         boot_changes_ready: false,
         boot_completed: false,
         boot_started_at: Instant::now(),
+        update: UpdateState::default(),
     }));
 
     let ui = AppWindow::new()?;
@@ -4923,7 +5089,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     {
-        let state = app.borrow();
+        let mut state = app.borrow_mut();
         core::palette::apply(&ui, &state.settings);
         sync_workspace_views(&ui, &state);
         sync_config_to_ui(&ui, &state);
@@ -4931,6 +5097,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spawn_changes_refresh(state.bg_tx.clone(), state.settings.workspace());
         spawn_env_info_refresh(state.bg_tx.clone(), state.settings.workspace());
         spawn_kilo_models_refresh(state.bg_tx.clone());
+        state.update.checking = true;
+        spawn_update_check(state.bg_tx.clone(), false);
+        ui.set_update_status("checking".into());
             ui.set_shell_cwd(state.shell_cwd.display().to_string().into());
             ui.set_shell_running(false);
             ui.set_status("Starting Engine…".into());
@@ -4972,6 +5141,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             quit_flag.set(true);
             platform::chrome::close();
+        });
+    }
+    {
+        let app_c = app.clone();
+        let weak = ui.as_weak();
+        ui.on_check_for_updates(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = app_c.borrow_mut();
+            if state.update.checking || state.update.downloading {
+                return;
+            }
+            state.update.checking = true;
+            ui.set_update_status("checking".into());
+            ui.set_update_error("".into());
+            ui.set_settings_feedback("Checking GitHub latest.json for updates…".into());
+            spawn_update_check(state.bg_tx.clone(), true);
+        });
+    }
+    {
+        let app_c = app.clone();
+        let weak = ui.as_weak();
+        ui.on_start_update_download(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = app_c.borrow_mut();
+            begin_update_download(&mut state, &ui, true);
+        });
+    }
+    {
+        let app_c = app.clone();
+        let weak = ui.as_weak();
+        ui.on_cancel_update_download(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = app_c.borrow_mut();
+            if let Some(flag) = state.update.cancel_flag.take() {
+                flag.store(true, Ordering::Release);
+            }
+            state.update.downloading = false;
+            state.update.auto_install_at = None;
+            state.update.last_countdown = 0;
+            ui.set_update_countdown(0);
+            ui.set_update_auto_install(false);
+            if state.update.available.is_some() {
+                ui.set_update_status("available".into());
+            } else {
+                ui.set_update_status("idle".into());
+            }
+        });
+    }
+    {
+        let app_c = app.clone();
+        let weak = ui.as_weak();
+        let qf = quit_flag.clone();
+        ui.on_install_update_now(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = app_c.borrow_mut();
+            trigger_update_install(&mut state, &ui, &qf);
+        });
+    }
+    {
+        let app_c = app.clone();
+        let weak = ui.as_weak();
+        ui.on_dismiss_update_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = app_c.borrow_mut();
+            state.update.dismissed = true;
+            state.update.auto_install_at = None;
+            state.update.last_countdown = 0;
+            ui.set_update_countdown(0);
+            ui.set_update_auto_install(false);
+            ui.set_update_modal_open(false);
+        });
+    }
+    {
+        let app_c = app.clone();
+        let weak = ui.as_weak();
+        ui.on_open_update_modal(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut state = app_c.borrow_mut();
+            if state.update.available.is_some() || state.update.downloaded_path.is_some() {
+                state.update.dismissed = false;
+                ui.set_update_modal_open(true);
+            }
         });
     }
 
@@ -5141,6 +5392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tick_ui: Box<dyn FnMut()> = {
         let app = app.clone();
         let weak = ui.as_weak();
+        let tick_quit_flag = quit_flag.clone();
         Box::new(move || {
             let Some(ui) = weak.upgrade() else { return };
 
@@ -5377,6 +5629,198 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if state.code_chat_mode == 1 {
                                     sync_config_to_ui(&ui, &state);
                                 }
+                            }
+                        }
+                        BgTaskEvent::UpdateCheckDone { manual, result } => {
+                            let mut state = app.borrow_mut();
+                            state.update.checking = false;
+                            match result {
+                                Ok(wiggle_core::updater::UpdateCheckResult::UpdateAvailable(upd)) => {
+                                    let ver = upd.latest_version.clone();
+                                    let already_same = state
+                                        .update
+                                        .available
+                                        .as_ref()
+                                        .is_some_and(|cur| cur.latest_version == ver);
+                                    let already_ready = already_same && state.update.downloaded_path.is_some();
+                                    state.update.available = Some(upd.clone());
+                                    ui.set_update_version(ver.clone().into());
+                                    ui.set_update_notes(upd.notes.clone().into());
+                                    ui.set_update_release_url(upd.release_url.clone().into());
+                                    ui.set_update_asset_name(upd.asset_name.clone().into());
+                                    ui.set_update_error("".into());
+                                    if manual {
+                                        ui.set_settings_feedback(
+                                            format!("Update v{ver} found — downloading automatically…").into(),
+                                        );
+                                    }
+                                    state.push_notification(
+                                        &format!("Update v{ver} available"),
+                                        "Downloading automatically from GitHub releases.",
+                                        "info",
+                                    );
+                                    if already_ready {
+                                        state.update.dismissed = false;
+                                        ui.set_update_status("ready".into());
+                                        ui.set_update_progress(100);
+                                        ui.set_update_modal_open(true);
+                                    } else {
+                                        begin_update_download(&mut state, &ui, true);
+                                    }
+                                }
+                                Ok(wiggle_core::updater::UpdateCheckResult::UpToDate {
+                                    current_version,
+                                    latest_version,
+                                }) => {
+                                    ui.set_update_status("up_to_date".into());
+                                    ui.set_update_version(latest_version.into());
+                                    ui.set_update_error("".into());
+                                    if manual {
+                                        ui.set_settings_feedback(
+                                            format!("You're up to date (v{current_version}).").into(),
+                                        );
+                                    }
+                                }
+                                Ok(wiggle_core::updater::UpdateCheckResult::ManifestUnavailable) => {
+                                    ui.set_update_status("unavailable".into());
+                                    ui.set_update_error("".into());
+                                    if manual {
+                                        ui.set_settings_feedback(
+                                            format!(
+                                                "No latest.json manifest published yet (current: v{}).",
+                                                env!("CARGO_PKG_VERSION")
+                                            )
+                                            .into(),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    ui.set_update_status("error".into());
+                                    ui.set_update_error(err.clone().into());
+                                    if manual {
+                                        ui.set_settings_feedback(
+                                            format!("Update check failed: {err}").into(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        BgTaskEvent::UpdateProgress(prog) => {
+                            let mut state = app.borrow_mut();
+                            match prog {
+                                wiggle_core::updater::UpdateProgress::Started { total_bytes } => {
+                                    let lbl = if total_bytes > 0 {
+                                        format!("0 B / {}", wiggle_core::updater::format_bytes(total_bytes))
+                                    } else {
+                                        "Downloading…".to_string()
+                                    };
+                                    ui.set_update_status("downloading".into());
+                                    ui.set_update_progress(0);
+                                    ui.set_update_size_label(lbl.into());
+                                    ui.set_update_error("".into());
+                                }
+                                wiggle_core::updater::UpdateProgress::Chunk {
+                                    downloaded,
+                                    total_bytes,
+                                    percent,
+                                } => {
+                                    let lbl = if total_bytes > 0 {
+                                        format!(
+                                            "{} / {}",
+                                            wiggle_core::updater::format_bytes(downloaded),
+                                            wiggle_core::updater::format_bytes(total_bytes)
+                                        )
+                                    } else {
+                                        wiggle_core::updater::format_bytes(downloaded)
+                                    };
+                                    ui.set_update_status("downloading".into());
+                                    ui.set_update_progress(percent.clamp(0, 100));
+                                    ui.set_update_size_label(lbl.into());
+                                }
+                                wiggle_core::updater::UpdateProgress::Verifying => {
+                                    ui.set_update_status("verifying".into());
+                                    ui.set_update_progress(100);
+                                    ui.set_update_size_label("Verifying checksum…".into());
+                                }
+                                wiggle_core::updater::UpdateProgress::Ready {
+                                    file_path,
+                                    sha256: _,
+                                    total_bytes,
+                                } => {
+                                    state.update.downloading = false;
+                                    state.update.cancel_flag = None;
+                                    state.update.downloaded_path = Some(file_path);
+                                    let total_fmt = wiggle_core::updater::format_bytes(total_bytes);
+                                    ui.set_update_progress(100);
+                                    ui.set_update_size_label(
+                                        format!("{total_fmt} / {total_fmt}").into(),
+                                    );
+                                    ui.set_update_status("ready".into());
+                                    ui.set_update_error("".into());
+                                    if ui.get_update_auto_install() && !state.update.dismissed {
+                                        state.update.auto_install_at =
+                                            Some(Instant::now() + Duration::from_secs(3));
+                                        state.update.last_countdown = 3;
+                                        ui.set_update_countdown(3);
+                                        ui.set_update_modal_open(true);
+                                    } else {
+                                        state.update.auto_install_at = None;
+                                        state.update.last_countdown = 0;
+                                        ui.set_update_countdown(0);
+                                    }
+                                }
+                                wiggle_core::updater::UpdateProgress::Cancelled => {
+                                    state.update.downloading = false;
+                                    state.update.cancel_flag = None;
+                                    state.update.auto_install_at = None;
+                                    state.update.last_countdown = 0;
+                                    ui.set_update_countdown(0);
+                                    ui.set_update_auto_install(false);
+                                    ui.set_update_status("available".into());
+                                }
+                                wiggle_core::updater::UpdateProgress::Error(err) => {
+                                    state.update.downloading = false;
+                                    state.update.cancel_flag = None;
+                                    state.update.auto_install_at = None;
+                                    state.update.last_countdown = 0;
+                                    ui.set_update_countdown(0);
+                                    ui.set_update_auto_install(false);
+                                    ui.set_update_status("error".into());
+                                    ui.set_update_error(err.into());
+                                    if !state.update.dismissed {
+                                        ui.set_update_modal_open(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2a. Auto-install countdown once update download is verified
+                {
+                    let action = {
+                        let state = app.borrow();
+                        state.update.auto_install_at.map(|deadline| {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                (true, 0)
+                            } else {
+                                let rem = deadline.saturating_duration_since(now).as_secs_f32().ceil() as i32;
+                                (false, rem.max(1))
+                            }
+                        })
+                    };
+                    if let Some((install_now, rem)) = action {
+                        if install_now {
+                            let mut state = app.borrow_mut();
+                            trigger_update_install(&mut state, &ui, &tick_quit_flag);
+                            changed_ui = true;
+                        } else {
+                            let mut state = app.borrow_mut();
+                            if state.update.last_countdown != rem {
+                                state.update.last_countdown = rem;
+                                ui.set_update_countdown(rem);
+                                changed_ui = true;
                             }
                         }
                     }
@@ -5729,17 +6173,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 EngineEvent::SessionsListed(remote_sessions) => {
-                                    let rt_ws = state
-                                        .runtime(&current_key)
-                                        .map(|rt| rt.cwd.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| state.settings.workspace().to_string_lossy().to_string());
-                                    let active_ws = state.settings.workspace().to_string_lossy().to_string();
+                                    // Never resurrect deleted or fallback folders (e.g. Downloads / home dir)
+                                    // as ghost projects when no explicit project matches.
+                                    if !state.settings.has_explicit_project() {
+                                        continue;
+                                    }
+                                    let explicit_projects: Vec<String> = state
+                                        .settings
+                                        .recent_workspaces
+                                        .iter()
+                                        .chain(std::iter::once(&state.settings.last_workspace))
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty() && !core::settings::is_unassigned_workspace(Path::new(s)))
+                                        .collect();
                                     let protected = state.protected_session_ids();
                                     for rs in remote_sessions.into_iter().take(24) {
-                                        let here = rs.cwd.trim().is_empty()
-                                            || rs.cwd.eq_ignore_ascii_case(&rt_ws)
-                                            || rs.cwd.eq_ignore_ascii_case(&active_ws);
-                                        if !here {
+                                        let rs_cwd = rs.cwd.trim();
+                                        let matches_explicit = !rs_cwd.is_empty()
+                                            && explicit_projects
+                                                .iter()
+                                                .any(|p| p.eq_ignore_ascii_case(rs_cwd));
+                                        if !matches_explicit {
                                             continue;
                                         }
                                         let tracked_nonempty = state
@@ -6634,15 +7088,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     state.work_seq = seq;
                                     sync_persistent_keep_awake(&mut state);
                                     if let Some((mem_sid, mem_user, mem_reply)) = mem_extract {
-                                        std::thread::spawn(move || {
-                                            if let Ok(store) = wiggle_memory::MemoryStore::open(
-                                                core::engine_env::memory_db_path(),
-                                            ) {
-                                                let _ = wiggle_memory::MemoryExtractor::record_turn(
-                                                    &store, &mem_sid, &mem_user, &mem_reply,
-                                                );
-                                            }
-                                        });
+                                        let is_chat_mem = state
+                                            .store
+                                            .sessions
+                                            .iter()
+                                            .find(|s| s.id == mem_sid)
+                                            .and_then(|s| s.resolved_workspace_mode())
+                                            == Some(true);
+                                        if !is_chat_mem {
+                                            std::thread::spawn(move || {
+                                                if let Ok(store) = wiggle_memory::MemoryStore::open(
+                                                    core::engine_env::memory_db_path(),
+                                                ) {
+                                                    let _ = wiggle_memory::MemoryExtractor::record_turn(
+                                                        &store, &mem_sid, &mem_user, &mem_reply,
+                                                    );
+                                                }
+                                            });
+                                        }
                                     }
 
                                     if ok {
@@ -7151,6 +7614,7 @@ mod tests {
             boot_changes_ready: true,
             boot_completed: true,
             boot_started_at: Instant::now(),
+            update: UpdateState::default(),
         }
     }
 

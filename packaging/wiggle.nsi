@@ -16,7 +16,7 @@ SetCompressorDictSize 64
 
 !define APP_NAME        "wigglecode"
 !ifndef APP_VERSION
-  !define APP_VERSION   "1.1.0"
+  !define APP_VERSION   "1.3.0"
 !endif
 !define APP_PUBLISHER   "Tervixa Corporation"
 !define APP_EXE         "Wiggle.exe"

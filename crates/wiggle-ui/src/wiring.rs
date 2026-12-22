@@ -455,7 +455,59 @@ pub fn wire_navigation(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             ui.set_code_chat_mode(next_mode);
             return;
         }
-        set_code_chat_mode(&mut state, &ui, next_mode, true);
+        set_code_chat_mode(&mut state, &ui, next_mode, false);
+
+        // Isolate Chat and Code session data: switch to the target mode's latest session
+        // (or open a brand-new isolated session) instead of mutating the previous mode's session.
+        let want_chat = next_mode == 1;
+        let current_matches = state
+            .store
+            .sessions
+            .get(state.active)
+            .map(|s| (s.resolved_workspace_mode() == Some(true)) == want_chat)
+            .unwrap_or(false);
+        if !current_matches {
+            let target_idx = state
+                .store
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    !s.archived && (s.resolved_workspace_mode() == Some(true)) == want_chat
+                })
+                .max_by_key(|(_, s)| s.updated_at)
+                .map(|(idx, _)| idx);
+            if let Some(idx) = target_idx {
+                switch_to_session(&mut state, &ui, idx, false);
+            } else {
+                let ws = if want_chat || !state.settings.has_explicit_project() {
+                    PathBuf::new()
+                } else {
+                    state.settings.workspace()
+                };
+                if ws.as_os_str().is_empty() {
+                    let next_idx = state.store.create_in_workspace("");
+                    if let Some(s) = state.store.sessions.get_mut(next_idx) {
+                        s.workspace_mode = if want_chat { "chat" } else { "code" }.to_string();
+                    }
+                    let sid = state.ensure_runtime_for_session(next_idx);
+                    state.active = next_idx;
+                    state.active_key = sid.clone();
+                    state.open_tab_ids = vec![sid];
+                    state.persist_sessions();
+                } else {
+                    open_new_session_in(
+                        &mut state,
+                        &ui,
+                        ws,
+                        if want_chat { "New chat" } else { "New thread" },
+                    );
+                    let new_key = state.active_key.clone();
+                    state.set_session_workspace_mode(&new_key, want_chat);
+                    state.persist_sessions();
+                }
+            }
+        }
 
         if next_mode == 1 {
             let chat_model = state.effective_chat_model().to_string();
@@ -1236,12 +1288,19 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let Some(ui) = weak.upgrade() else { return };
         {
             let mut state = app.borrow_mut();
+            let norm_path = |p: &str| -> String {
+                p.trim()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase()
+            };
             let key = path.to_string();
+            let key_norm = norm_path(&key);
             // remove sessions whose cwd matches this project path
             let mut i = 0;
             while i < state.store.sessions.len() {
-                let cwd = state.store.sessions[i].cwd.clone();
-                if cwd.eq_ignore_ascii_case(&key) {
+                let cwd_norm = norm_path(&state.store.sessions[i].cwd);
+                if !key_norm.is_empty() && cwd_norm == key_norm {
                     let sid = state.store.sessions[i].id.clone();
                     state.open_tab_ids.retain(|t| t != &sid);
                     state.nav_history.retain(|h| h != &sid);
@@ -1253,26 +1312,57 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                 }
             }
             // remove from recent workspaces
-            state.settings.recent_workspaces.retain(|w| !w.eq_ignore_ascii_case(&key));
-            if state.settings.last_workspace.eq_ignore_ascii_case(&key) {
+            state.settings.recent_workspaces.retain(|w| norm_path(w) != key_norm);
+            if norm_path(&state.settings.last_workspace) == key_norm {
                 state.settings.last_workspace.clear();
             }
-            state.settings.pinned_projects.retain(|p| !p.eq_ignore_ascii_case(&key));
+            state.settings.pinned_projects.retain(|p| norm_path(p) != key_norm);
             state.persist_settings();
             state.persist_sessions();
             let active_removed = !state.runtimes.contains_key(&state.active_key);
 
             // collapse state
             state.collapsed_projects.remove(&key);
+            if !state.settings.has_explicit_project() {
+                state.branch.clear();
+                state.git_branch_list.clear();
+                state.git_worktrees.clear();
+                state.is_worktree = false;
+                state.git_author.clear();
+                state.changed_files.clear();
+                state.selected_diff_path.clear();
+                state.selected_diff_text.clear();
+                state.selected_file_path.clear();
+                state.selected_file_preview.clear();
+                sync_workspace_views(&ui, &state);
+            }
 
-            if state.store.sessions.is_empty() {
-                let ws = state.settings.workspace();
-                open_new_session_in(&mut state, &ui, ws, "New session ready");
+            // Stay strictly inside the current mode (Code vs Chat) after deleting a project.
+            // Never fall back to a session from the other mode.
+            let want_chat = state.code_chat_mode == 1;
+            let same_mode_idx = state
+                .store
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    !s.archived && (s.resolved_workspace_mode() == Some(true)) == want_chat
+                })
+                .max_by_key(|(_, s)| s.updated_at)
+                .map(|(idx, _)| idx);
+
+            if state.store.sessions.is_empty() || (active_removed && same_mode_idx.is_none()) {
+                let next_idx = state.store.create_in_workspace("");
+                if let Some(s) = state.store.sessions.get_mut(next_idx) {
+                    s.workspace_mode = if want_chat { "chat" } else { "code" }.to_string();
+                }
+                let sid = state.ensure_runtime_for_session(next_idx);
+                state.active = next_idx;
+                state.active_key = sid.clone();
+                state.open_tab_ids = vec![sid];
+                state.persist_sessions();
             } else if active_removed {
-                let next_idx = state.active.min(state.store.sessions.len() - 1);
-                // ensure index points at a valid surviving session
-                let next_idx = if state.store.sessions.is_empty() { 0 } else { next_idx.min(state.store.sessions.len() - 1) };
-                if !state.store.sessions.is_empty() {
+                if let Some(next_idx) = same_mode_idx {
                     switch_to_session(&mut state, &ui, next_idx, false);
                 }
             } else {
@@ -2571,45 +2661,23 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         let value = val.to_string();
         let mut state = app.borrow_mut();
         if state.code_chat_mode == 1 {
-            state.chat_model = value.clone();
-            state.settings.chat_model = value.clone();
-            state.persist_settings();
-            let known_models = state.kilo_free_models.clone();
-            let acp_steer = state.active_rt().acp_supports_steering;
-            if engine::fast_chat::is_kilo_free_model(&value) {
-                let rt = state.active_rt_mut();
-                rt.config.current_model = value.clone();
-                rt.context_window_tokens = 0;
-                rt.supports_steering = false;
-                rt.engine_info_label = "Fast Chat · Kilo Free".to_string();
-                if let Some(fc) = rt.fast_chat.as_ref() {
-                    fc.set_known_models(known_models);
-                    fc.set_model(value);
-                }
-            } else {
-                let rt = state.active_rt_mut();
-                rt.config.current_model = value.clone();
-                rt.context_window_tokens = 0;
-                rt.supports_steering = acp_steer;
-                if rt.engine.is_some() {
-                    rt.engine_info_label = "Wiggle Chat · ACP".to_string();
-                }
-                if let Some(engine) = rt.engine.as_ref() {
-                    engine.set_config("model", value);
-                    engine.set_config("mode", "chat");
-                }
-            }
-        } else {
-            state.code_model = value.clone();
-            state.settings.model = value.clone();
-            state.persist_settings();
-            {
-                let rt = state.active_rt_mut();
-                rt.config.current_model = value.clone();
-                rt.context_window_tokens = 0;
-                if let Some(engine) = rt.engine.as_ref() {
-                    engine.set_config("model", value);
-                }
+            // Chat mode is locked to kilo-auto/free; users may only choose effort.
+            let pinned = engine::fast_chat::KILO_DEFAULT_MODEL.to_string();
+            state.chat_model = pinned.clone();
+            state.settings.chat_model = pinned.clone();
+            ui.set_model_picker_open(false);
+            ui.set_status("Chat mode uses the default model — choose effort only".into());
+            return;
+        }
+        state.code_model = value.clone();
+        state.settings.model = value.clone();
+        state.persist_settings();
+        {
+            let rt = state.active_rt_mut();
+            rt.config.current_model = value.clone();
+            rt.context_window_tokens = 0;
+            if let Some(engine) = rt.engine.as_ref() {
+                engine.set_config("model", value);
             }
         }
         sync_config_to_ui(&ui, &state);

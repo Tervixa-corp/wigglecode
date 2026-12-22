@@ -27,21 +27,37 @@ pub struct FileCoordinator {
 }
 
 impl FileCoordinator {
+    fn lease_key(path: &str) -> String {
+        let p = std::path::Path::new(path);
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = canon.to_string_lossy();
+        #[cfg(windows)]
+        {
+            s.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            s.into_owned()
+        }
+    }
+
     pub async fn acquire(&self, rel_path: &str, agent_id: &str) -> Result<(), String> {
+        let key = Self::lease_key(rel_path);
         let mut map = self.leases.write().await;
-        if let Some(holder) = map.get(rel_path) {
+        if let Some(holder) = map.get(&key) {
             if holder != agent_id {
                 return Err(format!("file '{rel_path}' is currently leased by agent '{holder}'"));
             }
         }
-        map.insert(rel_path.to_string(), agent_id.to_string());
+        map.insert(key, agent_id.to_string());
         Ok(())
     }
 
     pub async fn release(&self, rel_path: &str, agent_id: &str) {
+        let key = Self::lease_key(rel_path);
         let mut map = self.leases.write().await;
-        if map.get(rel_path).map(|s| s.as_str()) == Some(agent_id) {
-            map.remove(rel_path);
+        if map.get(&key).map(|s| s.as_str()) == Some(agent_id) {
+            map.remove(&key);
         }
     }
 

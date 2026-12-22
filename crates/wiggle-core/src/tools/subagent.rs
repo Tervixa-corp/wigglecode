@@ -38,14 +38,16 @@ pub fn execute(name: &str, args: &serde_json::Value) -> ToolExecutionResult {
         "spawn_subagents" => {
             let count = args["tasks"].as_array().map(|a| a.len()).unwrap_or(0);
             ToolExecutionResult {
-                ok: true,
-                output: format!("Scheduled {count} parallel subagent task(s) on the active workspace without creating git branches."),
+                ok: false,
+                output: format!(
+                    "spawn_subagents is not yet wired to an active SwarmOrchestrator runtime ({count} task(s) not executed)."
+                ),
                 changed_files: vec![],
             }
         }
         "task_status" => ToolExecutionResult {
-            ok: true,
-            output: "Swarm orchestrator ready (in-memory FileCoordinator active).".into(),
+            ok: false,
+            output: "task_status is not yet wired to an active SwarmOrchestrator runtime.".into(),
             changed_files: vec![],
         },
         _ => ToolExecutionResult {

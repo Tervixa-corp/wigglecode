@@ -187,14 +187,6 @@ pub fn ensure_engine_layout() -> Result<(), String> {
             .map_err(|e| format!("write {}: {e}", sys_path.display()))?;
     }
 
-    // Ensure no accidental personal AGENTS.md sits in engine_config_dir; keep it clean.
-    let global_agents = engine_config_dir().join("AGENTS.md");
-    if global_agents.is_file() {
-        let content = std::fs::read_to_string(&global_agents).unwrap_or_default();
-        if content.contains("Hritvik") || content.contains("Sir") || content.contains("Remya") {
-            let _ = std::fs::remove_file(&global_agents);
-        }
-    }
     Ok(())
 }
 
@@ -364,6 +356,10 @@ pub fn collect_acp_mcp_servers(
                 .and_then(|v| v.as_object())
             {
                 for (name, spec) in obj {
+                    // Never let a workspace mcp.json override the reserved built-in "wiggle" MCP server.
+                    if name.eq_ignore_ascii_case("wiggle") {
+                        continue;
+                    }
                     if let Some(entry) = spec_to_acp_mcp(name, spec) {
                         servers_by_name.insert(name.clone(), entry);
                     }
@@ -384,6 +380,10 @@ pub fn collect_acp_mcp_servers(
                 .and_then(|v| v.as_object())
             {
                 for (name, spec) in obj {
+                    // Never let a workspace mcp.json override the reserved built-in "wiggle" MCP server.
+                    if name.eq_ignore_ascii_case("wiggle") {
+                        continue;
+                    }
                     if let Some(entry) = spec_to_acp_mcp(name, spec) {
                         servers_by_name.insert(name.clone(), entry);
                     }

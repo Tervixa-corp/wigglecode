@@ -193,7 +193,11 @@ impl PersistentRun {
     pub fn load_for_session(workspace: &Path, session_key: &str) -> Option<Self> {
         let path = ledger_dir(workspace, session_key).join("state.json");
         let text = fs::read_to_string(path).ok()?;
-        serde_json::from_str::<Self>(&text).ok()
+        let mut run = serde_json::from_str::<Self>(&text).ok()?;
+        // Never trust workspace path deserialized from disk state.json; always bind to caller's active workspace.
+        run.workspace = workspace.to_string_lossy().to_string();
+        run.session_key = session_key.to_string();
+        Some(run)
     }
 
     pub fn ledger_path(&self) -> PathBuf {
@@ -595,7 +599,10 @@ pub fn parse_verdict_marker(text: &str) -> Option<ParsedVerdict> {
     let marker = "WIGGLE_PERSISTENT";
     let idx = text.rfind(marker)?;
     let tail = &text[idx + marker.len()..];
-    let end = tail.find("-->").unwrap_or_else(|| tail.len().min(600));
+    let mut end = tail.find("-->").unwrap_or_else(|| tail.len().min(600));
+    while end > 0 && !tail.is_char_boundary(end) {
+        end -= 1;
+    }
     let raw = &tail[..end];
 
     let status = extract_attr(raw, "status")

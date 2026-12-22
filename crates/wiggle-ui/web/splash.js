@@ -514,7 +514,7 @@ function buildSplashDom(mount) {
   `;
 }
 
-export function playSplash({ replay = false } = {}) {
+function playSplash({ replay = false } = {}) {
   if (activeStopFn) {
     activeStopFn({ immediate: true });
     activeStopFn = null;
@@ -817,7 +817,6 @@ export function playSplash({ replay = false } = {}) {
   let opening = false;
   let handoffDone = false;
   let openStartedAt = 0;
-  let closeTimer = 0;
   let displayPct = 0.08;
   let lastLabelRendered = '';
   let lastGlyphRendered = '';
@@ -847,7 +846,6 @@ export function playSplash({ replay = false } = {}) {
     tl.clear();
     if (activeStopFn === dismiss) activeStopFn = null;
     document.body.classList.remove('wiggle-splash-revealing', 'wiggle-splash-handoff');
-    window.clearTimeout(closeTimer);
     window.__wiggleSplashActive = false;
     mount.remove();
     if (!immediate) {

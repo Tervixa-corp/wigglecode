@@ -134,12 +134,14 @@ pub fn save_provider_api_key(engine_bin: &Path, provider_id: &str, api_key: &str
 pub fn launch_auth_login_terminal(engine_bin: &Path) {
     #[cfg(windows)]
     {
-        let bin = engine_bin.to_string_lossy().replace('\'', "''");
-        let mut cmd = Command::new("cmd");
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let mut cmd = Command::new(engine_bin);
         let s = super::settings::Settings::load();
         super::engine_env::apply_engine_env(&mut cmd, s.auto_compact, s.auto_compact_threshold);
         let _ = cmd
-            .args(["/c", "start", "", "powershell", "-NoExit", "-Command", &format!("& '{bin}' auth login")])
+            .args(["auth", "login"])
+            .creation_flags(CREATE_NEW_CONSOLE)
             .spawn();
     }
     #[cfg(not(windows))]
@@ -344,11 +346,18 @@ where
 {
     super::engine_env::ensure_engine_layout()?;
     let path = super::engine_env::engine_config_path();
-    let mut root = std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| strip_jsonc_comments(&s))
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let mut root = if path.exists() {
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let clean = strip_jsonc_comments(&raw);
+        if clean.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str::<serde_json::Value>(&clean)
+                .map_err(|e| format!("refusing to overwrite unparseable {}: {e}", path.display()))?
+        }
+    } else {
+        serde_json::json!({})
+    };
 
     apply_mcp_servers_edit(&mut root, f)?;
     let body = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;

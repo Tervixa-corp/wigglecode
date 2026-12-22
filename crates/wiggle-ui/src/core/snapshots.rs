@@ -46,7 +46,7 @@ impl TurnSnapshotTracker {
             return;
         }
         let clean = rel_path.trim().replace('\\', "/");
-        if clean.is_empty() || clean.starts_with(".wiggle") || clean.starts_with(".git") {
+        if clean.is_empty() || !is_safe_snapshot_rel(root, &clean) {
             return;
         }
         use std::collections::hash_map::Entry;
@@ -135,9 +135,58 @@ impl TurnSnapshotTracker {
     }
 }
 
+fn is_safe_snapshot_rel(root: &Path, rel: &str) -> bool {
+    let p = Path::new(rel);
+    if rel.is_empty() || rel.contains('\0') || p.is_absolute() {
+        return false;
+    }
+    let mut first_normal = None;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                if first_normal.is_none() {
+                    first_normal = Some(seg.to_string_lossy().to_ascii_lowercase());
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    if matches!(first_normal.as_deref(), Some(".wiggle") | Some(".git")) {
+        return false;
+    }
+    let joined = root.join(p);
+    let Ok(root_canon) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let mut cur = joined.as_path();
+    while !cur.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&joined) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    std::fs::canonicalize(cur)
+        .map(|c| c.starts_with(&root_canon))
+        .unwrap_or(false)
+}
+
 fn apply_snapshot_map(root: &Path, map: BTreeMap<String, SnapshotState>) -> usize {
     let mut restored = 0usize;
     for (rel, state) in map {
+        if !is_safe_snapshot_rel(root, &rel) {
+            continue;
+        }
         let abs = root.join(&rel);
         match state {
             SnapshotState::Present(bytes) => {

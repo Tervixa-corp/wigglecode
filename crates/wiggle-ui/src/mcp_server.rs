@@ -54,10 +54,13 @@ fn prune_stale_bridge_dirs(base: &Path) -> std::io::Result<()> {
     };
     let cutoff = Duration::from_secs(6 * 3600);
     for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
+        let p = entry.path();
         if let Ok(meta) = entry.metadata() {
             if let Ok(modified) = meta.modified() {
                 if modified.elapsed().map(|d| d > cutoff).unwrap_or(false) {
@@ -367,10 +370,7 @@ fn is_chat_mode_live(bridge_dir: Option<&Path>) -> bool {
     else {
         return true;
     };
-    match resp.get("code_chat_mode").and_then(|v| v.as_i64()) {
-        Some(0) => false,
-        _ => true,
-    }
+    !matches!(resp.get("code_chat_mode").and_then(|v| v.as_i64()), Some(0))
 }
 
 fn dispatch_tool_inner(
@@ -688,14 +688,43 @@ fn tool_terminal_run(args: &Value, workspace: &Path, bridge_dir: Option<&Path>) 
         Err(e) => return (format!("Failed to start shell command: {e}"), true),
     };
 
+    const MAX_STREAM_BYTES: usize = 2 * 1024 * 1024;
+    let drain_stream = |mut reader: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let room = MAX_STREAM_BYTES.saturating_sub(buf.len());
+                if room > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            buf
+        })
+    };
+    let stdout_handle = child.stdout.take().map(|s| drain_stream(Box::new(s)));
+    let stderr_handle = child.stderr.take().map(|s| drain_stream(Box::new(s)));
+
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break Some(st),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(40));
             }
             Ok(None) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let pid = child.id();
+                    let _ = Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .creation_flags(0x0800_0000)
+                        .status();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return (
@@ -705,11 +734,24 @@ fn tool_terminal_run(args: &Value, workspace: &Path, bridge_dir: Option<&Path>) 
             }
             Err(e) => return (format!("Failed waiting on command: {e}"), true),
         }
-    }
-
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return (format!("Failed collecting command output: {e}"), true),
+    };
+    let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let output = std::process::Output {
+        status: status.unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::ExitStatusExt;
+                std::process::ExitStatus::from_raw(1)
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                std::process::ExitStatus::from_raw(1)
+            }
+        }),
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
     };
 
     let stdout_s = ws_core::strip_ansi(&String::from_utf8_lossy(&output.stdout));

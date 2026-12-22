@@ -11,6 +11,12 @@ use wiggle_browser::BrowserController;
 
 /// Write a bridge response atomically as `resp_<id>.json` inside `dir`.
 pub fn write_bridge_response(dir: &Path, id: &str, payload: Value) {
+    if id.is_empty()
+        || id.len() > 80
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return;
+    }
     let tmp = dir.join(format!("resp_{id}.tmp"));
     let final_path = dir.join(format!("resp_{id}.json"));
     if let Ok(bytes) = serde_json::to_vec(&payload) {

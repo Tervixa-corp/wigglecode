@@ -61,7 +61,10 @@ function isInlineComposerCommand(rawText) {
 function formatModelDisplayLabel(raw) {
   const input = String(raw || '').trim();
   if (!input) return '';
-  const stripped = input.replace(/^(?:(?:kilo|opencode)\s*[\/·]\s*)+/i, '').trim();
+  const stripped = input
+    .replace(/^(?:(?:wiggle(?:\s+engine)?|kilo|opencode)\s*[\/·]\s*)+/i, '')
+    .replace(/^.*\s*\/\s*/, '')
+    .trim();
   return stripped || input;
 }
 

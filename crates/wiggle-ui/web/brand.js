@@ -15,7 +15,7 @@ export const W_PTS = [
   [194.79, 87.36],
 ];
 
-export function makePoly(pts) {
+function makePoly(pts) {
   const cum = [0];
   for (let i = 1; i < pts.length; i += 1) {
     cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
@@ -33,14 +33,14 @@ export function pointAt(poly, frac) {
   return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * u, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * u];
 }
 
-export function resample(pts, n) {
+function resample(pts, n) {
   const poly = makePoly(pts);
   const out = [];
   for (let i = 0; i <= n; i += 1) out.push(pointAt(poly, i / n));
   return out;
 }
 
-export function arcPts(cx, cy, r, a0, a1, n) {
+function arcPts(cx, cy, r, a0, a1, n) {
   const out = [];
   for (let i = 0; i <= n; i += 1) {
     const a = ((a0 + ((a1 - a0) * i) / n) * Math.PI) / 180;
@@ -49,7 +49,7 @@ export function arcPts(cx, cy, r, a0, a1, n) {
   return out;
 }
 
-export function cubic(p0, c1, c2, p1, n) {
+function cubic(p0, c1, c2, p1, n) {
   const out = [];
   for (let i = 0; i <= n; i += 1) {
     const t = i / n;
@@ -63,11 +63,11 @@ export function cubic(p0, c1, c2, p1, n) {
   return out;
 }
 
-export function line(a, b) {
+function line(a, b) {
   return [a, b];
 }
 
-export function join(...parts) {
+function join(...parts) {
   const out = [];
   for (const part of parts) {
     for (const p of part) {
@@ -137,7 +137,7 @@ const BRACE_SEGS = [
   cubic(tb(0.095, 0.75), tb(0.095, 0.845), tb(0.17, 0.88), tb(0.29, 0.88), 24),
 ];
 
-export const RIM_INSET = 3.2;
+const RIM_INSET = 3.2;
 const os = TILE.size - 2 * RIM_INSET;
 const ot = (u, v) => [TILE.x + RIM_INSET + u * os, TILE.y + RIM_INSET + v * os];
 const orr = (TILE.r - RIM_INSET) / os;
@@ -152,7 +152,7 @@ const OUTLINE_SEGS = [
 ];
 
 const SEG_N = [22, 6, 8, 8, 6, 22];
-export const MORPH_N = SEG_N.reduce((a, b) => a + b, 0);
+const MORPH_N = SEG_N.reduce((a, b) => a + b, 0);
 export const BRACE_L = join(...BRACE_SEGS.map((seg, i) => resample(seg, SEG_N[i])));
 export const OUTLINE_L = join(...OUTLINE_SEGS.map((seg, i) => resample(seg, SEG_N[i])));
 

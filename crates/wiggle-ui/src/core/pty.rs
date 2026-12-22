@@ -39,7 +39,7 @@ mod win_impl {
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
     use windows::Win32::System::Console::{
         ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
     };
@@ -217,11 +217,31 @@ mod win_impl {
             });
 
             let state_wait = state.clone();
-            let proc_raw = pi.hProcess.0 as isize;
+            let mut wait_handle_raw: isize = 0;
+            unsafe {
+                let mut dup = HANDLE::default();
+                let cur_proc = windows::Win32::System::Threading::GetCurrentProcess();
+                if DuplicateHandle(
+                    cur_proc,
+                    pi.hProcess,
+                    cur_proc,
+                    &mut dup,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+                .is_ok()
+                {
+                    wait_handle_raw = dup.0 as isize;
+                }
+            }
             std::thread::spawn(move || {
-                unsafe {
-                    let h = HANDLE(proc_raw as *mut c_void);
-                    WaitForSingleObject(h, INFINITE);
+                if wait_handle_raw != 0 {
+                    unsafe {
+                        let h = HANDLE(wait_handle_raw as *mut c_void);
+                        WaitForSingleObject(h, INFINITE);
+                        let _ = CloseHandle(h);
+                    }
                 }
                 let _ = tx.send(PtyEvent::Exited(None));
                 if let Ok(mut g) = state_wait.lock() {

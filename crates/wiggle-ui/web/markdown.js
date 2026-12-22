@@ -1,4 +1,4 @@
-import { icon, extBadgeHtml, logoMarkSvg } from './icons.js';
+import { icon, extBadgeHtml } from './icons.js';
 
 export function esc(s) {
   return String(s ?? '')
@@ -177,12 +177,14 @@ export function renderMarkdownDocument(rawMarkdown) {
     }
 
     // Fenced code blocks
-    const fence = trimmed.match(/^```([\w.+-]*)/);
+    const fence = trimmed.match(/^(`{3,})([\w.+-]*)/);
     if (fence) {
-      const lang = fence[1] || '';
+      const fenceLen = fence[1].length;
+      const lang = fence[2] || '';
+      const closeRe = new RegExp(`^\\s*\`{${fenceLen},}\\s*$`);
       const codeLines = [];
       i += 1;
-      while (i < lines.length && !/^\s*```/.test(lines[i])) {
+      while (i < lines.length && !closeRe.test(lines[i])) {
         codeLines.push(lines[i]);
         i += 1;
       }
@@ -398,51 +400,6 @@ export function renderDiffRows(diffLines, filePath = '', diffComments = [], acti
       </div>${renderInlineForTarget(target)}`;
     })
     .join('')}</div>`;
-}
-
-function toolGlyphFor(item) {
-  if (item.kind === 2) return icon('sparkles');
-  if (item.kind === 4) return icon('terminal');
-  if (item.kind === 5) {
-    const path = item.filePath || item.subtitle || '';
-    const dot = path.lastIndexOf('.');
-    const ext = dot >= 0 ? path.slice(dot + 1) : '';
-    return ext ? extBadgeHtml(ext, false) : icon('fileDiff');
-  }
-  const title = (item.title || '').toLowerCase();
-  if (String(item.id || '').startsWith('grp_6_') || title.startsWith('explored')) return icon('files');
-  if (title.includes('search') || title.includes('grep') || title.includes('find') || title.includes('glob')) return icon('search');
-  if (title.includes('list') || title.includes('dir')) return icon('folder');
-  if (title.includes('fetch') || title.includes('web')) return icon('globe');
-  if (title.includes('compact')) return icon('sparkles');
-  if (title.includes('edit') || title.includes('write') || title.includes('create')) {
-    const path = item.filePath || item.subtitle || '';
-    const dot = path.lastIndexOf('.');
-    const ext = dot >= 0 ? path.slice(dot + 1) : '';
-    return ext ? extBadgeHtml(ext, false) : icon('fileDiff');
-  }
-  if (item.filePath) {
-    const dot = item.filePath.lastIndexOf('.');
-    const ext = dot >= 0 ? item.filePath.slice(dot + 1) : '';
-    if (ext) return extBadgeHtml(ext, false);
-  }
-  return icon('fileText');
-}
-
-function formatGroupBodyHtml(rawBody) {
-  const chunks = String(rawBody || '').split(/\n{2,}/).filter((c) => c.trim());
-  if (!chunks.length) return esc(rawBody);
-  return chunks
-    .map((chunk) => {
-      const lines = chunk.split('\n');
-      const head = lines[0] || '';
-      const rest = lines.slice(1).join('\n');
-      return `<div style="padding:3px 0">
-        <div style="color:var(--text);font-weight:500">${esc(head)}</div>
-        ${rest ? `<div style="color:var(--muted);margin-top:2px">${esc(rest)}</div>` : ''}
-      </div>`;
-    })
-    .join('');
 }
 
 function expandRustGroupItem(item) {
@@ -675,45 +632,6 @@ function actCategory(a) {
     return 'read';
   }
   return 'other';
-}
-
-function summarizeLiveActLine(nonProseActs, kind1Item, finalReplySegs) {
-  if (kind1Item && /compact/i.test(kind1Item.title || '')) {
-    return 'Compacting context…';
-  }
-  const active = [...nonProseActs].reverse().find((a) => a.running);
-  if (active) {
-    const cat = actCategory(active);
-    if (cat === 'thought') return '';
-    if (cat === 'edit') {
-      const rawPath = String(active.filePath || active.title || '')
-        .replace(/^(Edit|Create|Write|Patch|Update)\s+/i, '')
-        .trim();
-      const base = rawPath.split(/[\\/]/).pop() || rawPath;
-      const short = base.length > 34 ? `${base.slice(0, 34)}…` : base;
-      return short ? `Editing ${short}` : 'Editing file…';
-    }
-    if (cat === 'read') {
-      const title = String(active.title || '');
-      const target = String(active.filePath || active.subtitle || '').trim();
-      const base = target.split(/[\\/]/).pop() || target;
-      const short = base.length > 34 ? `${base.slice(0, 34)}…` : base;
-      if (/search|grep|find/i.test(title)) return short ? `Searching ${short}` : 'Searching files…';
-      if (/fetch|web/i.test(title)) return short ? `Fetching ${short}` : 'Fetching resource…';
-      return short ? `Reading ${short}` : 'Reading files…';
-    }
-    if (cat === 'cmd') {
-      const rawCmd = String(active.title || active.subtitle || '').trim();
-      const short = rawCmd.length > 34 ? `${rawCmd.slice(0, 34)}…` : rawCmd;
-      return short ? `Running ${short}` : 'Running command…';
-    }
-    const raw = String(active.title || '').trim();
-    return raw.length > 34 ? `${raw.slice(0, 34)}…` : raw;
-  }
-  if (finalReplySegs.length > 0) {
-    return 'Writing response…';
-  }
-  return '';
 }
 
 function renderFinishedTitle(kind1Item, nonProseActs) {
@@ -1244,8 +1162,4 @@ export function renderTranscriptBlocks(items, diffState = {}) {
   }
 
   return html;
-}
-
-export function renderTranscript(items, diffState = {}) {
-  return renderTranscriptBlocks(items, diffState).join('');
 }

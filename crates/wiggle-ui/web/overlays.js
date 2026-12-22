@@ -1,5 +1,7 @@
 import { icon } from './icons.js';
-import { esc } from './markdown.js';
+import { esc, isSafeExternalUrl } from './markdown.js';
+
+const ALLOWED_UPDATE_STATUSES = ['idle', 'checking', 'up_to_date', 'unavailable', 'available', 'downloading', 'verifying', 'ready', 'installing', 'error'];
 
 const SETTINGS_CATEGORIES = [
   { id: 0, label: 'General', icon: 'settings', subtitle: 'Workspace folder, tool approval rules, and compaction thresholds.', keys: 'general workspace approval policy threshold auto compact density contrast' },
@@ -453,11 +455,12 @@ function renderSettingsBody(s, sec) {
     const updStatus = String(s.updateStatus || 'idle');
     const updVer = String(s.updateVersion || '');
     const updPct = Math.max(0, Math.min(100, Number(s.updateProgress) || 0));
-    const hasUpdateObj = updStatus === 'available' || updStatus === 'downloading' || updStatus === 'verifying' || updStatus === 'ready' || updStatus === 'installing';
+    const hasUpdateObj = updStatus === 'available' || updStatus === 'downloading' || updStatus === 'verifying' || updStatus === 'ready' || updStatus === 'installing' || (updStatus === 'error' && Boolean(updVer));
+    const updBusy = updStatus === 'checking' || updStatus === 'downloading' || updStatus === 'verifying' || updStatus === 'installing';
     const updSummary = updStatus === 'checking'
       ? 'Checking GitHub latest.json for updates…'
       : updStatus === 'up_to_date'
-        ? `You are on the latest version (v${esc(s.appVersion || '1.2.0')}).`
+        ? `You are on the latest version (v${esc(s.appVersion || '1.3.0')}).`
         : updStatus === 'unavailable'
           ? 'No public latest.json manifest published on GitHub yet.'
           : updStatus === 'downloading'
@@ -477,9 +480,9 @@ function renderSettingsBody(s, sec) {
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
           <div class="settings-section-title">Tervixa Wiggle Desktop</div>
-          <div class="settings-section-description">Native WebView2 + Rust desktop client · Build v${esc(s.appVersion || '1.2.0')}</div>
+          <div class="settings-section-description">Native WebView2 + Rust desktop client · Build v${esc(s.appVersion || '1.3.0')}</div>
         </div>
-        <span class="tab-badge">v${esc(s.appVersion || '1.2.0')}</span>
+        <span class="tab-badge">v${esc(s.appVersion || '1.3.0')}</span>
       </div>
       <div class="settings-card-row settings-card-split">
         <div class="settings-card-copy">
@@ -488,7 +491,7 @@ function renderSettingsBody(s, sec) {
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0">
           ${hasUpdateObj ? `<button type="button" class="btn primary" style="margin:0" data-action="open-update-modal">${updStatus === 'ready' ? 'Install Update' : 'View Download'}</button>` : ''}
-          <button type="button" class="btn" style="margin:0" data-action="check-for-updates"${updStatus === 'checking' || updStatus === 'downloading' ? ' disabled' : ''}>${updStatus === 'checking' ? 'Checking…' : 'Check for updates'}</button>
+          <button type="button" class="btn" style="margin:0" data-action="check-for-updates"${updBusy ? ' disabled' : ''}>${updStatus === 'checking' ? 'Checking…' : 'Check for updates'}</button>
         </div>
       </div>
       <div class="settings-card-row settings-card-split">
@@ -580,8 +583,9 @@ export function renderSettingsOverlay(s, settingsQuery = '') {
 
 export function renderModals(s) {
   if (s.updateModalOpen) {
-    const status = String(s.updateStatus || 'available');
-    const curVer = String(s.appVersion || '1.2.0');
+    const rawStatus = String(s.updateStatus || 'available');
+    const status = ALLOWED_UPDATE_STATUSES.includes(rawStatus) ? rawStatus : 'available';
+    const curVer = String(s.appVersion || '1.3.0');
     const nextVer = String(s.updateVersion || '');
     const pct = Math.max(0, Math.min(100, Number(s.updateProgress) || 0));
     const sizeLbl = String(s.updateSizeLabel || '');
@@ -645,7 +649,7 @@ export function renderModals(s) {
           : status === 'installing'
             ? `<button type="button" class="np-create-btn" disabled aria-disabled="true">Restarting…</button>`
             : status === 'error'
-              ? `<button type="button" class="btn" style="margin:0" data-ext-url="${esc(relUrl)}">${icon('externalLink')} Release Page</button>
+              ? `${isSafeExternalUrl(relUrl) ? `<button type="button" class="btn" style="margin:0" data-ext-url="${esc(relUrl)}">${icon('externalLink')} Release Page</button>` : ''}
                  <button type="button" class="np-create-btn is-ready" data-action="start-update-download">Retry Download</button>`
               : `<button type="button" class="btn" style="margin:0" data-action="dismiss-update-modal">Later</button>
                  <button type="button" class="np-create-btn is-ready" data-action="start-update-download">Download &amp; Install</button>`;
@@ -724,7 +728,7 @@ export function renderModals(s) {
       <div class="modal modal-panel" style="max-width:360px;background:#2f2f33;border-radius:8px;padding:0">
         <div class="modal-body" style="display:flex;flex-direction:column;gap:8px;padding:16px">
           <h3 class="modal-title" style="margin:0">Are you sure</h3>
-          ${isProject ? '<p style="margin:0;font-size:var(--font-size-ui);color:var(--muted)">The folder on disk will not be deleted, only the project from the app.</p>' : ''}
+          ${isProject ? '<p style="margin:0;font-size:var(--font-size-ui);color:var(--muted)">This removes the project from Wiggle and deletes its .wiggle metadata folder. Your source code files stay on disk.</p>' : ''}
         </div>
         <div class="modal-foot" style="display:flex;justify-content:flex-end;gap:8px;padding:12px 16px">
           <button type="button" class="btn" data-action="close-delete-confirm" style="margin:0;color:#ff4d4f;border-color:#ff4d4f">Cancel</button>

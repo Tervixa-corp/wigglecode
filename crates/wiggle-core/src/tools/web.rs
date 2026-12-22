@@ -84,9 +84,19 @@ pub async fn execute(
                     ref_id: args["ref_id"].as_str().unwrap_or_default().to_string(),
                     text: args["text"].as_str().unwrap_or_default().to_string(),
                 },
-                _ => BrowserAction::Scroll {
+                Some("scroll") => BrowserAction::Scroll {
                     delta_y: args["delta_y"].as_i64().unwrap_or(300) as i32,
                 },
+                other => {
+                    return ToolExecutionResult {
+                        ok: false,
+                        output: format!(
+                            "Unsupported browser action: {}",
+                            other.unwrap_or("<missing>")
+                        ),
+                        changed_files: vec![],
+                    };
+                }
             };
             match ctx.browser.actuate(action).await {
                 Ok(res) => ToolExecutionResult {
@@ -101,7 +111,7 @@ pub async fn execute(
                 },
             }
         }
-        "browser_inspect" => match ctx.browser.current_snapshot() {
+        "browser_inspect" => match ctx.browser.last_snapshot() {
             Some(snap) => ToolExecutionResult {
                 ok: true,
                 output: serde_json::to_string_pretty(&snap).unwrap_or_default(),
@@ -116,9 +126,9 @@ pub async fn execute(
         "web_search" => {
             let query = args["query"].as_str().unwrap_or_default();
             ToolExecutionResult {
-                ok: true,
+                ok: false,
                 output: format!(
-                    "Search queued for '{query}'. Configure an MCP search connector (e.g. Brave/Fetch) or pass a direct URL to web_fetch."
+                    "web_search is not configured in this build (query: '{query}'). Configure an MCP search connector (e.g. Brave/Fetch) or pass a direct URL to web_fetch."
                 ),
                 changed_files: vec![],
             }

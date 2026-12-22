@@ -7,4 +7,6 @@ releases/
 # Generated installer payloads
 packaging/stage/
 packaging/*.log
+*.WebView2/
+tools/find_and_install.log
 .scratch/

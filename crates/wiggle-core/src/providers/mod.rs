@@ -115,6 +115,45 @@ pub fn estimate_tokens(text: &str) -> u64 {
     ((text.len() as f64) / 4.0).ceil() as u64
 }
 
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    clean == "localhost"
+        || clean
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(crate) fn validate_provider_base_url(base_url: &str) -> Result<reqwest::Url, ProviderError> {
+    let parsed = reqwest::Url::parse(base_url.trim()).map_err(|e| {
+        ProviderError::NotConfigured(format!("invalid provider base_url '{base_url}': {e}"))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ProviderError::NotConfigured(
+            "provider base_url must not contain embedded credentials".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ProviderError::NotConfigured("provider base_url is missing host".into()))?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_host(host) => Ok(parsed),
+        "http" => Err(ProviderError::NotConfigured(format!(
+            "non-loopback provider base_url '{base_url}' must use HTTPS"
+        ))),
+        other => Err(ProviderError::NotConfigured(format!(
+            "unsupported provider base_url scheme '{other}'"
+        ))),
+    }
+}
+
+pub(crate) fn is_same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str().map(|s| s.to_ascii_lowercase())
+            == b.host_str().map(|s| s.to_ascii_lowercase())
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 pub struct ProviderRouter;
 
 impl ProviderRouter {
@@ -128,13 +167,16 @@ impl ProviderRouter {
             .iter()
             .find(|p| p.id == provider_id)
             .cloned()
-            .unwrap_or_else(|| presets[1].clone()); // default openai-compat
+            .ok_or_else(|| {
+                ProviderError::NotConfigured(format!("unknown provider '{provider_id}'"))
+            })?;
 
         let base_url = config
             .base_url
             .clone()
             .filter(|u| !u.trim().is_empty())
             .unwrap_or_else(|| preset.base_url.clone());
+        validate_provider_base_url(&base_url)?;
 
         let api_key = config.resolve_api_key(provider_id).unwrap_or_default();
         if api_key.is_empty() && !preset.local {

@@ -176,7 +176,10 @@ enum BgTaskEvent {
         manual: bool,
         result: Result<wiggle_core::updater::UpdateCheckResult, String>,
     },
-    UpdateProgress(wiggle_core::updater::UpdateProgress),
+    UpdateProgress {
+        gen: u64,
+        progress: wiggle_core::updater::UpdateProgress,
+    },
 }
 
 #[derive(Default)]
@@ -184,8 +187,10 @@ struct UpdateState {
     checking: bool,
     downloading: bool,
     dismissed: bool,
+    download_gen: u64,
     available: Option<wiggle_core::updater::AvailableUpdate>,
     downloaded_path: Option<PathBuf>,
+    verified_sha256: Option<String>,
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     auto_install_at: Option<Instant>,
     last_countdown: i32,
@@ -1573,20 +1578,22 @@ fn spawn_update_check(tx: Sender<BgTaskEvent>, manual: bool) {
 
 fn spawn_update_download(
     tx: Sender<BgTaskEvent>,
+    gen: u64,
     update: wiggle_core::updater::AvailableUpdate,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let tx_prog = tx.clone();
         let cancel_check = cancel.clone();
-        let res = wiggle_core::updater::download_update_blocking(&update, cancel, move |prog| {
-            let _ = tx_prog.send(BgTaskEvent::UpdateProgress(prog));
+        let res = wiggle_core::updater::download_update_blocking(&update, cancel, move |progress| {
+            let _ = tx_prog.send(BgTaskEvent::UpdateProgress { gen, progress });
         });
         if let Err(err) = res {
             if !cancel_check.load(Ordering::Acquire) {
-                let _ = tx.send(BgTaskEvent::UpdateProgress(
-                    wiggle_core::updater::UpdateProgress::Error(err),
-                ));
+                let _ = tx.send(BgTaskEvent::UpdateProgress {
+                    gen,
+                    progress: wiggle_core::updater::UpdateProgress::Error(err),
+                });
             }
         }
     });
@@ -1601,10 +1608,13 @@ fn begin_update_download(state: &mut App, ui: &AppWindow, open_modal: bool) {
         }
         return;
     }
+    state.update.download_gen = state.update.download_gen.wrapping_add(1);
+    let gen = state.update.download_gen;
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     state.update.cancel_flag = Some(cancel.clone());
     state.update.downloading = true;
     state.update.downloaded_path = None;
+    state.update.verified_sha256 = None;
     state.update.auto_install_at = None;
     state.update.last_countdown = 0;
     state.update.dismissed = !open_modal;
@@ -1626,7 +1636,7 @@ fn begin_update_download(state: &mut App, ui: &AppWindow, open_modal: bool) {
     if open_modal {
         ui.set_update_modal_open(true);
     }
-    spawn_update_download(state.bg_tx.clone(), upd, cancel);
+    spawn_update_download(state.bg_tx.clone(), gen, upd, cancel);
 }
 
 fn trigger_update_install(state: &mut App, ui: &AppWindow, quit_flag: &Rc<Cell<bool>>) {
@@ -1679,12 +1689,17 @@ fn strip_known_provider_prefix(raw: &str) -> &str {
 
 fn format_acp_model_item(m: &ConfigOptionItem, selected: bool) -> crate::OptionItem {
     let stripped_name = strip_known_provider_prefix(&m.name);
-    let label = scrub_engine_brand_for_ui(stripped_name);
+    let model_only = stripped_name
+        .split_once('/')
+        .filter(|(prov, rest)| !prov.trim().is_empty() && !prov.contains(' ') && !rest.trim().is_empty())
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(stripped_name);
+    let label = scrub_engine_brand_for_ui(model_only);
     let val_lower = m.value.to_ascii_lowercase();
     let desc = if !m.description.trim().is_empty()
         && !m.description.to_ascii_lowercase().contains("opencode")
     {
-        m.description.clone()
+        scrub_engine_brand_for_ui(&m.description)
     } else if let Some(rest) = val_lower
         .strip_prefix("opencode/")
         .map(|_| &m.value["opencode/".len()..])
@@ -1696,7 +1711,7 @@ fn format_acp_model_item(m: &ConfigOptionItem, selected: bool) -> crate::OptionI
     {
         format!("Kilo AI · {rest}")
     } else {
-        m.value.clone()
+        scrub_engine_brand_for_ui(&m.value)
     };
     crate::OptionItem {
         value: m.value.clone().into(),
@@ -1824,16 +1839,30 @@ fn filtered_models(app: &App) -> Vec<crate::OptionItem> {
     let mut items: Vec<&ConfigOptionItem> = acp_models
         .iter()
         .filter(|m| {
-            if app.free_only {
-                let low = m.value.to_lowercase();
-                let nm = m.name.to_lowercase();
-                if !low.contains("free") && !nm.contains("free") {
-                    return false;
-                }
+            let low = m.value.trim().to_lowercase();
+            let nm = m.name.trim().to_lowercase();
+            if low.contains("freebuff")
+                || nm.contains("freebuff")
+                || low.starts_with("kilo/")
+                || low.starts_with("kilo-")
+                || low.starts_with("kilo:")
+                || low.contains("/kilo-")
+                || low.contains("/kilo/")
+                || nm.starts_with("kilo ")
+                || nm.starts_with("kilo/")
+                || low.contains("kilocode")
+                || nm.contains("kilocode")
+                || low.contains("kilo code")
+                || nm.contains("kilo code")
+            {
+                return false;
+            }
+            if app.free_only && !low.contains("free") && !nm.contains("free") {
+                return false;
             }
             q.is_empty()
-                || m.name.to_lowercase().contains(&q)
-                || m.value.to_lowercase().contains(&q)
+                || nm.contains(&q)
+                || low.contains(&q)
         })
         .collect();
     if q.is_empty() {
@@ -3849,6 +3878,7 @@ fn dispatch_compaction_on_rt(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compact_fast_chat_on_rt(
     rt: &mut SessionRuntime,
     work_seq: &mut u64,
@@ -4592,7 +4622,7 @@ fn handle_ui_bridge_request(
         return;
     }
 
-    // Hard Rust-side Chat mode gate: refuse any mutating/terminal/browser-actuation bridge action.
+    // Hard Rust-side Chat mode gate: refuse any mutating/terminal/browser-inspect/actuation bridge action.
     if app.borrow().code_chat_mode == 1
         && matches!(
             action,
@@ -4600,6 +4630,7 @@ fn handle_ui_bridge_request(
                 | "terminal_read"
                 | "terminal_echo"
                 | "browser_open"
+                | "browser_inspect"
                 | "browser_actuate"
                 | "ui_open"
                 | "memory_save"
@@ -5174,10 +5205,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_cancel_update_download(move || {
             let Some(ui) = weak.upgrade() else { return };
             let mut state = app_c.borrow_mut();
+            state.update.download_gen = state.update.download_gen.wrapping_add(1);
             if let Some(flag) = state.update.cancel_flag.take() {
                 flag.store(true, Ordering::Release);
             }
             state.update.downloading = false;
+            state.update.downloaded_path = None;
+            state.update.verified_sha256 = None;
             state.update.auto_install_at = None;
             state.update.last_countdown = 0;
             ui.set_update_countdown(0);
@@ -5273,6 +5307,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_custom_protocol("wiggle".into(), move |_webview_id, req| {
             assets::handle_protocol_request(req)
         })
+        .with_navigation_handler(move |url| {
+            let u = url.trim().to_ascii_lowercase();
+            if cfg!(target_os = "windows") {
+                u.starts_with("http://wiggle.localhost/") || u == "http://wiggle.localhost"
+            } else {
+                u.starts_with("wiggle://localhost/") || u == "wiggle://localhost"
+            }
+        })
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.into_body()));
         })
@@ -5333,7 +5376,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let u = url.trim();
             if u.is_empty() {
                 let _ = bw.load_url("about:blank");
-            } else {
+            } else if ui_bridge::validate_http_url(u).is_ok() {
                 let _ = bw.load_url(u);
             }
         });
@@ -5642,7 +5685,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .available
                                         .as_ref()
                                         .is_some_and(|cur| cur.latest_version == ver);
-                                    let already_ready = already_same && state.update.downloaded_path.is_some();
+                                    let already_ready = already_same
+                                        && state
+                                            .update
+                                            .downloaded_path
+                                            .as_ref()
+                                            .is_some_and(|p| p.is_file());
                                     state.update.available = Some(upd.clone());
                                     ui.set_update_version(ver.clone().into());
                                     ui.set_update_notes(upd.notes.clone().into());
@@ -5705,8 +5753,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                        BgTaskEvent::UpdateProgress(prog) => {
+                        BgTaskEvent::UpdateProgress { gen, progress: prog } => {
                             let mut state = app.borrow_mut();
+                            if gen != state.update.download_gen {
+                                // Ignore stale progress/ready events from a cancelled or superseded download.
+                                continue;
+                            }
                             match prog {
                                 wiggle_core::updater::UpdateProgress::Started { total_bytes } => {
                                     let lbl = if total_bytes > 0 {
@@ -5744,12 +5796,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 wiggle_core::updater::UpdateProgress::Ready {
                                     file_path,
-                                    sha256: _,
+                                    sha256,
                                     total_bytes,
                                 } => {
                                     state.update.downloading = false;
                                     state.update.cancel_flag = None;
                                     state.update.downloaded_path = Some(file_path);
+                                    state.update.verified_sha256 = Some(sha256);
                                     let total_fmt = wiggle_core::updater::format_bytes(total_bytes);
                                     ui.set_update_progress(100);
                                     ui.set_update_size_label(
@@ -6227,7 +6280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         rt.todos = items;
                                     }
                                     if is_active {
-                                        refresh_todos = false;
+                                        refresh_todos = true;
                                     }
                                 }
                                 EngineEvent::SessionInfoUpdate { title, retry } => {
@@ -6423,16 +6476,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     has_always,
                                     options,
                                 } => {
-                                    let is_question = kind == "question"
-                                        || options.iter().any(|o| {
-                                            !matches!(
-                                                o.kind.as_str(),
-                                                "allow_once"
-                                                    | "allow_always"
-                                                    | "reject_once"
-                                                    | "reject_always"
-                                            )
-                                        });
+                                    let is_question = kind == "question";
                                     let is_chat_session = state
                                         .store
                                         .sessions
@@ -6440,7 +6484,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .find(|s| s.id == current_key)
                                         .and_then(|s| s.resolved_workspace_mode())
                                         .unwrap_or(is_active && state.code_chat_mode == 1);
-                                    if is_chat_session && !is_question && is_chat_permission_blocked(&kind, &title) {
+                                    let perm_context = format!("{title}\n{detail}");
+                                    if is_chat_session && !is_question && is_chat_permission_blocked(&kind, &perm_context) {
                                         state.work_seq += 1;
                                         let id = format!("chat_blocked_{}", state.work_seq);
                                         if let Some(rt) = state.runtime_mut(&current_key) {

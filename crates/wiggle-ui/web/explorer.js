@@ -479,22 +479,80 @@ function renderCsvTableHtml(csvText) {
 
 function injectSandboxCsp(html, { allowScripts = false } = {}) {
   const policy = allowScripts
-    ? "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none';"
-    : "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none';";
+    ? "default-src 'none'; base-uri 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none';"
+    : "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none';";
   const metaTag = `<meta http-equiv="Content-Security-Policy" content="${policy}">`;
   const raw = String(html || '');
-  if (/<head[^>]*>/i.test(raw)) {
-    return raw.replace(/<head[^>]*>/i, (m) => `${m}${metaTag}`);
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    let head = doc.head;
+    if (!head) {
+      head = doc.createElement('head');
+      doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+    }
+    const meta = doc.createElement('meta');
+    meta.setAttribute('http-equiv', 'Content-Security-Policy');
+    meta.setAttribute('content', policy);
+    head.insertBefore(meta, head.firstChild);
+    return `<!doctype html>${doc.documentElement.outerHTML}`;
   }
-  if (/<html[^>]*>/i.test(raw)) {
-    return raw.replace(/<html[^>]*>/i, (m) => `${m}<head>${metaTag}</head>`);
+  // Fallback when DOMParser is unavailable: strip leading BOM/whitespace/comments and
+  // prepend the CSP meta tag right after any leading doctype outside comments/rawtext.
+  const stripped = raw.replace(/^\uFEFF?(?:\s|<!--[\s\S]*?-->)*/, '');
+  const doctypeMatch = stripped.match(/^<!doctype\b[^>]*>/i);
+  if (doctypeMatch) {
+    return `${doctypeMatch[0]}${metaTag}${stripped.slice(doctypeMatch[0].length)}`;
   }
-  return `<!doctype html><html><head><meta charset="utf-8">${metaTag}</head><body>${raw}</body></html>`;
+  return `<!doctype html>${metaTag}${stripped}`;
+}
+
+function hashSvgKey(str) {
+  let h = 0x811c9dc5;
+  const s = String(str ?? '');
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
 }
 
 function sanitizeSvgToken(raw, fallback = 'm') {
-  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
-  return cleaned || fallback;
+  const full = String(raw || '');
+  const cleaned = full.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || fallback;
+  return `${cleaned}-${hashSvgKey(full || fallback)}`;
+}
+
+function wrapSvgTextLines(rawText, maxChars = 28) {
+  const out = [];
+  for (const line of splitMermaidLabel(rawText)) {
+    if (line.length <= maxChars) {
+      out.push(line);
+      continue;
+    }
+    const words = line.split(/\s+/);
+    let cur = '';
+    for (const w of words) {
+      if (w.length > maxChars) {
+        if (cur) {
+          out.push(cur);
+          cur = '';
+        }
+        for (let k = 0; k < w.length; k += maxChars) {
+          out.push(w.slice(k, k + maxChars));
+        }
+        continue;
+      }
+      const next = cur ? `${cur} ${w}` : w;
+      if (next.length > maxChars && cur) {
+        out.push(cur);
+        cur = w;
+      } else {
+        cur = next;
+      }
+    }
+    if (cur) out.push(cur);
+  }
+  return out.length ? out : [''];
 }
 
 function splitMermaidLabel(raw) {
@@ -919,7 +977,24 @@ function renderSequenceDiagramSvg(lines, uid) {
   });
 
   const bodyStartY = topY + boxH + 34;
-  const bodyHeight = Math.max(60, events.length * rowGap + 18);
+  const noteLineHeight = 14;
+  const eventLayouts = events.map((ev) => {
+    if (ev.kind === 'note') {
+      const noteLines = wrapSvgTextLines(ev.text, 28);
+      const maxLen = Math.max(...noteLines.map((ln) => ln.length), 1);
+      const nw = Math.max(96, Math.min(220, maxLen * 6.5 + 22));
+      const nh = Math.max(28, noteLines.length * noteLineHeight + 14);
+      return { noteLines, nw, nh, rowH: Math.max(rowGap, nh + 18) };
+    }
+    return { rowH: rowGap };
+  });
+  let yCursor = bodyStartY + 8;
+  const eventYs = eventLayouts.map((lay) => {
+    const cy = yCursor + (lay.nh ? (lay.nh - 28) / 2 : 0);
+    yCursor += lay.rowH;
+    return cy;
+  });
+  const bodyHeight = Math.max(60, yCursor - bodyStartY + 10);
   const footY = bodyStartY + bodyHeight;
   const totalW = Math.ceil(padX * 2 + order.length * colW + Math.max(0, order.length - 1) * colGap);
   const totalH = Math.ceil(footY + boxH + 26);
@@ -936,15 +1011,14 @@ function renderSequenceDiagramSvg(lines, uid) {
   }).join('');
 
   const eventsSvg = events.map((ev, idx) => {
-    const y = bodyStartY + idx * rowGap + 8;
+    const y = eventYs[idx];
     if (ev.kind === 'note') {
+      const { noteLines, nw, nh } = eventLayouts[idx];
       const x1 = posX.get(ev.from);
       const x2 = posX.get(ev.to);
       const cx = (x1 + x2) / 2 + (ev.side === 'right' ? 54 : ev.side === 'left' ? -54 : 0);
-      const nw = Math.max(96, Math.min(220, ev.text.length * 6.8 + 20));
-      const nh = 28;
       return `<rect x="${(cx - nw / 2).toFixed(1)}" y="${(y - nh / 2).toFixed(1)}" width="${nw.toFixed(1)}" height="${nh}" rx="6" fill="var(--brand-soft)" stroke="var(--iris)" stroke-width="1.1"/>
-        ${renderSvgTextLines([ev.text], cx, y, { fontSize: 11, lineHeight: 14, fill: 'var(--text)', weight: 500 })}`;
+        ${renderSvgTextLines(noteLines, cx, y, { fontSize: 11, lineHeight: noteLineHeight, fill: 'var(--text)', weight: 500 })}`;
     }
     const sx = posX.get(ev.from);
     const ex = posX.get(ev.to);
@@ -1002,7 +1076,7 @@ function renderMermaidOffline(source, uniqueKey = 'm0') {
   };
 }
 
-export function renderArtifactsTab(s, browserState = {}) {
+function renderArtifactsTab(s, browserState = {}) {
   let rustList = [];
   try {
     rustList = JSON.parse(s.chatArtifactsJson || '[]');

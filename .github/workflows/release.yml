@@ -8,11 +8,11 @@ on:
       version:
         description: 'Release version without the leading v (for example 1.3.0)'
         required: true
-        default: '1.3.0'
+        default: '1.4.0'
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   meta:
@@ -23,14 +23,19 @@ jobs:
     steps:
       - id: release
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_NAME}" == v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="${{ inputs.version }}"
-            VERSION="${VERSION#v}"
+            VERSION="${INPUT_VERSION#v}"
           fi
-          VERSION="${VERSION:-1.2.0}"
+          VERSION="${VERSION:-1.4.0}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid SemVer version: '$VERSION'" >&2
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "Releasing v$VERSION"
@@ -40,6 +45,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install NSIS
         run: choco install nsis --no-progress -y
@@ -62,6 +69,7 @@ jobs:
           Copy-Item LICENSE packaging/stage/LICENSE -Force
           Copy-Item bundled-skills packaging/stage/bundled-skills -Recurse -Force
 
+          # Note: opencode is downloaded from upstream 'latest' without a pinned SHA-256; do not invent fake hashes.
           $ocZip = "$env:TEMP\opencode-windows-x64.zip"
           $ocExtract = "$env:TEMP\opencode-extract"
           Invoke-WebRequest -Uri "https://github.com/anomalyco/opencode/releases/latest/download/opencode-windows-x64.zip" -OutFile $ocZip
@@ -71,7 +79,8 @@ jobs:
           Copy-Item $ocExe.FullName "packaging/stage/engine/opencode.exe" -Force
 
           New-Item -ItemType Directory -Path releases -Force | Out-Null
-          makensis "/DAPP_VERSION=$ver" packaging/wiggle.nsi
+          $fileVer = ($ver -split '-', 2)[0]
+          makensis "/DAPP_VERSION=$ver" "/DAPP_FILE_VERSION=$fileVer" packaging/wiggle.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Compress-Archive -Path "packaging/stage/*" -DestinationPath "releases/Wiggle-$ver-Windows-x64-Portable.zip" -Force
@@ -101,6 +110,8 @@ jobs:
       APP_VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -121,6 +132,7 @@ jobs:
           cp LICENSE "$APP_DIR/Contents/Resources/LICENSE"
           cp packaging/icon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 
+          # Note: opencode is downloaded from upstream 'latest' without a pinned SHA-256; do not invent fake hashes.
           curl -fsSL "https://github.com/anomalyco/opencode/releases/latest/download/${{ matrix.oc_asset }}" -o /tmp/opencode.zip
           rm -rf /tmp/opencode-mac
           mkdir -p /tmp/opencode-mac
@@ -155,6 +167,7 @@ jobs:
           </plist>
           EOF
 
+          # Ad-hoc signing until Apple Developer ID certificates are configured.
           codesign --force --sign - "$APP_DIR/Contents/MacOS/engine/opencode"
           codesign --force --deep --sign - "$APP_DIR"
           codesign --verify --deep --strict "$APP_DIR"
@@ -179,6 +192,8 @@ jobs:
       APP_VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install WebKitGTK & GTK3 build dependencies
         run: |
@@ -209,6 +224,7 @@ jobs:
           cp -R bundled-skills "$STAGE/bundled-skills"
           cp LICENSE "$STAGE/LICENSE"
 
+          # Note: opencode is downloaded from upstream 'latest' without a pinned SHA-256; do not invent fake hashes.
           curl -fsSL "https://github.com/anomalyco/opencode/releases/latest/download/opencode-linux-x64.tar.gz" -o /tmp/opencode.tar.gz
           rm -rf /tmp/opencode-linux
           mkdir -p /tmp/opencode-linux
@@ -266,6 +282,7 @@ jobs:
           cp LICENSE "$APPDIR/usr/bin/LICENSE"
           cp packaging/icon.png dist/wiggle.png
 
+          # Note: linuxdeploy downloads come from upstream 'continuous'/'master' without pinned SHA-256 hashes; do not invent fake hashes.
           curl -fsSL -o "$TOOLS/linuxdeploy-x86_64.AppImage" "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
           curl -fsSL -o "$TOOLS/linuxdeploy-plugin-appimage.AppImage" "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage"
           curl -fsSL -o "$TOOLS/linuxdeploy-plugin-gtk.sh" "https://raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh"
@@ -297,9 +314,13 @@ jobs:
   publish-release:
     needs: [meta, build-windows, build-macos, build-linux]
     if: ${{ !cancelled() && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success' }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -324,6 +345,7 @@ jobs:
             test -s "artifacts/$f" || { echo "Missing release asset: $f"; exit 1; }
           done
       - name: Generate latest.json manifest
+        id: manifest
         shell: bash
         env:
           APP_VERSION: ${{ needs.meta.outputs.version }}
@@ -331,7 +353,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import datetime, hashlib, json, os, pathlib
+          import datetime, hashlib, json, os, pathlib, re
 
           ver = os.environ["APP_VERSION"]
           tag = os.environ["APP_TAG"]
@@ -351,10 +373,50 @@ jobs:
                   "size": p.stat().st_size,
               }
 
+          def truncate_on_lines(text, limit=4000):
+              text = text.strip()
+              if len(text) <= limit:
+                  return text
+              kept = []
+              total = 0
+              for line in text.splitlines():
+                  add = len(line) + (1 if kept else 0)
+                  if total + add > limit:
+                      break
+                  kept.append(line)
+                  total += add
+              if kept:
+                  return "\n".join(kept).rstrip()
+              return text[:limit]
+
+          def extract_version_section(content, version):
+              pattern = re.compile(
+                  rf"^##\s+(?:\[v?{re.escape(version)}\]|v?{re.escape(version)})(?=\s|$)",
+                  re.MULTILINE,
+              )
+              match = pattern.search(content)
+              if not match:
+                  return ""
+              start = match.start()
+              next_heading = re.search(r"^##\s+", content[match.end():], re.MULTILINE)
+              end = match.end() + next_heading.start() if next_heading else len(content)
+              section = content[start:end].strip()
+              return re.sub(r"\n+---\s*$", "", section).strip()
+
           changelog = pathlib.Path("CHANGELOG.md")
           notes = ""
+          body_path = ""
           if changelog.is_file():
-              notes = changelog.read_text(encoding="utf-8", errors="replace").strip()[:4000]
+              raw = changelog.read_text(encoding="utf-8", errors="replace")
+              section = extract_version_section(raw, ver)
+              source = section if section else raw
+              notes = truncate_on_lines(source, 4000)
+              if notes:
+                  pathlib.Path("release_body.md").write_text(notes + "\n", encoding="utf-8")
+                  body_path = "release_body.md"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_f:
+              out_f.write(f"body_path={body_path}\n")
 
           manifest = {
               "version": ver,
@@ -383,7 +445,7 @@ jobs:
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: wigglecode ${{ needs.meta.outputs.tag }}
-          body_path: CHANGELOG.md
+          body_path: ${{ steps.manifest.outputs.body_path }}
           files: artifacts/*
           make_latest: true
           generate_release_notes: true

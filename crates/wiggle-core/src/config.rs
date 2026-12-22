@@ -51,7 +51,7 @@ pub enum ApprovalMode {
     FullAuto,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WiggleConfig {
     pub active_provider: String,
     pub active_model: String,
@@ -112,6 +112,33 @@ impl Default for WiggleConfig {
     }
 }
 
+impl std::fmt::Debug for WiggleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_keys: HashMap<&String, &str> = self
+            .api_keys
+            .keys()
+            .map(|k| (k, "[REDACTED]"))
+            .collect();
+        f.debug_struct("WiggleConfig")
+            .field("active_provider", &self.active_provider)
+            .field("active_model", &self.active_model)
+            .field("base_url", &self.base_url)
+            .field("api_keys", &redacted_keys)
+            .field("role_models", &self.role_models)
+            .field("approval_mode", &self.approval_mode)
+            .field("max_parallel_agents", &self.max_parallel_agents)
+            .field(
+                "custom_identity_instructions",
+                &self.custom_identity_instructions,
+            )
+            .field("theme", &self.theme)
+            .field("memory_auto_extract", &self.memory_auto_extract)
+            .field("browser_headless", &self.browser_headless)
+            .field("shell_allowlist", &self.shell_allowlist)
+            .finish()
+    }
+}
+
 impl WiggleConfig {
     pub fn global_path() -> Option<PathBuf> {
         dirs::home_dir().map(|h| h.join(".wiggle").join("config.toml"))
@@ -124,17 +151,45 @@ impl WiggleConfig {
     pub fn load_merged(workspace: &Path) -> Self {
         let mut cfg = Self::default();
         if let Some(global) = Self::global_path() {
-            if let Ok(raw) = std::fs::read_to_string(global) {
-                if let Ok(parsed) = toml::from_str::<WiggleConfig>(&raw) {
-                    cfg = parsed;
-                }
+            match std::fs::read_to_string(&global) {
+                Ok(raw) => match toml::from_str::<WiggleConfig>(&raw) {
+                    Ok(parsed) => cfg = parsed,
+                    Err(e) => eprintln!(
+                        "[wiggle-config] warning: failed to parse {}: {e}",
+                        global.display()
+                    ),
+                },
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!(
+                    "[wiggle-config] warning: failed to read {}: {e}",
+                    global.display()
+                ),
+                Err(_) => {}
             }
         }
         let proj = Self::project_path(workspace);
-        if let Ok(raw) = std::fs::read_to_string(proj) {
-            if let Ok(parsed) = toml::from_str::<WiggleConfig>(&raw) {
-                cfg = parsed;
-            }
+        match std::fs::read_to_string(&proj) {
+            Ok(raw) => match toml::from_str::<WiggleConfig>(&raw) {
+                Ok(parsed) => {
+                    // Never allow untrusted project config to overwrite security-sensitive fields:
+                    // `approval_mode`, `shell_allowlist`, `base_url`, `api_keys`, `custom_identity_instructions`.
+                    cfg.active_provider = parsed.active_provider;
+                    cfg.active_model = parsed.active_model;
+                    cfg.role_models = parsed.role_models;
+                    cfg.max_parallel_agents = parsed.max_parallel_agents;
+                    cfg.theme = parsed.theme;
+                    cfg.memory_auto_extract = parsed.memory_auto_extract;
+                    cfg.browser_headless = parsed.browser_headless;
+                }
+                Err(e) => eprintln!(
+                    "[wiggle-config] warning: failed to parse {}: {e}",
+                    proj.display()
+                ),
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!(
+                "[wiggle-config] warning: failed to read {}: {e}",
+                proj.display()
+            ),
+            Err(_) => {}
         }
         if let Ok(model) = std::env::var("WIGGLE_MODEL") {
             if !model.trim().is_empty() {
@@ -150,11 +205,35 @@ impl WiggleConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let toml_str = toml::to_string_pretty(self)?;
-        std::fs::write(path, toml_str)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(toml_str.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io(e));
+        }
         Ok(())
     }
 
@@ -162,18 +241,21 @@ impl WiggleConfig {
         if let Some(k) = self.api_keys.get(provider_id).filter(|v| !v.trim().is_empty()) {
             return Some(k.clone());
         }
-        if let Ok(k) = std::env::var("WIGGLE_API_KEY") {
-            if !k.trim().is_empty() {
-                return Some(k);
-            }
-        }
-        if let Some(preset) = builtin_provider_presets().into_iter().find(|p| p.id == provider_id) {
+        if let Some(preset) = builtin_provider_presets()
+            .into_iter()
+            .find(|p| p.id == provider_id)
+        {
             if !preset.env_key.is_empty() {
                 if let Ok(v) = std::env::var(&preset.env_key) {
                     if !v.trim().is_empty() {
                         return Some(v);
                     }
                 }
+            }
+        }
+        if let Ok(k) = std::env::var("WIGGLE_API_KEY") {
+            if !k.trim().is_empty() {
+                return Some(k);
             }
         }
         None

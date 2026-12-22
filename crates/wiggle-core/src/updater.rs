@@ -5,6 +5,7 @@
 //! hands off verified installers for self-update and relaunch.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,6 +39,11 @@ const ALLOWED_HTTPS_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
     "github-releases.githubusercontent.com",
 ];
+
+const REPO_HOSTS: &[&str] = &["github.com", "raw.githubusercontent.com"];
+const REPO_PATH_PREFIX: &str = "/Tervixa-corp/wigglecode/";
+const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ASSET_FILENAME_LEN: usize = 200;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[".exe", ".zip", ".dmg", ".appimage", ".deb", ".tar.gz"];
 
@@ -133,7 +139,12 @@ impl SemVer {
             .unwrap_or(trimmed);
         let without_build = without_v.split('+').next().unwrap_or(without_v);
         let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) => (c.trim(), Some(p.trim().to_string()).filter(|s| !s.is_empty())),
+            Some((c, p)) => {
+                if p.is_empty() || !is_valid_prerelease(p) {
+                    return None;
+                }
+                (c.trim(), Some(p.to_string()))
+            }
             None => (without_build.trim(), None),
         };
         if core.is_empty() {
@@ -171,6 +182,16 @@ impl SemVer {
             },
         }
     }
+}
+
+fn is_valid_prerelease(pre: &str) -> bool {
+    // SemVer 2.0.0 prerelease grammar: [0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*
+    pre.split('.').all(|ident| {
+        !ident.is_empty()
+            && ident
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
@@ -250,6 +271,81 @@ pub fn validate_github_https_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+/// Validate initial manifest and asset URLs: must be HTTPS on `github.com` or
+/// `raw.githubusercontent.com` strictly under `/Tervixa-corp/wigglecode/`.
+pub fn validate_repo_asset_url(raw: &str) -> Result<Url, String> {
+    let parsed = validate_github_https_url(raw)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "update URL is missing a hostname".to_string())?
+        .to_ascii_lowercase();
+    if !REPO_HOSTS.contains(&host.as_str()) {
+        return Err(format!(
+            "initial update URL host '{host}' must be github.com or raw.githubusercontent.com"
+        ));
+    }
+    let path = parsed.path();
+    let lower_path = path.to_ascii_lowercase();
+    if !path.starts_with(REPO_PATH_PREFIX)
+        || path.contains("..")
+        || path.contains('\\')
+        || lower_path.contains("%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c")
+    {
+        return Err(format!(
+            "update URL path must reside under '{REPO_PATH_PREFIX}'"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn validate_redirect_url(raw: &str) -> Result<Url, String> {
+    let parsed = validate_github_https_url(raw)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "update URL is missing a hostname".to_string())?
+        .to_ascii_lowercase();
+    if REPO_HOSTS.contains(&host.as_str()) {
+        return validate_repo_asset_url(raw);
+    }
+    Ok(parsed)
+}
+
+fn is_windows_reserved_name(filename: &str) -> bool {
+    let stem = filename
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Extract and validate a safe single-segment filename from a download URL.
 pub fn sanitize_asset_filename(raw_url: &str, version: &str) -> Result<String, String> {
     let parsed = Url::parse(raw_url.trim()).map_err(|e| format!("invalid asset URL: {e}"))?;
@@ -262,26 +358,34 @@ pub fn sanitize_asset_filename(raw_url: &str, version: &str) -> Result<String, S
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    if cleaned.is_empty() || cleaned.starts_with('.') || cleaned.contains("..") {
+    if cleaned.is_empty()
+        || cleaned.starts_with('.')
+        || cleaned.contains("..")
+        || is_windows_reserved_name(&cleaned)
+    {
         return Err("invalid update asset filename".to_string());
     }
     let lower = cleaned.to_ascii_lowercase();
     if !ALLOWED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
         return Err(format!("unsupported update asset format: {cleaned}"));
     }
-    let ver_clean: String = normalize_version(version)
+    let norm_ver = normalize_version(version);
+    let ver_clean: String = norm_ver
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    if !ver_clean.is_empty() && !cleaned.contains(&ver_clean) {
-        return Ok(format!("{ver_clean}-{cleaned}"));
+    if !ver_clean.is_empty() && (ver_clean.starts_with('.') || ver_clean.contains("..")) {
+        return Err("invalid version string for update asset filename".to_string());
     }
-    Ok(cleaned)
-}
-
-/// Ordered candidate manifest keys for the running OS and architecture.
-pub fn current_platform_keys() -> &'static [&'static str] {
-    platform_keys_for(std::env::consts::OS, std::env::consts::ARCH)
+    let result = if !ver_clean.is_empty() && !cleaned.contains(&ver_clean) {
+        format!("{ver_clean}-{cleaned}")
+    } else {
+        cleaned
+    };
+    if result.len() > MAX_ASSET_FILENAME_LEN || is_windows_reserved_name(&result) {
+        return Err("update asset filename exceeds safety constraints".to_string());
+    }
+    Ok(result)
 }
 
 /// Pure helper mapping `(os, arch)` to preferred `latest.json` platform keys.
@@ -366,19 +470,30 @@ pub fn evaluate_manifest(
     let asset = select_platform_asset(&manifest, os, arch)
         .ok_or_else(|| format!("no release asset published for {os}-{arch}"))?
         .clone();
-    validate_github_https_url(&asset.url)?;
+    validate_repo_asset_url(&asset.url)?;
     let asset_name = sanitize_asset_filename(&asset.url, &latest_version)?;
+    let sha256 = normalize_sha256(asset.sha256.as_deref())
+        .ok_or_else(|| "missing or invalid 64-hex SHA-256 checksum in latest.json".to_string())?;
+    let size = match asset.size {
+        Some(0) => return Err("invalid update asset size (0 bytes)".to_string()),
+        Some(s) if s > MAX_UPDATE_BYTES => {
+            return Err(format!(
+                "update asset size ({s} bytes) exceeds 1 GB safety limit"
+            ));
+        }
+        other => other,
+    };
     let normalized_asset = PlatformAsset {
         url: asset.url.trim().to_string(),
-        sha256: normalize_sha256(asset.sha256.as_deref()),
-        size: asset.size.filter(|s| *s > 0 && *s <= MAX_UPDATE_BYTES),
+        sha256: Some(sha256),
+        size,
     };
     let tag = if manifest.tag.trim().is_empty() {
         format!("v{latest_version}")
     } else {
         manifest.tag.trim().to_string()
     };
-    let release_url = if validate_github_https_url(&manifest.release_url).is_ok() {
+    let release_url = if validate_repo_asset_url(&manifest.release_url).is_ok() {
         manifest.release_url.trim().to_string()
     } else {
         DEFAULT_RELEASES_PAGE_URL.to_string()
@@ -423,9 +538,40 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Dedicated temporary directory storing downloaded updates.
+/// Per-user private directory storing downloaded updates.
 pub fn update_cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(base) = dirs::data_local_dir().or_else(dirs::cache_dir) {
+            return base.join("TervixaWiggle").join("updates");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(base) = dirs::data_local_dir().or_else(dirs::cache_dir) {
+            return base.join("wiggle").join("updates");
+        }
+    }
     std::env::temp_dir().join("wiggle-updates")
+}
+
+fn ensure_private_cache_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err("update cache path must be a real directory".to_string());
+        }
+    } else {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create update cache dir: {e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(dir, perms)
+            .map_err(|e| format!("failed securing update cache dir permissions: {e}"))?;
+    }
+    Ok(())
 }
 
 fn build_client(current_version: &str, timeout: Duration) -> Result<Client, String> {
@@ -433,12 +579,13 @@ fn build_client(current_version: &str, timeout: Duration) -> Result<Client, Stri
         if attempt.previous().len() >= 5 {
             return attempt.error("too many redirects while contacting update server");
         }
-        match validate_github_https_url(attempt.url().as_str()) {
+        match validate_redirect_url(attempt.url().as_str()) {
             Ok(_) => attempt.follow(),
             Err(err) => attempt.error(err),
         }
     });
     Client::builder()
+        .https_only(true)
         .user_agent(format!("wigglecode/{}", normalize_version(current_version)))
         .connect_timeout(Duration::from_secs(8))
         .timeout(timeout)
@@ -448,6 +595,7 @@ fn build_client(current_version: &str, timeout: Duration) -> Result<Client, Stri
 }
 
 fn candidate_manifest_urls() -> Vec<String> {
+    #[cfg(any(debug_assertions, test))]
     if let Ok(custom) = std::env::var("WIGGLE_UPDATE_MANIFEST_URL") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -494,7 +642,7 @@ async fn check_for_update_async(current_version: String) -> Result<UpdateCheckRe
     let mut saw_not_found = false;
 
     for url in urls {
-        if let Err(err) = validate_github_https_url(&url) {
+        if let Err(err) = validate_repo_asset_url(&url) {
             last_err = Some(err);
             continue;
         }
@@ -519,13 +667,23 @@ async fn check_for_update_async(current_version: String) -> Result<UpdateCheckRe
             last_err = Some(format!("update check returned HTTP {}", resp.status().as_u16()));
             continue;
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("failed reading latest.json: {e}"))?;
-        if body.len() > 2 * 1024 * 1024 {
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_MANIFEST_BYTES as u64)
+        {
             return Err("latest.json exceeded maximum size limit".to_string());
         }
+        let mut buf: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| format!("failed reading latest.json: {e}"))?;
+            if buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+                return Err("latest.json exceeded maximum size limit".to_string());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8(buf)
+            .map_err(|e| format!("latest.json is not valid UTF-8: {e}"))?;
         return evaluate_manifest(
             &body,
             &current_version,
@@ -558,14 +716,26 @@ async fn download_update_async(
     cancel: Arc<AtomicBool>,
     on_progress: Arc<dyn Fn(UpdateProgress) + Send + Sync>,
 ) -> Result<PathBuf, String> {
-    validate_github_https_url(&update.asset.url)?;
+    validate_repo_asset_url(&update.asset.url)?;
+    let expected_sha = normalize_sha256(update.asset.sha256.as_deref()).ok_or_else(|| {
+        "refusing to download update without a valid 64-hex SHA-256 checksum".to_string()
+    })?;
+    if let Some(expected_size) = update.asset.size {
+        if expected_size == 0 || expected_size > MAX_UPDATE_BYTES {
+            return Err("invalid update asset size in manifest".to_string());
+        }
+    }
     let safe_name = sanitize_asset_filename(&update.asset.url, &update.latest_version)?;
     let dir = update_cache_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create update cache dir: {e}"))?;
+    ensure_private_cache_dir(&dir)?;
     let final_path = dir.join(&safe_name);
     let part_path = dir.join(format!("{safe_name}.part"));
-    let _ = std::fs::remove_file(&part_path);
+    if let Ok(meta) = std::fs::symlink_metadata(&part_path) {
+        if meta.file_type().is_dir() {
+            return Err("temporary update path is a directory".to_string());
+        }
+        let _ = std::fs::remove_file(&part_path);
+    }
 
     let client = build_client(&update.current_version, Duration::from_secs(900))?;
     let resp = client
@@ -580,16 +750,29 @@ async fn download_update_async(
         ));
     }
 
-    let total_bytes = resp
-        .content_length()
-        .or(update.asset.size)
-        .unwrap_or(0);
+    let content_length = resp.content_length();
+    if let (Some(cl), Some(expected_size)) = (content_length, update.asset.size) {
+        if cl != expected_size {
+            return Err(format!(
+                "update Content-Length mismatch (server {cl} bytes, manifest {expected_size} bytes)"
+            ));
+        }
+    }
+    let total_bytes = content_length.or(update.asset.size).unwrap_or(0);
     if total_bytes > MAX_UPDATE_BYTES {
         return Err("update asset exceeds 1 GB safety limit".to_string());
     }
     on_progress(UpdateProgress::Started { total_bytes });
 
-    let mut file = std::fs::File::create(&part_path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&part_path)
         .map_err(|e| format!("failed to create temporary update file: {e}"))?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
@@ -618,7 +801,6 @@ async fn download_update_async(
             let _ = std::fs::remove_file(&part_path);
             return Err("update asset exceeded 1 GB safety limit".to_string());
         }
-        use std::io::Write;
         if let Err(e) = file.write_all(&chunk) {
             drop(file);
             let _ = std::fs::remove_file(&part_path);
@@ -642,13 +824,24 @@ async fn download_update_async(
         }
     }
 
-    use std::io::Write;
-    file.flush()
-        .map_err(|e| format!("failed flushing update file: {e}"))?;
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("failed flushing update file: {e}"));
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("failed syncing update file: {e}"));
+    }
     drop(file);
 
     on_progress(UpdateProgress::Verifying);
 
+    if downloaded == 0 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("downloaded update file is empty".to_string());
+    }
     if let Some(expected_size) = update.asset.size {
         if downloaded != expected_size {
             let _ = std::fs::remove_file(&part_path);
@@ -659,18 +852,21 @@ async fn download_update_async(
     }
 
     let digest_hex = format!("{:x}", hasher.finalize());
-    if let Some(expected_sha) = normalize_sha256(update.asset.sha256.as_deref()) {
-        if !constant_time_eq(digest_hex.as_bytes(), expected_sha.as_bytes()) {
-            let _ = std::fs::remove_file(&part_path);
-            return Err("SHA-256 checksum mismatch — download discarded for safety".to_string());
-        }
+    if !constant_time_eq(digest_hex.as_bytes(), expected_sha.as_bytes()) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("SHA-256 checksum mismatch — download discarded for safety".to_string());
     }
 
-    if final_path.exists() {
-        let _ = std::fs::remove_file(&final_path);
+    if std::fs::symlink_metadata(&final_path).is_ok() {
+        if let Err(e) = std::fs::remove_file(&final_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("failed replacing previous update file: {e}"));
+        }
     }
-    std::fs::rename(&part_path, &final_path)
-        .map_err(|e| format!("failed finalizing update file: {e}"))?;
+    if let Err(e) = std::fs::rename(&part_path, &final_path) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("failed finalizing update file: {e}"));
+    }
 
     on_progress(UpdateProgress::Ready {
         file_path: final_path.clone(),
@@ -691,12 +887,27 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Ensure the file we are about to execute resides directly inside `update_cache_dir()`.
+/// Ensure the file we are about to execute is a real non-symlink file directly inside `update_cache_dir()`.
 fn verify_path_in_cache_dir(path: &Path) -> Result<PathBuf, String> {
-    if !path.is_file() {
-        return Err("downloaded update file is missing".to_string());
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| "downloaded update file is missing".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("refusing to launch symlinked update file".to_string());
     }
-    let cache = std::fs::canonicalize(update_cache_dir())
+    if !meta.file_type().is_file() {
+        return Err("downloaded update path is not a regular file".to_string());
+    }
+    let size = meta.len();
+    if size == 0 || size > MAX_UPDATE_BYTES {
+        return Err("downloaded update file size is outside allowed bounds".to_string());
+    }
+    let cache_dir = update_cache_dir();
+    let cache_meta = std::fs::symlink_metadata(&cache_dir)
+        .map_err(|e| format!("failed inspecting update cache dir: {e}"))?;
+    if cache_meta.file_type().is_symlink() || !cache_meta.file_type().is_dir() {
+        return Err("refusing to launch from symlinked or invalid update cache dir".to_string());
+    }
+    let cache = std::fs::canonicalize(&cache_dir)
         .map_err(|e| format!("failed resolving update cache dir: {e}"))?;
     let target = std::fs::canonicalize(path)
         .map_err(|e| format!("failed resolving update file path: {e}"))?;
@@ -710,13 +921,40 @@ fn verify_path_in_cache_dir(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Launch the downloaded installer and detach so the running app can exit cleanly.
-///
-/// Returns `Ok(true)` when the caller should exit the running app so the installer
-/// can replace files cleanly (Windows silent NSIS self-update + auto-relaunch),
-/// or `Ok(false)` when the OS opened an archive/installer package externally.
-pub fn launch_installer_and_detach(path: &Path) -> Result<bool, String> {
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("failed opening update file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading update file for verification: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hex = format!("{:x}", hasher.finalize());
+    if !constant_time_eq(actual_hex.as_bytes(), expected_hex.as_bytes()) {
+        return Err("SHA-256 verification failed before launch — aborting".to_string());
+    }
+    Ok(())
+}
+
+/// Launch a downloaded installer after verifying it resides directly inside `update_cache_dir()`,
+/// is a regular non-symlink file within size bounds, and (when provided) matches `expected_sha256`.
+pub fn launch_installer_verified(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<bool, String> {
     let verified = verify_path_in_cache_dir(path)?;
+    if let Some(raw_sha) = expected_sha256 {
+        let expected = normalize_sha256(Some(raw_sha))
+            .ok_or_else(|| "invalid expected SHA-256 checksum provided for launch".to_string())?;
+        verify_file_sha256(&verified, &expected)?;
+    }
     let lower = verified
         .file_name()
         .and_then(|n| n.to_str())
@@ -727,7 +965,10 @@ pub fn launch_installer_and_detach(path: &Path) -> Result<bool, String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let system_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
 
         if lower.ends_with(".exe") {
             let current_exe = std::env::current_exe()
@@ -737,28 +978,43 @@ pub fn launch_installer_and_detach(path: &Path) -> Result<bool, String> {
                 .filter(|p| p.exists())
                 .unwrap_or(current_exe);
 
+            let ps_exe = system_root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
             let script = concat!(
                 "Start-Sleep -Milliseconds 900; ",
                 "$p = Start-Process -FilePath $env:WIGGLE_INSTALLER_PATH -ArgumentList '/S' -Wait -PassThru; ",
-                "if ($env:WIGGLE_APP_EXE -and (Test-Path -LiteralPath $env:WIGGLE_APP_EXE)) { ",
+                "if ($p -and $p.ExitCode -eq 0 -and $env:WIGGLE_APP_EXE -and (Test-Path -LiteralPath $env:WIGGLE_APP_EXE)) { ",
                 "Start-Process -FilePath $env:WIGGLE_APP_EXE ",
                 "}"
             );
-            std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+            std::process::Command::new(ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    script,
+                ])
                 .env("WIGGLE_INSTALLER_PATH", &verified)
                 .env("WIGGLE_APP_EXE", &target_relaunch)
-                .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("failed launching silent installer: {e}"))?;
             return Ok(true);
         }
 
         if lower.ends_with(".zip") {
-            let mut arg = std::ffi::OsString::from("/select,");
-            arg.push(&verified);
-            std::process::Command::new("explorer.exe")
-                .arg(arg)
+            let verified_str = verified.to_string_lossy();
+            if verified_str.contains('"') {
+                return Err("update path contains invalid quote character".to_string());
+            }
+            let explorer_exe = system_root.join("explorer.exe");
+            std::process::Command::new(explorer_exe)
+                .raw_arg(format!("/select,\"{verified_str}\""))
                 .spawn()
                 .map_err(|e| format!("failed opening update folder: {e}"))?;
             return Ok(false);
@@ -785,8 +1041,9 @@ pub fn launch_installer_and_detach(path: &Path) -> Result<bool, String> {
             let mut perms = std::fs::metadata(&verified)
                 .map_err(|e| format!("stat failed: {e}"))?
                 .permissions();
-            perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(&verified, perms);
+            perms.set_mode(0o700);
+            std::fs::set_permissions(&verified, perms)
+                .map_err(|e| format!("failed setting AppImage permissions: {e}"))?;
             std::process::Command::new(&verified)
                 .spawn()
                 .map_err(|e| format!("failed launching AppImage: {e}"))?;
@@ -807,6 +1064,13 @@ pub fn launch_installer_and_detach(path: &Path) -> Result<bool, String> {
         let _ = lower;
         Err("automatic install is not supported on this platform".to_string())
     }
+}
+
+/// Launch the downloaded installer and detach so the running app can exit cleanly.
+///
+/// Kept for API compatibility; prefer `launch_installer_verified` with the verified SHA-256 digest.
+pub fn launch_installer_and_detach(path: &Path) -> Result<bool, String> {
+    launch_installer_verified(path, None)
 }
 
 #[cfg(test)]
@@ -835,6 +1099,11 @@ mod tests {
         assert!(validate_github_https_url("https://evil.example.com/Wiggle-2.0.0-Setup.exe").is_err());
         assert!(validate_github_https_url("https://user:pass@github.com/a/b.exe").is_err());
         assert!(validate_github_https_url("https://github.com:8443/a/b.exe").is_err());
+
+        assert!(validate_repo_asset_url(DEFAULT_MANIFEST_URL).is_ok());
+        assert!(validate_repo_asset_url(FALLBACK_MANIFEST_URL).is_ok());
+        assert!(validate_repo_asset_url("https://github.com/other/repo/releases/download/v1.0.0/x.exe").is_err());
+        assert!(validate_repo_asset_url("https://objects.githubusercontent.com/abc/Wiggle.exe").is_err());
     }
 
     #[test]
@@ -855,6 +1124,11 @@ mod tests {
         );
         assert!(sanitize_asset_filename("https://github.com/x/y/evil.ps1", "1.3.0").is_err());
         assert!(sanitize_asset_filename("https://github.com/x/y/..hidden.exe", "1.3.0").is_err());
+        assert!(sanitize_asset_filename("https://github.com/x/y/CON.exe", "1.3.0").is_err());
+        assert!(sanitize_asset_filename("https://github.com/x/y/nul.zip", "1.3.0").is_err());
+        assert!(sanitize_asset_filename("https://github.com/x/y/Wiggle.exe", "..1.3.0").is_err());
+        let long_name = format!("https://github.com/x/y/{}.exe", "a".repeat(210));
+        assert!(sanitize_asset_filename(&long_name, "1.3.0").is_err());
     }
 
     #[test]
@@ -872,10 +1146,12 @@ mod tests {
                     "size": 12345
                 },
                 "darwin-aarch64": {
-                    "url": "https://github.com/Tervixa-corp/wigglecode/releases/download/v1.3.0/Wiggle-1.3.0-macOS-arm64.dmg"
+                    "url": "https://github.com/Tervixa-corp/wigglecode/releases/download/v1.3.0/Wiggle-1.3.0-macOS-arm64.dmg",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                 },
                 "linux-x86_64": {
-                    "url": "https://github.com/Tervixa-corp/wigglecode/releases/download/v1.3.0/Wiggle-1.3.0-Linux-x64.AppImage"
+                    "url": "https://github.com/Tervixa-corp/wigglecode/releases/download/v1.3.0/Wiggle-1.3.0-Linux-x64.AppImage",
+                    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
                 }
             }
         }"#;
@@ -906,6 +1182,36 @@ mod tests {
             evaluate_manifest(manifest, "1.2.0", "linux", "x86_64").unwrap(),
             UpdateCheckResult::UpdateAvailable(_)
         ));
+
+        let missing_sha = r#"{
+            "version": "1.3.0",
+            "platforms": {
+                "windows-x86_64": {
+                    "url": "https://github.com/Tervixa-corp/wigglecode/releases/download/v1.3.0/Wiggle-1.3.0-Setup.exe"
+                }
+            }
+        }"#;
+        assert!(evaluate_manifest(missing_sha, "1.2.0", "windows", "x86_64").is_err());
+
+        let zero_size = r#"{
+            "version": "1.3.0",
+            "platforms": {
+                "windows-x86_64": {
+                    "url": "https://github.com/Tervixa-corp/wigglecode/releases/download/v1.3.0/Wiggle-1.3.0-Setup.exe",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "size": 0
+                }
+            }
+        }"#;
+        assert!(evaluate_manifest(zero_size, "1.2.0", "windows", "x86_64").is_err());
+    }
+
+    #[test]
+    fn semver_rejects_invalid_prerelease() {
+        assert!(SemVer::parse("1.2.0-").is_none());
+        assert!(SemVer::parse("1.2.0-beta..1").is_none());
+        assert!(SemVer::parse("1.2.0-beta_1").is_none());
+        assert!(SemVer::parse("1.2.0-alpha.1-rc").is_some());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::config::ApprovalMode;
+use globset::Glob;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
@@ -81,27 +82,51 @@ impl PermissionGate {
             }
         }
 
-        if normalized.exists() {
-            let canon = std::fs::canonicalize(&normalized)?;
-            if !canon.starts_with(&self.workspace_root) {
-                return Err(PermissionError::PathEscape(raw.to_string()));
+        // Walk components via `symlink_metadata` so dangling symlinks cannot slip through.
+        let mut cursor = normalized.clone();
+        loop {
+            match std::fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let canon = std::fs::canonicalize(&cursor)
+                        .map_err(|_| PermissionError::PathEscape(raw.to_string()))?;
+                    if !canon.starts_with(&self.workspace_root) {
+                        return Err(PermissionError::PathEscape(raw.to_string()));
+                    }
+                    let suffix = normalized
+                        .strip_prefix(&cursor)
+                        .map_err(|_| PermissionError::PathEscape(raw.to_string()))?;
+                    if suffix.as_os_str().is_empty() {
+                        return Ok(canon);
+                    }
+                    let candidate_after_link = canon.join(suffix);
+                    if let Ok(final_meta) = std::fs::symlink_metadata(&candidate_after_link) {
+                        if final_meta.file_type().is_symlink() {
+                            let final_canon = std::fs::canonicalize(&candidate_after_link)
+                                .map_err(|_| PermissionError::PathEscape(raw.to_string()))?;
+                            if !final_canon.starts_with(&self.workspace_root) {
+                                return Err(PermissionError::PathEscape(raw.to_string()));
+                            }
+                            return Ok(final_canon);
+                        }
+                    }
+                    return Ok(candidate_after_link);
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    if !cursor.pop() {
+                        return Err(PermissionError::PathEscape(raw.to_string()));
+                    }
+                }
             }
-            return Ok(canon);
         }
 
-        // For new files, canonicalize the deepest existing ancestor to prevent symlink escapes.
-        let mut ancestor = normalized.clone();
-        while !ancestor.exists() {
-            if !ancestor.pop() {
-                return Err(PermissionError::PathEscape(raw.to_string()));
-            }
-        }
-        let canon_ancestor = std::fs::canonicalize(&ancestor)?;
+        // Canonicalize the deepest existing ancestor (and verify no intermediate symlink escapes).
+        let canon_ancestor = std::fs::canonicalize(&cursor)?;
         if !canon_ancestor.starts_with(&self.workspace_root) {
             return Err(PermissionError::PathEscape(raw.to_string()));
         }
         let suffix = normalized
-            .strip_prefix(&ancestor)
+            .strip_prefix(&cursor)
             .map_err(|_| PermissionError::PathEscape(raw.to_string()))?;
         Ok(canon_ancestor.join(suffix))
     }
@@ -117,16 +142,17 @@ impl PermissionGate {
 
         if tool == "bash" || tool == "shell" {
             let trimmed = resource.trim();
-            if trimmed.contains("rm -rf /") || trimmed.contains(":(){") {
+            if is_denied_shell_command(trimmed) {
                 return PermissionEffect::Deny;
             }
             if matches!(self.mode, ApprovalMode::FullAuto) {
                 return PermissionEffect::Allow;
             }
-            if self
-                .shell_allowlist
-                .iter()
-                .any(|prefix| trimmed == prefix || trimmed.starts_with(&format!("{prefix} ")))
+            if !has_shell_metacharacters(trimmed)
+                && self
+                    .shell_allowlist
+                    .iter()
+                    .any(|prefix| trimmed == prefix || trimmed.starts_with(&format!("{prefix} ")))
             {
                 return PermissionEffect::Allow;
             }
@@ -135,7 +161,7 @@ impl PermissionGate {
 
         let is_read_only = matches!(
             tool,
-            "read_file" | "glob" | "grep" | "list_dir" | "web_search" | "web_fetch" | "browser_inspect"
+            "read_file" | "glob" | "grep" | "list_dir" | "web_search" | "browser_inspect"
         );
         if is_read_only {
             return PermissionEffect::Allow;
@@ -155,14 +181,79 @@ impl PermissionGate {
     }
 }
 
+fn has_shell_metacharacters(cmd: &str) -> bool {
+    cmd.contains([';', '|', '`', '\n', '\r', '<', '>', '&', '\0']) || cmd.contains("$(")
+}
+
+fn is_denied_shell_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let collapsed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.contains(":(){")
+        || collapsed.contains("mkfs.")
+        || collapsed.contains("format c:")
+        || collapsed.contains("diskpart")
+    {
+        return true;
+    }
+    if (collapsed.contains("remove-item") || collapsed.contains("ri "))
+        && collapsed.contains("-recurse")
+        && collapsed.contains("-force")
+        && (collapsed.contains(" c:\\")
+            || collapsed.contains(" c:/")
+            || collapsed.contains("\"c:\\")
+            || collapsed.contains("'c:\\")
+            || collapsed.ends_with(" /"))
+    {
+        return true;
+    }
+    if collapsed.contains("rd /s /q c:\\")
+        || collapsed.contains("rmdir /s /q c:\\")
+        || collapsed.contains("del /f /s /q c:\\")
+    {
+        return true;
+    }
+    // Tokenize segments split on shell separators so `echo ok && rm -fr /` is caught too.
+    for seg in collapsed.split([';', '|', '&', '\n', '\r']) {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        if let Some(pos) = toks.iter().position(|t| *t == "rm" || *t == "/bin/rm") {
+            let args = &toks[pos + 1..];
+            let mut has_r = false;
+            let mut has_f = false;
+            let mut root_target = false;
+            for tok in args {
+                if *tok == "--recursive" {
+                    has_r = true;
+                } else if *tok == "--force" {
+                    has_f = true;
+                } else if tok.starts_with('-') && !tok.starts_with("--") {
+                    if tok.contains('r') {
+                        has_r = true;
+                    }
+                    if tok.contains('f') {
+                        has_f = true;
+                    }
+                } else if matches!(
+                    tok.trim_matches(['"', '\'']),
+                    "/" | "/*" | "~" | "~/" | "$home" | "${home}" | "c:\\" | "c:/"
+                ) {
+                    root_target = true;
+                }
+            }
+            if has_r && has_f && root_target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     if pattern == "*" {
         return true;
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return text.starts_with(prefix);
-    }
-    pattern == text
+    Glob::new(pattern)
+        .map(|g| g.compile_matcher().is_match(text))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -186,5 +277,10 @@ mod tests {
         assert_eq!(gate.evaluate("edit_file", "src/lib.rs"), PermissionEffect::Allow);
         assert_eq!(gate.evaluate("bash", "cargo test --workspace"), PermissionEffect::Allow);
         assert_eq!(gate.evaluate("bash", "curl https://evil.example"), PermissionEffect::Ask);
+        assert_eq!(gate.evaluate("bash", "cargo test && curl https://evil.example"), PermissionEffect::Ask);
+        assert_eq!(gate.evaluate("bash", "cargo test; rm -fr /"), PermissionEffect::Deny);
+        assert_eq!(gate.evaluate("bash", "rm -rf /*"), PermissionEffect::Deny);
+        assert_eq!(gate.evaluate("bash", "Remove-Item -Recurse -Force C:\\"), PermissionEffect::Deny);
+        assert_eq!(gate.evaluate("web_fetch", "https://example.com"), PermissionEffect::Ask);
     }
 }

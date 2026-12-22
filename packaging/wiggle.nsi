@@ -16,7 +16,10 @@ SetCompressorDictSize 64
 
 !define APP_NAME        "wigglecode"
 !ifndef APP_VERSION
-  !define APP_VERSION   "1.3.0"
+  !define APP_VERSION   "1.4.0"
+!endif
+!ifndef APP_FILE_VERSION
+  !define APP_FILE_VERSION "${APP_VERSION}"
 !endif
 !define APP_PUBLISHER   "Tervixa Corporation"
 !define APP_EXE         "Wiggle.exe"
@@ -30,7 +33,7 @@ InstallDirRegKey HKCU "${UNINST_DATA}" "InstallDir"
 RequestExecutionLevel user
 BrandingText "${APP_NAME} - developed by ${APP_PUBLISHER}"
 
-VIProductVersion "${APP_VERSION}.0"
+VIProductVersion "${APP_FILE_VERSION}.0"
 VIAddVersionKey "ProductName"     "${APP_NAME}"
 VIAddVersionKey "CompanyName"     "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} installer"
@@ -59,22 +62,76 @@ VIAddVersionKey "LegalCopyright"  "MIT License. Developed by Tervixa Corporation
 
 !insertmacro MUI_LANGUAGE "English"
 
-; Stop any running native or legacy instances so files can be replaced.
+; Stop any running instances launched from $INSTDIR so files can be replaced
+; without killing unrelated system-wide processes (e.g. another opencode.exe).
 !macro KILL_RUNNING
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "${APP_EXE}" /T /F'
-  Pop $0
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "wiggle-ui.exe" /T /F'
-  Pop $0
-  ClearErrors
+  ${If} "$INSTDIR" != ""
+    System::Call 'kernel32::SetEnvironmentVariable(t "WIGGLE_INSTDIR", t "$INSTDIR")'
+    nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { if ($$env:WIGGLE_INSTDIR) { $$d = [System.IO.Path]::GetFullPath($$env:WIGGLE_INSTDIR).TrimEnd([char]92) + [char]92; Get-Process -Name 'Wiggle','wiggle-ui','opencode' -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue } } catch {}"`
+    Pop $0
+    ClearErrors
+  ${EndIf}
 !macroend
 
-Function .onInit
-  !insertmacro KILL_RUNNING
+Function .onVerifyInstDir
+  Push $0
+  Push $1
+  Push $2
+
+  StrCpy $0 "$INSTDIR"
+  ${Do}
+    StrCpy $1 $0 1 -1
+    ${If} $1 != "\"
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $0 $0 -1
+  ${Loop}
+
+  StrLen $2 $0
+  ${If} $2 <= 3
+  ${OrIf} $0 == "$WINDIR"
+  ${OrIf} $0 == "$SYSDIR"
+  ${OrIf} $0 == "$PROGRAMFILES"
+  ${OrIf} $0 == "$PROGRAMFILES64"
+  ${OrIf} $0 == "$PROFILE"
+  ${OrIf} $0 == "$LOCALAPPDATA"
+  ${OrIf} $0 == "$APPDATA"
+    Pop $2
+    Pop $1
+    Pop $0
+    Abort
+  ${EndIf}
+
+  StrCpy $1 $0 "" -7
+  ${If} $1 == "\Wiggle"
+    Goto InstDirOk
+  ${EndIf}
+  StrCpy $1 $0 "" -11
+  ${If} $1 == "\wigglecode"
+    Goto InstDirOk
+  ${EndIf}
+  StrCpy $1 $0 "" -15
+  ${If} $1 == "\Tervixa Wiggle"
+    Goto InstDirOk
+  ${EndIf}
+
+  Pop $2
+  Pop $1
+  Pop $0
+  Abort
+
+InstDirOk:
+  Pop $2
+  Pop $1
+  Pop $0
 FunctionEnd
 
 Section "Tervixa Wiggle" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
+
+  ; Terminate only running processes inside $INSTDIR right before replacing files.
+  !insertmacro KILL_RUNNING
 
   ; Remove legacy WebView/Node/debug files if upgrading over an older folder.
   RMDir /r "$INSTDIR\app"
@@ -84,7 +141,7 @@ Section "Tervixa Wiggle" SecMain
   Delete "$INSTDIR\Tervixa Wiggle.exe.old-launcher"
   ClearErrors
 
-  File /r "stage\*.*"
+  File /r /x "*.WebView2" /x "*.log" "stage\*.*"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -112,9 +169,6 @@ SectionEnd
 
 Section "Uninstall"
   !insertmacro KILL_RUNNING
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "opencode.exe" /T /F'
-  Pop $0
-  ClearErrors
 
   Delete "$DESKTOP\Wiggle.lnk"
   Delete "$DESKTOP\wigglecode.lnk"
@@ -124,19 +178,18 @@ Section "Uninstall"
   RMDir /r "$SMPROGRAMS\Tervixa Wiggle"
 
   RMDir /r "$INSTDIR"
-  Delete "$INSTDIR\Uninstall.exe"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "${UNINST_DATA}"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\wigglecode"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Tervixa Wiggle"
-  DeleteRegKey HKCU "Software\Tervixa\Wiggle"
 
   ; Delete all user app data (settings, chat history, sessions, memory, engine data, caches)
   RMDir /r "$PROFILE\.wiggle"
   RMDir /r "$LOCALAPPDATA\Wiggle"
   RMDir /r "$LOCALAPPDATA\wigglecode"
   RMDir /r "$LOCALAPPDATA\Tervixa Wiggle"
+  RMDir /r "$LOCALAPPDATA\TervixaWiggle"
   RMDir /r "$APPDATA\Wiggle"
   RMDir /r "$APPDATA\wigglecode"
   RMDir /r "$APPDATA\Tervixa Wiggle"

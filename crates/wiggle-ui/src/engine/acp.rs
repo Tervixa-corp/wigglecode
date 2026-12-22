@@ -547,7 +547,10 @@ fn permission_outcome(params: &serde_json::Value, choice: PermissionChoice) -> s
         let matches = option
             .get("kind")
             .and_then(|k| k.as_str())
-            .map(|kind| kind.contains(prefix))
+            .map(|kind| {
+                let k = kind.to_ascii_lowercase();
+                k == prefix || k.starts_with(&format!("{prefix}_"))
+            })
             .unwrap_or(false);
         if matches {
             if let Some(id) = option.get("optionId").and_then(|v| v.as_str()) {
@@ -631,7 +634,7 @@ fn read_text_file(
     let lines: Vec<&str> = content.lines().collect();
     let from = (line - 1).min(lines.len());
     let to = match limit {
-        Some(limit) => (from + limit).min(lines.len()),
+        Some(limit) => from.saturating_add(limit).min(lines.len()),
         None => lines.len(),
     };
     let mut slice = lines[from..to].join("\n");
@@ -1435,13 +1438,17 @@ fn format_cost_value(val: &serde_json::Value) -> Option<String> {
 fn prompt_attachment_block(path: &Path) -> serde_json::Value {
     const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
     if let Some(mime) = image_mime_for_path(path) {
-        if let Ok(bytes) = std::fs::read(path) {
-            if bytes.len() <= MAX_IMAGE_BYTES {
-                return serde_json::json!({
-                    "type": "image",
-                    "mimeType": mime,
-                    "data": encode_base64(&bytes)
-                });
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() as usize <= MAX_IMAGE_BYTES {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if bytes.len() <= MAX_IMAGE_BYTES {
+                        return serde_json::json!({
+                            "type": "image",
+                            "mimeType": mime,
+                            "data": encode_base64(&bytes)
+                        });
+                    }
+                }
             }
         }
     }
@@ -1453,16 +1460,20 @@ fn prompt_attachment_block(path: &Path) -> serde_json::Value {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    if let Ok(content) = std::fs::read_to_string(path) {
-        if content.len() <= 65_536 {
-            return serde_json::json!({
-                "type": "resource",
-                "resource": {
-                    "uri": uri,
-                    "mimeType": "text/plain",
-                    "text": content,
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() <= 65_536 {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                if content.len() <= 65_536 {
+                    return serde_json::json!({
+                        "type": "resource",
+                        "resource": {
+                            "uri": uri,
+                            "mimeType": "text/plain",
+                            "text": content,
+                        }
+                    });
                 }
-            });
+            }
         }
     }
     serde_json::json!({
@@ -1650,28 +1661,35 @@ impl Engine {
             );
         }
         let lower = answer.trim().to_ascii_lowercase();
-        let matched = entry
-            .params
-            .get("options")
-            .and_then(|o| o.as_array())
-            .and_then(|arr| {
-                arr.iter().find_map(|opt| {
-                    let id = opt.get("optionId").and_then(|v| v.as_str())?;
-                    let lbl = opt.get("name").or_else(|| opt.get("label")).and_then(|v| v.as_str()).unwrap_or("");
-                    if id.eq_ignore_ascii_case(&lower) || lbl.to_ascii_lowercase().contains(&lower) {
-                        Some(id.to_string())
-                    } else {
-                        None
-                    }
+        let matched = if lower.is_empty() {
+            None
+        } else {
+            entry
+                .params
+                .get("options")
+                .and_then(|o| o.as_array())
+                .and_then(|arr| {
+                    arr.iter().find_map(|opt| {
+                        let id = opt.get("optionId").and_then(|v| v.as_str())?;
+                        let lbl = opt.get("name").or_else(|| opt.get("label")).and_then(|v| v.as_str()).unwrap_or("");
+                        if id.eq_ignore_ascii_case(&lower) || lbl.to_ascii_lowercase().contains(&lower) {
+                            Some(id.to_string())
+                        } else {
+                            None
+                        }
+                    })
                 })
-            });
+        };
         if let Some(opt_id) = matched {
             self.reply(
                 &entry.rpc_id,
                 Ok(serde_json::json!({ "outcome": "selected", "optionId": opt_id })),
             )
-        } else {
+        } else if matches!(lower.as_str(), "allow" | "yes" | "y" | "ok" | "approve") {
             self.reply(&entry.rpc_id, Ok(permission_outcome(&entry.params, PermissionChoice::AllowOnce)))
+        } else {
+            // Fail closed on empty or unrecognized free-text permission replies.
+            self.reply(&entry.rpc_id, Ok(permission_outcome(&entry.params, PermissionChoice::Reject)))
         }
     }
 

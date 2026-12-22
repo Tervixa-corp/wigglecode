@@ -2,7 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -12,6 +13,12 @@ pub enum UndoError {
     Io(#[from] std::io::Error),
     #[error("serde error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("invalid snapshot path: {0}")]
+    InvalidPath(String),
+    #[error("invalid snapshot hash: {0}")]
+    InvalidHash(String),
+    #[error("corrupt snapshot blob: {0}")]
+    CorruptBlob(String),
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("nothing to redo")]
@@ -58,6 +65,99 @@ impl SnapshotEngine {
         Ok(())
     }
 
+    fn validate_hash(hash: &str) -> Result<(), UndoError> {
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(())
+        } else {
+            Err(UndoError::InvalidHash(hash.to_string()))
+        }
+    }
+
+    fn resolve_safe_rel_path(&self, rel: &str) -> Result<PathBuf, UndoError> {
+        if rel.is_empty() || rel.contains('\0') {
+            return Err(UndoError::InvalidPath(rel.to_string()));
+        }
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute() {
+            return Err(UndoError::InvalidPath(rel.to_string()));
+        }
+        let mut clean_rel = PathBuf::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(seg) => clean_rel.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
+                    return Err(UndoError::InvalidPath(rel.to_string()));
+                }
+            }
+        }
+        if clean_rel.as_os_str().is_empty() {
+            return Err(UndoError::InvalidPath(rel.to_string()));
+        }
+
+        let canon_root = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let joined = canon_root.join(&clean_rel);
+
+        let mut cursor = joined.clone();
+        loop {
+            match std::fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let canon = std::fs::canonicalize(&cursor)
+                        .map_err(|_| UndoError::InvalidPath(rel.to_string()))?;
+                    if !canon.starts_with(&canon_root) {
+                        return Err(UndoError::InvalidPath(rel.to_string()));
+                    }
+                    let suffix = joined
+                        .strip_prefix(&cursor)
+                        .map_err(|_| UndoError::InvalidPath(rel.to_string()))?;
+                    return Ok(canon.join(suffix));
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    if !cursor.pop() {
+                        return Err(UndoError::InvalidPath(rel.to_string()));
+                    }
+                }
+            }
+        }
+        let canon_ancestor = std::fs::canonicalize(&cursor)?;
+        if !canon_ancestor.starts_with(&canon_root) {
+            return Err(UndoError::InvalidPath(rel.to_string()));
+        }
+        let suffix = joined
+            .strip_prefix(&cursor)
+            .map_err(|_| UndoError::InvalidPath(rel.to_string()))?;
+        Ok(canon_ancestor.join(suffix))
+    }
+
+    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), UndoError> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| UndoError::InvalidPath(path.to_string_lossy().to_string()))?;
+        std::fs::create_dir_all(parent)?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("blob");
+        let tmp = parent.join(format!(".{fname}.{}.tmp", Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let res = (|| -> Result<(), std::io::Error> {
+            let mut file = opts.open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(UndoError::Io(e));
+        }
+        Ok(())
+    }
+
     fn store_blob(&self, bytes: &[u8]) -> Result<String, UndoError> {
         self.ensure_dirs()?;
         let mut hasher = Sha256::new();
@@ -65,13 +165,30 @@ impl SnapshotEngine {
         let hash = format!("{:x}", hasher.finalize());
         let obj_path = self.objects_dir.join(&hash);
         if !obj_path.exists() {
-            std::fs::write(obj_path, bytes)?;
+            Self::write_atomic(&obj_path, bytes)?;
         }
         Ok(hash)
     }
 
     fn load_blob(&self, hash: &str) -> Result<Vec<u8>, UndoError> {
-        Ok(std::fs::read(self.objects_dir.join(hash))?)
+        Self::validate_hash(hash)?;
+        let obj_path = self.objects_dir.join(hash.to_ascii_lowercase());
+        let meta = std::fs::symlink_metadata(&obj_path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(UndoError::CorruptBlob(format!(
+                "snapshot object '{hash}' is not a regular file"
+            )));
+        }
+        let bytes = std::fs::read(&obj_path)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(hash) {
+            return Err(UndoError::CorruptBlob(format!(
+                "SHA-256 mismatch for snapshot object '{hash}'"
+            )));
+        }
+        Ok(bytes)
     }
 
     fn index_path(&self) -> PathBuf {
@@ -89,8 +206,8 @@ impl SnapshotEngine {
 
     fn save_history(&self, history: &SnapshotHistory) -> Result<(), UndoError> {
         self.ensure_dirs()?;
-        std::fs::write(self.index_path(), serde_json::to_string_pretty(history)?)?;
-        Ok(())
+        let json = serde_json::to_string_pretty(history)?;
+        Self::write_atomic(&self.index_path(), json.as_bytes())
     }
 
     /// Capture before/after hashes for a batch of relative paths and push onto undo stack.
@@ -101,11 +218,11 @@ impl SnapshotEngine {
     ) -> Result<SnapshotRecord, UndoError> {
         let mut entries = Vec::new();
         for (rel, before_bytes) in before_states {
+            let abs = self.resolve_safe_rel_path(rel)?;
             let before_hash = match before_bytes {
                 Some(b) => Some(self.store_blob(b)?),
                 None => None,
             };
-            let abs = self.workspace_root.join(rel);
             let after_hash = if abs.exists() {
                 Some(self.store_blob(&std::fs::read(&abs)?)?)
             } else {
@@ -136,13 +253,11 @@ impl SnapshotEngine {
         let mut history = self.load_history()?;
         let record = history.undo_stack.pop().ok_or(UndoError::NothingToUndo)?;
         for entry in &record.files {
-            let target = self.workspace_root.join(&entry.rel_path);
+            let target = self.resolve_safe_rel_path(&entry.rel_path)?;
             match &entry.before_hash {
                 Some(h) => {
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(target, self.load_blob(h)?)?;
+                    let bytes = self.load_blob(h)?;
+                    Self::write_atomic(&target, &bytes)?;
                 }
                 None => {
                     if target.exists() {
@@ -160,13 +275,11 @@ impl SnapshotEngine {
         let mut history = self.load_history()?;
         let record = history.redo_stack.pop().ok_or(UndoError::NothingToRedo)?;
         for entry in &record.files {
-            let target = self.workspace_root.join(&entry.rel_path);
+            let target = self.resolve_safe_rel_path(&entry.rel_path)?;
             match &entry.after_hash {
                 Some(h) => {
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(target, self.load_blob(h)?)?;
+                    let bytes = self.load_blob(h)?;
+                    Self::write_atomic(&target, &bytes)?;
                 }
                 None => {
                     if target.exists() {

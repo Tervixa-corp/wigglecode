@@ -31,6 +31,23 @@ pub fn safe_join(root: &Path, rel_path: &str) -> Option<PathBuf> {
     if !full.starts_with(root) {
         return None;
     }
+    // Also reject symlink escapes when the workspace root exists on disk.
+    if let Ok(root_canon) = std::fs::canonicalize(root) {
+        let mut cur = full.as_path();
+        while !cur.exists() {
+            if let Ok(meta) = std::fs::symlink_metadata(cur) {
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            cur = cur.parent()?;
+        }
+        if let Ok(cur_canon) = std::fs::canonicalize(cur) {
+            if !cur_canon.starts_with(&root_canon) {
+                return None;
+            }
+        }
+    }
     Some(full)
 }
 
@@ -1038,7 +1055,11 @@ pub fn read_attachment_copy_preview(
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    const MAX_B64_CHARS: usize = 12 * 1024 * 1024; // ~9 MiB decoded ceiling before allocation
     let clean = input.trim();
+    if clean.len() > MAX_B64_CHARS {
+        return Err("Pasted image payload exceeds 8 MiB limit".into());
+    }
     let mut out = Vec::with_capacity((clean.len() * 3) / 4);
     let mut val = 0u32;
     let mut bits = -8i32;
@@ -1092,7 +1113,19 @@ pub fn save_pasted_image(name: &str, data_url_or_b64: &str) -> Result<PathBuf, S
     if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
         return Err("Pasted image must be between 1 byte and 8 MiB".into());
     }
-    let dir = std::env::temp_dir().join("wiggle-pastes");
+    let is_valid_image = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+    if !is_valid_image {
+        return Err("Pasted data is not a recognized PNG, JPEG, GIF, or WebP image".into());
+    }
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("TervixaWiggle")
+        .join("pastes");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -72,9 +72,8 @@ impl RateLimitHeaders {
     }
 }
 
-pub fn parse_rate_limit_headers(headers: &HeaderMap) -> RateLimitHeaders {
-    RateLimitHeaders::from_headers(headers)
-}
+const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+const PROTECTED_BODY_KEYS: &[&str] = &["model", "messages", "stream", "tools"];
 
 pub struct OpenAiCompatProvider {
     id: String,
@@ -373,6 +372,7 @@ impl OpenAiCompatProvider {
     pub fn new(id: impl Into<String>, base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -493,6 +493,9 @@ impl OpenAiCompatProvider {
             extra_body.and_then(|v| v.as_object()),
         ) {
             for (k, v) in src {
+                if PROTECTED_BODY_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
                 dst.insert(k.clone(), v.clone());
             }
         }
@@ -508,7 +511,7 @@ impl OpenAiCompatProvider {
             .header("Accept", "application/json");
         let resp = self.apply_headers(builder).send().await?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.text().await?;
         if !status.is_success() {
             return Err(ProviderError::Api {
                 status: status.as_u16(),
@@ -538,11 +541,12 @@ impl OpenAiCompatProvider {
         let builder = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
+            .timeout(Duration::from_secs(180))
             .header("Content-Type", "application/json");
         let resp = self.apply_headers(builder).json(&payload).send().await?;
         let status = resp.status();
         let rl_headers = RateLimitHeaders::from_headers(resp.headers());
-        let text = resp.text().await.unwrap_or_default();
+        let text = resp.text().await?;
         if !status.is_success() {
             return Err(format_api_error_with_headers(
                 status.as_u16(),
@@ -622,6 +626,7 @@ impl OpenAiCompatProvider {
         let builder = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
+            .timeout(Duration::from_secs(600))
             .header("Content-Type", "application/json");
         let resp = match self.apply_headers(builder).json(&payload).send().await {
             Ok(r) => r,
@@ -630,7 +635,10 @@ impl OpenAiCompatProvider {
         let status = resp.status();
         let rl_headers = RateLimitHeaders::from_headers(resp.headers());
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => return (Err(ProviderError::Http(e)), rl_headers),
+            };
             return (
                 Err(format_api_error_with_headers(
                     status.as_u16(),
@@ -655,6 +663,14 @@ impl OpenAiCompatProvider {
                 Ok(b) => b,
                 Err(e) => return (Err(ProviderError::Http(e)), rl_headers),
             };
+            if byte_buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
+                return (
+                    Err(ProviderError::InvalidResponse(
+                        "SSE buffer exceeded maximum line size limit".to_string(),
+                    )),
+                    rl_headers,
+                );
+            }
             byte_buf.extend_from_slice(&bytes);
             while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
                 let mut line_bytes: Vec<u8> = byte_buf.drain(..=nl).collect();

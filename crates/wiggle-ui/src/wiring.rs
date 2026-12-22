@@ -961,6 +961,17 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "project".to_string());
+            let title_html = proj_title
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;");
+            let title_str_esc = proj_title
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\'', "\\'")
+                .replace(['\r', '\n'], " ");
             let is_empty = std::fs::read_dir(&project_path)
                 .map(|mut it| it.next().is_none())
                 .unwrap_or(false);
@@ -969,22 +980,26 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                     "python" => {
                         let _ = std::fs::write(
                             project_path.join("main.py"),
-                            format!("def main():\n    print(\"Hello from {proj_title}!\")\n\n\nif __name__ == \"__main__\":\n    main()\n"),
+                            format!("def main():\n    print(\"Hello from {title_str_esc}!\")\n\n\nif __name__ == \"__main__\":\n    main()\n"),
                         );
                         let _ = std::fs::write(
                             project_path.join("README.md"),
-                            format!("# {proj_title}\n\nPython starter project created with wigglecode.\n"),
+                            format!("# {title_html}\n\nPython starter project created with wigglecode.\n"),
                         );
                     }
                     "node" => {
-                        let slug = proj_title.to_lowercase().replace(' ', "-");
+                        let slug: String = proj_title
+                            .to_lowercase()
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                            .collect();
                         let _ = std::fs::write(
                             project_path.join("package.json"),
                             format!("{{\n  \"name\": \"{slug}\",\n  \"version\": \"1.0.0\",\n  \"type\": \"module\",\n  \"scripts\": {{\n    \"start\": \"node index.js\"\n  }}\n}}\n"),
                         );
                         let _ = std::fs::write(
                             project_path.join("index.js"),
-                            format!("console.log('Hello from {proj_title}!');\n"),
+                            format!("console.log('Hello from {title_str_esc}!');\n"),
                         );
                     }
                     "rust" => {
@@ -1000,13 +1015,13 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                         );
                         let _ = std::fs::write(
                             project_path.join("src").join("main.rs"),
-                            format!("fn main() {{\n    println!(\"Hello from {proj_title}!\");\n}}\n"),
+                            format!("fn main() {{\n    println!(\"Hello from {title_str_esc}!\");\n}}\n"),
                         );
                     }
                     _ => {
                         let _ = std::fs::write(
                             project_path.join("index.html"),
-                            format!("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n  <title>{proj_title}</title>\n  <link rel=\"stylesheet\" href=\"styles.css\" />\n</head>\n<body>\n  <main>\n    <h1>{proj_title}</h1>\n    <p>Ready to build.</p>\n  </main>\n  <script src=\"app.js\"></script>\n</body>\n</html>\n"),
+                            format!("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n  <title>{title_html}</title>\n  <link rel=\"stylesheet\" href=\"styles.css\" />\n</head>\n<body>\n  <main>\n    <h1>{title_html}</h1>\n    <p>Ready to build.</p>\n  </main>\n  <script src=\"app.js\"></script>\n</body>\n</html>\n"),
                         );
                         let _ = std::fs::write(
                             project_path.join("styles.css"),
@@ -1014,7 +1029,7 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                         );
                         let _ = std::fs::write(
                             project_path.join("app.js"),
-                            format!("console.log('{proj_title} ready');\n"),
+                            format!("console.log('{title_str_esc} ready');\n"),
                         );
                     }
                 }
@@ -1289,40 +1304,124 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         {
             let mut state = app.borrow_mut();
             let norm_path = |p: &str| -> String {
-                p.trim()
-                    .replace('/', "\\")
-                    .trim_end_matches('\\')
-                    .to_ascii_lowercase()
+                let s = p.trim().replace('/', "\\").to_ascii_lowercase();
+                let trimmed = s.trim_end_matches('\\');
+                if trimmed.is_empty() {
+                    return String::new();
+                }
+                // Preserve root backslash for Windows drive roots ("c:") so C:\ never matches prefix "c:\" indiscriminately
+                if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+                    return format!("{trimmed}\\");
+                }
+                trimmed.to_string()
+            };
+            let is_drive_or_special_dir = |p: &Path| -> bool {
+                if core::settings::is_unassigned_workspace(p) {
+                    return true;
+                }
+                let raw = p.to_string_lossy();
+                let n = norm_path(&raw);
+                if n.is_empty() || n == "\\" || (n.len() == 3 && n.ends_with(":\\")) {
+                    return true;
+                }
+                if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+                    let hp = PathBuf::from(home);
+                    let hn = norm_path(&hp.to_string_lossy());
+                    if n == hn {
+                        return true;
+                    }
+                    for sub in ["downloads", "desktop", "documents", "pictures", "videos", "music"] {
+                        if n == format!("{hn}\\{sub}") {
+                            return true;
+                        }
+                    }
+                }
+                false
             };
             let key = path.to_string();
+            let raw_path = Path::new(key.trim());
+            let has_parent_dir = raw_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+            if key.trim().is_empty() || has_parent_dir {
+                ui.set_status("Refused to delete invalid project path".into());
+                return;
+            }
             let key_norm = norm_path(&key);
-            // remove sessions whose cwd matches this project path
+            let is_tracked = state
+                .settings
+                .recent_workspaces
+                .iter()
+                .any(|w| norm_path(w) == key_norm)
+                || norm_path(&state.settings.last_workspace) == key_norm
+                || state
+                    .store
+                    .sessions
+                    .iter()
+                    .any(|s| norm_path(&s.cwd) == key_norm);
+            if !is_tracked {
+                ui.set_status("Project path is not tracked by Wiggle".into());
+                return;
+            }
+            let key_prefix = if key_norm.ends_with('\\') {
+                key_norm.clone()
+            } else {
+                format!("{key_norm}\\")
+            };
+            let is_same_or_under = |p: &str| -> bool {
+                if key_norm.is_empty() || key_norm.ends_with(":\\") {
+                    return false;
+                }
+                let pn = norm_path(p);
+                pn == key_norm || pn.starts_with(&key_prefix)
+            };
+            if is_drive_or_special_dir(raw_path) {
+                ui.set_status("Cannot delete a system or user root directory".into());
+                return;
+            }
+            // remove sessions whose cwd matches this project path or sits inside its directory
             let mut i = 0;
             while i < state.store.sessions.len() {
-                let cwd_norm = norm_path(&state.store.sessions[i].cwd);
-                if !key_norm.is_empty() && cwd_norm == key_norm {
+                if is_same_or_under(&state.store.sessions[i].cwd) {
                     let sid = state.store.sessions[i].id.clone();
                     state.open_tab_ids.retain(|t| t != &sid);
                     state.nav_history.retain(|h| h != &sid);
                     state.unread_sessions.remove(&sid);
-                    state.runtimes.remove(&sid);
+                    if let Some(mut rt) = state.runtimes.remove(&sid) {
+                        if let Some(fc) = rt.fast_chat.take() {
+                            fc.cancel();
+                        }
+                        if let Some(eng) = rt.engine.take() {
+                            eng.cancel();
+                        }
+                    }
                     state.store.delete(i);
                 } else {
                     i += 1;
                 }
             }
-            // remove from recent workspaces
-            state.settings.recent_workspaces.retain(|w| norm_path(w) != key_norm);
-            if norm_path(&state.settings.last_workspace) == key_norm {
+            // remove project and any nested projects from recent/last/pinned/collapsed
+            state.settings.recent_workspaces.retain(|w| !is_same_or_under(w));
+            if is_same_or_under(&state.settings.last_workspace) {
                 state.settings.last_workspace.clear();
             }
-            state.settings.pinned_projects.retain(|p| norm_path(p) != key_norm);
+            state.settings.pinned_projects.retain(|p| !is_same_or_under(p));
+            state.settings.collapsed_projects.retain(|p| !is_same_or_under(p));
+            state.collapsed_projects.retain(|p| !is_same_or_under(p));
+            // Safely remove only a real (non-symlink) .wiggle metadata dir inside the verified project dir
+            if let Ok(canon) = std::fs::canonicalize(raw_path) {
+                if !is_drive_or_special_dir(&canon) && canon.parent().is_some() {
+                    let dot_wiggle = canon.join(".wiggle");
+                    if let Ok(meta) = std::fs::symlink_metadata(&dot_wiggle) {
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            let _ = std::fs::remove_dir_all(&dot_wiggle);
+                        }
+                    }
+                }
+            }
             state.persist_settings();
             state.persist_sessions();
             let active_removed = !state.runtimes.contains_key(&state.active_key);
-
-            // collapse state
-            state.collapsed_projects.remove(&key);
             if !state.settings.has_explicit_project() {
                 state.branch.clear();
                 state.git_branch_list.clear();
@@ -1379,16 +1478,58 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     let weak = ui.as_weak();
     ui.on_rename_project(move |path, new_name| {
         let Some(ui) = weak.upgrade() else { return };
-        let old_path = PathBuf::from(path.to_string());
+        let old_path = PathBuf::from(path.to_string().trim());
         let new_name = new_name.to_string().trim().to_string();
-        if new_name.is_empty() { return; }
-        let parent = old_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-        let new_path = parent.join(&new_name);
-        if old_path != new_path && !new_path.exists() {
-            let _ = std::fs::rename(&old_path, &new_path);
+        if new_name.is_empty() {
+            return;
+        }
+        let valid_name = {
+            let mut comps = Path::new(&new_name).components();
+            matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+                && !new_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+                && new_name != "."
+                && new_name != ".."
+        };
+        if !valid_name {
+            ui.set_status("Invalid project name".into());
+            return;
         }
         let old_str = old_path.display().to_string();
-        let new_str = if new_path.exists() { new_path.display().to_string() } else { old_str.clone() };
+        let is_tracked = {
+            let state = app.borrow();
+            state
+                .settings
+                .recent_workspaces
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&old_str))
+                || state.settings.last_workspace.eq_ignore_ascii_case(&old_str)
+                || state
+                    .store
+                    .sessions
+                    .iter()
+                    .any(|s| s.cwd.eq_ignore_ascii_case(&old_str))
+        };
+        if !is_tracked || core::settings::is_unassigned_workspace(&old_path) {
+            ui.set_status("Cannot rename an untracked or system directory".into());
+            return;
+        }
+        let Some(parent) = old_path.parent() else {
+            ui.set_status("Cannot rename root directory".into());
+            return;
+        };
+        let new_path = parent.join(&new_name);
+        if old_path == new_path {
+            return;
+        }
+        if new_path.exists() {
+            ui.set_status("A folder with that name already exists".into());
+            return;
+        }
+        if let Err(err) = std::fs::rename(&old_path, &new_path) {
+            ui.set_status(format!("Rename failed: {err}").into());
+            return;
+        }
+        let new_str = new_path.display().to_string();
         {
             let mut state = app.borrow_mut();
             for sess in &mut state.store.sessions {
@@ -1396,17 +1537,24 @@ pub fn wire_sessions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
                     sess.cwd = new_str.clone();
                 }
             }
-            // update settings
             for w in &mut state.settings.recent_workspaces {
-                if w.eq_ignore_ascii_case(&old_str) { *w = new_str.clone(); }
+                if w.eq_ignore_ascii_case(&old_str) {
+                    *w = new_str.clone();
+                }
             }
             if state.settings.last_workspace.eq_ignore_ascii_case(&old_str) {
                 state.settings.last_workspace = new_str.clone();
             }
             for p in &mut state.settings.pinned_projects {
-                if p.eq_ignore_ascii_case(&old_str) { *p = new_str.clone(); }
+                if p.eq_ignore_ascii_case(&old_str) {
+                    *p = new_str.clone();
+                }
             }
-            // collapse set
+            for p in &mut state.settings.collapsed_projects {
+                if p.eq_ignore_ascii_case(&old_str) {
+                    *p = new_str.clone();
+                }
+            }
             if state.collapsed_projects.remove(&old_str) {
                 state.collapsed_projects.insert(new_str.clone());
             }
@@ -2369,13 +2517,21 @@ pub fn wire_composer(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             #[cfg(windows)]
             {
                 use std::io::Write;
+                use std::os::windows::process::CommandExt;
                 use std::process::{Command, Stdio};
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let mut utf16_bytes = Vec::with_capacity((content.len() + 1) * 2);
+                utf16_bytes.extend_from_slice(&[0xFF, 0xFE]); // UTF-16LE BOM for clip.exe
+                for u in content.encode_utf16() {
+                    utf16_bytes.extend_from_slice(&u.to_le_bytes());
+                }
                 if let Ok(mut child) = Command::new("clip")
                     .stdin(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
                 {
                     if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(content.as_bytes());
+                        let _ = stdin.write_all(&utf16_bytes);
                     }
                     let _ = child.wait();
                 }
@@ -2669,6 +2825,18 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             ui.set_status("Chat mode uses the default model — choose effort only".into());
             return;
         }
+        let low = value.trim().to_ascii_lowercase();
+        if low.contains("freebuff")
+            || low.starts_with("kilo/")
+            || low.starts_with("kilo-")
+            || low.starts_with("kilo:")
+            || low.contains("/kilo-")
+            || low.contains("kilocode")
+            || low.contains("kilo code")
+        {
+            ui.set_status("Only engine models are available in Code mode".into());
+            return;
+        }
         state.code_model = value.clone();
         state.settings.model = value.clone();
         state.persist_settings();
@@ -2730,12 +2898,16 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_select_mode(move |val| {
         let Some(ui) = weak.upgrade() else { return };
         let value = val.to_string();
+        let mut state = app.borrow_mut();
+        if state.code_chat_mode == 1 && !value.eq_ignore_ascii_case("chat") {
+            ui.set_status("Switch to Code mode to use build, plan, or persistent mode".into());
+            return;
+        }
         let engine_mode = if value == "persistent" {
             "build".to_string()
         } else {
             value.clone()
         };
-        let mut state = app.borrow_mut();
         if state.code_chat_mode == 0 && !value.eq_ignore_ascii_case("chat") {
             state.code_ui_mode = value.clone();
         }
@@ -2969,12 +3141,16 @@ pub fn wire_model(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             });
         if ledger_file.exists() {
             if let Ok(content) = std::fs::read_to_string(&ledger_file) {
-                state.selected_file_path = ledger_file.display().to_string();
+                let rel = ledger_file
+                    .strip_prefix(state.settings.workspace())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| ledger_file.display().to_string());
+                state.selected_file_path = rel;
                 state.selected_file_preview = content;
-                if !state.open_right_tabs.contains(&3) {
-                    state.open_right_tabs.push(3);
+                if !state.open_right_tabs.contains(&1) {
+                    state.open_right_tabs.push(1);
                 }
-                state.right_tab = 3;
+                state.right_tab = 1;
                 state.aux_open = true;
                 sync_workspace_views(&ui, &state);
                 refresh(&ui, &state);
@@ -3162,7 +3338,7 @@ pub fn wire_files(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_navigate_dir_up(move || {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = app.borrow_mut();
-        if let Some(pos) = state.current_rel_dir.rfind('/') {
+        if let Some(pos) = state.current_rel_dir.rfind(['/', '\\']) {
             state.current_rel_dir.truncate(pos);
         } else {
             state.current_rel_dir.clear();
@@ -3309,6 +3485,10 @@ pub fn wire_files(ui: &AppWindow, app: &Rc<RefCell<App>>) {
         }
         let (id, tx, root, pid_slot) = {
             let mut state = app.borrow_mut();
+            if state.code_chat_mode == 1 {
+                show_notice(&ui, "Chat mode cannot run commands. Switch to Code mode.", true);
+                return;
+            }
             if state.shell_history.last() != Some(&command) {
                 state.shell_history.push(command.clone());
                 if state.shell_history.len() > 80 {
@@ -3423,6 +3603,10 @@ pub fn wire_files(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     ui.on_pty_input(move |line| {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = app.borrow_mut();
+        if state.code_chat_mode == 1 {
+            show_notice(&ui, "Chat mode cannot run terminal commands. Switch to Code mode.", true);
+            return;
+        }
         ensure_pty_started(&mut state, &ui);
         if let Some(pty) = state.pty_session.as_ref() {
             if let Err(err) = core::pty::send_line(pty, line.as_str()) {
@@ -3736,10 +3920,13 @@ pub fn wire_settings(ui: &AppWindow, app: &Rc<RefCell<App>>) {
     let weak = ui.as_weak();
     ui.on_save_api_key(move |prov, key| {
         let Some(ui) = weak.upgrade() else { return };
+        let prov_s = prov.to_string();
+        let key_s = key.to_string();
+        // Clear plaintext key from UI snapshot immediately regardless of outcome.
+        ui.set_api_key_value("".into());
         let bin = engine::acp::engine_binary();
-        match core::opencode_info::save_provider_api_key(&bin, prov.as_str(), key.as_str()) {
+        match core::opencode_info::save_provider_api_key(&bin, prov_s.as_str(), key_s.as_str()) {
             Ok(msg) => {
-                ui.set_api_key_value("".into());
                 ui.set_settings_feedback(msg.into());
                 let state = app.borrow();
                 spawn_env_info_refresh(state.bg_tx.clone(), state.settings.workspace());
@@ -3853,7 +4040,7 @@ ui.on_launch_auth_login(|| {
             Some(4)
         } else if q.contains("bill") || q.contains("plan") || q.contains("sub") || q.contains("price") || q.contains("pro") || q.contains("free") || q.contains("upgrade") || q.contains("card") {
             Some(5)
-        } else if q.contains("key") || q.contains("api") && q.contains("provider") || q.contains("provider") || q.contains("auth") || q.contains("oauth") || q.contains("openai") || q.contains("anthropic") {
+        } else if q.contains("provider") || q.contains("auth") || q.contains("oauth") || q.contains("openai") || q.contains("anthropic") || (q.contains("api") && q.contains("key")) {
             Some(6)
         } else if q.contains("mcp") || q.contains("server") || q.contains("stdio") || q.contains("tool") || q.contains("dev") || q.contains("api") {
             Some(7)
@@ -3861,7 +4048,7 @@ ui.on_launch_auth_login(|| {
             Some(8)
         } else if q.contains("skill") {
             Some(9)
-        } else if q.contains("short") || q.contains("keybind") || q.contains("engine") || q.contains("acp") || q.contains("restart") {
+        } else if q.contains("short") || q.contains("keybind") || q.contains("key") || q.contains("engine") || q.contains("acp") || q.contains("restart") {
             Some(10)
         } else if q.contains("app") || q.contains("download") || q.contains("desktop") || q.contains("update") || q.contains("version") || q.contains("stderr") || q.contains("log") {
             Some(11)

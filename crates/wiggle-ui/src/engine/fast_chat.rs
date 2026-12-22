@@ -447,10 +447,12 @@ fn parse_kilo_free_models_from_raw(raw_models: &[Value], has_api_key: bool) -> V
         if !has_api_key && !is_anonymous_accessible_free_id(id) {
             continue;
         }
-        if !id.ends_with(":free") && id != KILO_DEFAULT_MODEL && id != "openrouter/free" {
-            if !matches!(id, "reflection/beam-contributor" | "stealth/glyph-cluster") {
-                continue;
-            }
+        if !id.ends_with(":free")
+            && id != KILO_DEFAULT_MODEL
+            && id != "openrouter/free"
+            && !matches!(id, "reflection/beam-contributor" | "stealth/glyph-cluster")
+        {
+            continue;
         }
 
         let context_length = entry
@@ -4410,7 +4412,7 @@ mod tests {
         std::fs::write(&png_path, &fake_png).expect("write png");
 
         let bin_path = tmp.join("blob.dat");
-        std::fs::write(&bin_path, &[0xff, 0xfe, 0x00, 0x01, 0x80]).expect("write bin");
+        std::fs::write(&bin_path, [0xff, 0xfe, 0x00, 0x01, 0x80]).expect("write bin");
 
         let txt_path = tmp.join("notes.txt");
         std::fs::write(&txt_path, "hello café").expect("write txt");
@@ -5023,12 +5025,12 @@ mod tests {
 
         let expected_url = format!("data:image/png;base64,{}", encode_base64(&fake_png));
         let (vis_text, vis_imgs) =
-            build_user_message_parts("What is this?", &[png_path.clone()], &[], true);
+            build_user_message_parts("What is this?", std::slice::from_ref(&png_path), &[], true);
         assert_eq!(vis_imgs, vec![expected_url.clone()]);
         assert!(vis_text.contains("attached_as=\"image_url\""));
 
         let (txt_text, txt_imgs) =
-            build_user_message_parts("What is this?", &[png_path.clone()], &[], false);
+            build_user_message_parts("What is this?", std::slice::from_ref(&png_path), &[], false);
         assert!(txt_imgs.is_empty());
         assert!(txt_text.contains("binary bytes omitted in text-only chat payload"));
 

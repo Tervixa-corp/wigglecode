@@ -5,25 +5,44 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   cli-and-core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Check web JS syntax
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(crates/wiggle-ui/web/*.js)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No JS files found in crates/wiggle-ui/web/" >&2
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            node --check "$f"
+          done
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets
 
   desktop-app:
-    # The workbench is Windows-only: native window chrome, ShellExecute, NSIS.
+    # Desktop app tests and clippy on Windows; macOS and Linux builds are packaged in release.yml.
     runs-on: windows-latest
     defaults:
       run:
         working-directory: crates/wiggle-ui
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

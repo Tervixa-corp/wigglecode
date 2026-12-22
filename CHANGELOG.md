@@ -2,6 +2,10 @@
 
 All notable changes to **Wiggle** (by Tervixa Corporation) are documented in this file.
 
+## [1.4.0] - 2026-12-22
+
+Maintenance release with user edits across core, UI, and packaging.
+
 ## [1.3.0] - 2026-12-22
 
 Full comparison vs. `v1.2.0` (`132fcf0`): **13 modified files** (`+1,483 / -130` lines) + **1 new Rust module** (`crates/wiggle-core/src/updater.rs`).

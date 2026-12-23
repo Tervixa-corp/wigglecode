@@ -53,114 +53,68 @@ pub fn parse_webview_eval_json(raw: &str) -> Value {
     }
 }
 
-/// Self-contained JS snippet that hooks console errors, tags interactive DOM nodes
-/// with `data-wiggle-ref="e1"..`, and serializes a compact accessibility tree + excerpt.
-pub fn build_inspect_js() -> &'static str {
-    r#"(() => {
-  try {
-    if (!window.__wiggleHooks) {
-      window.__wiggleHooks = true;
-      window.__wiggleConsoleErrors = [];
-      const pushErr = (m) => {
-        if (window.__wiggleConsoleErrors.length > 40) window.__wiggleConsoleErrors.shift();
-        window.__wiggleConsoleErrors.push(String(m).slice(0, 300));
-      };
-      const origErr = console.error;
-      console.error = function(...a) {
-        pushErr(a.map(x => String(x)).join(' '));
-        return origErr.apply(console, a);
-      };
-      window.addEventListener('error', (e) => pushErr(e.message || 'runtime error'));
-      window.addEventListener('unhandledrejection', (e) => pushErr(e.reason || 'unhandled rejection'));
-    }
-    const sel = 'h1,h2,h3,a,button,input,textarea,select,[role="button"],[role="link"]';
-    const nodes = Array.from(document.querySelectorAll(sel));
-    const lines = [];
-    let idx = 0;
-    for (const el of nodes) {
-      if (idx >= 80) break;
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0 && !/^H[1-3]$/.test(el.tagName)) continue;
-      idx += 1;
-      const ref = 'e' + idx;
-      el.setAttribute('data-wiggle-ref', ref);
-      const tag = el.tagName.toLowerCase();
-      const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : (tag === 'input' || tag === 'textarea' || tag === 'select') ? 'textbox' : /^h[1-3]$/.test(tag) ? 'heading' : tag);
-      const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-      lines.push(`[ref=${ref}] ${role} "${label}"`);
-    }
-    const text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 2500);
-    return JSON.stringify({
-      ok: true,
-      url: String(location.href || ''),
-      title: String(document.title || ''),
-      tree: lines.join('\n'),
-      text,
-      consoleErrors: window.__wiggleConsoleErrors || []
-    });
-  } catch (err) {
-    return JSON.stringify({ ok: false, error: String(err) });
-  }
-})()"#
+/// Persistent in-app browser agent runtime (unique animated agent cursor,
+/// shadow-DOM-aware snapshots, full actuation, console + dialog telemetry).
+/// Injected into every page of the Browser pane through wry's initialization
+/// script so the cursor and DOM helpers survive navigations.
+pub const AGENT_RUNTIME_JS: &str = include_str!("browser_runtime.js");
+
+/// JS that runs the agent runtime (idempotent) and returns `inspect(opts)`.
+pub fn build_inspect_js(opts: &Value) -> String {
+    let opts_json = serde_json::to_string(opts).unwrap_or_else(|_| "{}".into());
+    format!(
+        r#"(function(){{ {runtime}
+  try {{ return JSON.stringify(window.__wiggleAgent.inspect({opts})); }}
+  catch (err) {{ return JSON.stringify({{ ok: false, error: String(err) }}); }}
+}})()"#,
+        runtime = AGENT_RUNTIME_JS,
+        opts = opts_json
+    )
 }
 
-/// Self-contained JS snippet performing `click`, `type`, or `scroll` inside WebView2
-/// and returning an updated DOM snapshot.
-pub fn build_actuate_js(kind: &str, ref_id: &str, selector: &str, text: &str, direction: &str) -> String {
-    let kind_q = serde_json::to_string(kind).unwrap_or_else(|_| "\"click\"".into());
-    let ref_q = serde_json::to_string(ref_id).unwrap_or_else(|_| "\"\"".into());
-    let sel_q = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
-    let text_q = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-    let dir_q = serde_json::to_string(direction).unwrap_or_else(|_| "\"down\"".into());
-    let inspect = build_inspect_js();
+/// JS that runs the agent runtime (idempotent) and performs one actuation
+/// (`click`, `hover`, `type`, `press`, `select`, `scroll`, `check`, `eval`, ...)
+/// driven by the options object built in `handle_ui_bridge_request`.
+pub fn build_actuate_js(opts: &Value) -> String {
+    let opts_json = serde_json::to_string(opts).unwrap_or_else(|_| "{}".into());
     format!(
-        r#"(() => {{
-  try {{
-    const kind = {kind_q};
-    const refId = {ref_q};
-    const cssSel = {sel_q};
-    const val = {text_q};
-    const dir = {dir_q};
-    const resolveTarget = () => {{
-      if (refId) {{
-        const byRef = document.querySelector(`[data-wiggle-ref="${{CSS.escape(refId)}}"]`);
-        if (byRef) return byRef;
-      }}
-      if (cssSel) return document.querySelector(cssSel);
-      return null;
-    }};
-    let message = 'Done';
-    if (kind === 'scroll') {{
-      const delta = dir === 'up' ? -480 : 480;
-      window.scrollBy({{ top: delta, behavior: 'instant' }});
-      message = 'Scrolled ' + dir;
-    }} else {{
-      const el = resolveTarget();
-      if (!el) return JSON.stringify({{ ok: false, error: 'Target element not found for actuation' }});
-      if (kind === 'click') {{
-        el.focus && el.focus();
-        el.click();
-        message = 'Clicked ' + (refId || cssSel);
-      }} else if (kind === 'type') {{
-        el.focus && el.focus();
-        if ('value' in el) {{
-          el.value = val;
-          el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-          el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-        }} else {{
-          el.textContent = val;
-        }}
-        message = 'Typed into ' + (refId || cssSel);
-      }}
-    }}
-    const snap = JSON.parse(({inspect}));
-    snap.message = message;
-    return JSON.stringify(snap);
-  }} catch (err) {{
-    return JSON.stringify({{ ok: false, error: String(err) }});
-  }}
-}})()"#
+        r#"(function(){{ {runtime}
+  try {{ return JSON.stringify(window.__wiggleAgent.actuate({opts})); }}
+  catch (err) {{ return JSON.stringify({{ ok: false, error: String(err) }}); }}
+}})()"#,
+        runtime = AGENT_RUNTIME_JS,
+        opts = opts_json
     )
+}
+
+/// Normalize a bridge `browser_actuate` request into the runtime options object.
+/// Accepts the new `params` object as well as the legacy top-level fields.
+pub fn actuate_options(req: &Value) -> Value {
+    let mut map = serde_json::Map::new();
+    let legacy = [
+        "kind", "ref_id", "selector", "label", "text", "direction", "amount", "key", "value",
+        "option_label", "option_index", "option_text", "expression", "button", "double", "clear",
+        "submit", "focus", "window", "max_elements",
+    ];
+    if let Some(params) = req.get("params").and_then(|v| v.as_object()) {
+        for (k, v) in params {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    for field in legacy {
+        if let Some(v) = req.get(field) {
+            if !map.contains_key(field) {
+                map.insert(field.to_string(), v.clone());
+            }
+        }
+    }
+    if let Some(ref_id) = map.remove("ref_id") {
+        map.entry("ref".to_string()).or_insert(ref_id);
+    }
+    if !map.contains_key("kind") {
+        map.insert("kind".to_string(), serde_json::json!("click"));
+    }
+    Value::Object(map)
 }
 
 pub fn normalize_right_tab(tab_name: &str) -> Option<i32> {
@@ -195,6 +149,29 @@ mod tests {
         let direct = r#"{"ok":true,"title":"Direct"}"#;
         let v2 = parse_webview_eval_json(direct);
         assert_eq!(v2["title"], "Direct");
+    }
+
+    #[test]
+    fn inspect_and_actuate_js_embed_runtime_and_options() {
+        let inspect = build_inspect_js(&json!({ "max_elements": 60 }));
+        assert!(inspect.contains("__wiggleAgent.inspect"));
+        assert!(inspect.contains("max_elements"));
+        assert!(inspect.contains("wg-orbit"));
+
+        let opts = actuate_options(&json!({
+            "action": "browser_actuate",
+            "kind": "type",
+            "ref_id": "e3",
+            "text": "hello",
+            "params": { "clear": true }
+        }));
+        assert_eq!(opts["kind"], "type");
+        assert_eq!(opts["ref"], "e3");
+        assert_eq!(opts["text"], "hello");
+        assert_eq!(opts["clear"], true);
+        let js = build_actuate_js(&opts);
+        assert!(js.contains("__wiggleAgent.actuate"));
+        assert!(js.contains("\"hello\""));
     }
 
     #[test]

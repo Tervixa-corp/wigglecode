@@ -19,6 +19,8 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("lock poisoned")]
     Lock,
+    #[error("invalid memory entry: {0}")]
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,10 +87,16 @@ pub struct MemoryStore {
 
 impl MemoryStore {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        if let Some(parent) = db_path.as_ref().parent() {
+        let path = db_path.as_ref();
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -109,6 +117,7 @@ impl MemoryStore {
         let conn = self.conn.lock().map_err(|_| StoreError::Lock)?;
         conn.execute_batch(
             r#"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS memories (
                 id TEXT PRIMARY KEY,
@@ -144,6 +153,14 @@ impl MemoryStore {
         importance: f32,
     ) -> Result<MemoryEntry, StoreError> {
         let normalized = content.trim();
+        if normalized.is_empty() {
+            return Err(StoreError::Invalid("content cannot be empty".into()));
+        }
+        let importance = if importance.is_finite() {
+            importance.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let hash = content_hash(normalized);
         let now = Utc::now();
         let embedding = compute_embedding(normalized);
@@ -151,8 +168,9 @@ impl MemoryStore {
         let tags_json = serde_json::to_string(&tags)?;
         let tags_flat = tags.join(" ");
 
-        let conn = self.conn.lock().map_err(|_| StoreError::Lock)?;
-        let existing_id: Option<String> = conn
+        let mut conn = self.conn.lock().map_err(|_| StoreError::Lock)?;
+        let tx = conn.transaction()?;
+        let existing_id: Option<String> = tx
             .query_row(
                 "SELECT id FROM memories WHERE content_hash = ?1",
                 params![hash],
@@ -163,7 +181,7 @@ impl MemoryStore {
         let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let now_str = now.to_rfc3339();
 
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO memories (id, category, content, content_hash, source_session, tags_json, embedding_json, pinned, importance, created_at, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
@@ -188,11 +206,12 @@ impl MemoryStore {
             ],
         )?;
 
-        conn.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
-        conn.execute(
+        tx.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
+        tx.execute(
             "INSERT INTO memories_fts (id, content, tags) VALUES (?1, ?2, ?3)",
             params![id, normalized, tags_flat],
         )?;
+        tx.commit()?;
 
         Ok(MemoryEntry {
             id,
@@ -264,14 +283,14 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<Vec<MemoryQueryHit>, StoreError> {
         let query_vec = compute_embedding(query);
-        let fts_ids = self.fts_candidates(query, limit * 4)?;
+        let fts_ids = self.fts_candidates(query, limit.saturating_mul(4).max(16))?;
         let conn = self.conn.lock().map_err(|_| StoreError::Lock)?;
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut candidate_rows = Vec::new();
         let mut stmt = conn.prepare(
             "SELECT id, category, content, source_session, tags_json, embedding_json, pinned, importance, created_at, updated_at
              FROM memories ORDER BY pinned DESC, updated_at DESC LIMIT 250",
         )?;
-
-        let mut hits = Vec::new();
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -286,16 +305,55 @@ impl MemoryStore {
                 row.get::<_, String>(9)?,
             ))
         })?;
-
         for row in rows {
-            let (id, cat, content, source_session, tags_json, emb_json, pinned, importance, created, updated) =
-                row?;
+            let r = row?;
+            seen_ids.insert(r.0.clone());
+            candidate_rows.push(r);
+        }
+        // Union older FTS5 matches that fell outside the 250 most recent rows.
+        if !fts_ids.is_empty() {
+            let mut by_id = conn.prepare(
+                "SELECT id, category, content, source_session, tags_json, embedding_json, pinned, importance, created_at, updated_at
+                 FROM memories WHERE id = ?1",
+            )?;
+            for fid in &fts_ids {
+                if seen_ids.contains(fid) {
+                    continue;
+                }
+                if let Some(r) = by_id
+                    .query_row(params![fid], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, i64>(6)? != 0,
+                            row.get::<_, f32>(7)?,
+                            row.get::<_, String>(8)?,
+                            row.get::<_, String>(9)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    seen_ids.insert(r.0.clone());
+                    candidate_rows.push(r);
+                }
+            }
+        }
+
+        let mut hits = Vec::new();
+        for (id, cat, content, source_session, tags_json, emb_json, pinned, importance, created, updated) in
+            candidate_rows
+        {
             let emb: Vec<f32> = serde_json::from_str(&emb_json).unwrap_or_default();
             let cos = cosine_similarity(&query_vec, &emb);
-            let fts_boost = if fts_ids.contains(&id) { 0.35 } else { 0.0 };
+            let fts_match = fts_ids.contains(&id);
+            let fts_boost = if fts_match { 0.35 } else { 0.0 };
             let pin_boost = if pinned { 0.30 } else { 0.0 };
             let score = (cos * 0.6 + fts_boost + pin_boost + importance * 0.15).clamp(0.0, 2.0);
-            if score > 0.08 || pinned {
+            if pinned || fts_match || cos >= 0.18 {
                 hits.push(MemoryQueryHit {
                     entry: MemoryEntry {
                         id,
@@ -346,9 +404,11 @@ impl MemoryStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::Lock)?;
-        let affected = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
-        conn.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::Lock)?;
+        let tx = conn.transaction()?;
+        let affected = tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM memories_fts WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -384,7 +444,8 @@ pub fn compute_embedding(text: &str) -> Vec<f32> {
                 let mut h = Sha256::new();
                 h.update(win);
                 let d = h.finalize();
-                vec[(d[0] as usize) % EMBEDDING_DIM] += 0.5;
+                let t_sign = if d[1] & 1 == 0 { 0.5 } else { -0.5 };
+                vec[(d[0] as usize) % EMBEDDING_DIM] += t_sign;
             }
         }
     }

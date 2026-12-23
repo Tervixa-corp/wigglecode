@@ -4,7 +4,7 @@
 
 [package]
 name = "wiggle-ui"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 license = "MIT"
 
@@ -17,6 +17,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 wiggle-core = { path = "../wiggle-core" }
+globset = "0.4"
+regex = "1.11"
+walkdir = "2.5"
 wiggle-browser = { path = "../wiggle-browser" }
 wiggle-memory = { path = "../wiggle-memory" }
 

@@ -63,13 +63,18 @@ impl MemoryExtractor {
         }
 
         if combined.len() > 80 && facts.is_empty() && user_prompt.split_whitespace().count() >= 6 {
-            let summary: String = user_prompt.chars().take(180).collect();
+            let clean = redact_secrets(user_prompt);
+            let summary: String = clean.chars().take(180).collect();
             facts.push(ExtractedFact {
                 category: MemoryCategory::SessionSummary,
                 content: format!("Discussed task: {}", summary.trim()),
                 tags: vec!["session".to_string()],
                 importance: 0.55,
             });
+        }
+
+        for fact in &mut facts {
+            fact.content = redact_secrets(&fact.content);
         }
 
         facts
@@ -96,4 +101,25 @@ impl MemoryExtractor {
         }
         Ok(count)
     }
+}
+
+fn redact_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for token in input.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'')) {
+        let trimmed = token.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\''));
+        let suffix = &token[trimmed.len()..];
+        let is_secret = (trimmed.starts_with("sk-") && trimmed.len() >= 20)
+            || (trimmed.starts_with("ghp_") && trimmed.len() >= 20)
+            || (trimmed.starts_with("github_pat_") && trimmed.len() >= 20)
+            || (trimmed.starts_with("AKIA") && trimmed.len() >= 16)
+            || (trimmed.starts_with("AIza") && trimmed.len() >= 30)
+            || (trimmed.starts_with("xox") && trimmed.len() >= 15);
+        if is_secret {
+            out.push_str("[REDACTED]");
+            out.push_str(suffix);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
 }

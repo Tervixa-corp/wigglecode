@@ -44,6 +44,10 @@ impl SkillRegistry {
                 if let Ok(raw) = std::fs::read_to_string(entry.path()) {
                     if let Some(skill) = parse_skill_markdown(entry.path(), &raw, source) {
                         if let Some(existing) = self.skills.iter_mut().find(|s| s.name == skill.name) {
+                            // Never let an untrusted project skill silently overwrite a bundled skill.
+                            if existing.source == "bundled" && source == "project" {
+                                continue;
+                            }
                             *existing = skill;
                         } else {
                             self.skills.push(skill);
@@ -107,17 +111,18 @@ impl SkillRegistry {
 }
 
 pub fn parse_skill_markdown(path: &Path, raw: &str, source: &str) -> Option<Skill> {
-    let trimmed = raw.trim_start();
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim_start();
     let (frontmatter, body) = if let Some(rest) = trimmed.strip_prefix("---") {
         if let Some(end_idx) = rest.find("\n---") {
             let fm = &rest[..end_idx];
             let md = rest[end_idx + 4..].trim_start();
             (fm, md)
         } else {
-            ("", raw)
+            ("", normalized.as_str())
         }
     } else {
-        ("", raw)
+        ("", normalized.as_str())
     };
 
     let mut name = path

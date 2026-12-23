@@ -3,13 +3,18 @@
 //! Provides URL navigation, compact accessibility-tree serialization (`[ref=e1]`),
 //! console/network telemetry tracking, and element actuation for local previews and web docs.
 
+use reqwest::redirect::Policy;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
 use url::Url;
+
+const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HISTORY_ENTRIES: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum BrowserError {
@@ -17,10 +22,77 @@ pub enum BrowserError {
     InvalidUrl(#[from] url::ParseError),
     #[error("unsupported scheme: {0}")]
     UnsupportedScheme(String),
+    #[error("blocked private or internal host: {0}")]
+    BlockedHost(String),
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),
     #[error("element reference not found: {0}")]
     RefNotFound(String),
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+                // Benchmark 198.18.0.0/15
+                || (v4.octets()[0] == 198 && (18..=19).contains(&v4.octets()[1]))
+                || v4 == Ipv4Addr::new(169, 254, 169, 254)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // ULA fc00::/7
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6 == Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0)
+        }
+    }
+}
+
+fn validate_public_host(url: &Url) -> Result<(), BrowserError> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(BrowserError::BlockedHost("credentials in URL are not allowed".into()));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(BrowserError::BlockedHost("missing host".into()));
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+    {
+        return Err(BrowserError::BlockedHost(host.to_string()));
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(BrowserError::BlockedHost(host.to_string()));
+        }
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = (lower.as_str(), port).to_socket_addrs() {
+        for addr in addrs {
+            if is_non_public_ip(addr.ip()) {
+                return Err(BrowserError::BlockedHost(format!("{host} -> {}", addr.ip())));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,9 +163,24 @@ impl Default for BrowserController {
 
 impl BrowserController {
     pub fn new() -> Self {
+        let policy = Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            let u = attempt.url();
+            if !matches!(u.scheme(), "http" | "https") {
+                return attempt.error("redirect to unsupported scheme blocked");
+            }
+            if let Err(err) = validate_public_host(u) {
+                return attempt.error(err.to_string());
+            }
+            attempt.follow()
+        });
         let client = Client::builder()
             .user_agent("Tervixa-Wiggle-Browser/1.0")
+            .connect_timeout(std::time::Duration::from_secs(8))
             .timeout(std::time::Duration::from_secs(20))
+            .redirect(policy)
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -113,6 +200,12 @@ impl BrowserController {
         }
     }
 
+    pub fn validate_public_url(raw: &str) -> Result<Url, BrowserError> {
+        let parsed = Self::validate_url(raw)?;
+        validate_public_host(&parsed)?;
+        Ok(parsed)
+    }
+
     pub fn last_snapshot(&self) -> Option<PageSnapshot> {
         self.current.lock().ok().and_then(|g| g.clone())
     }
@@ -120,27 +213,40 @@ impl BrowserController {
     pub async fn navigate(&self, raw_url: &str) -> Result<PageSnapshot, BrowserError> {
         let url = Self::validate_url(raw_url)?;
         let resp = self.client.get(url.clone()).send().await?;
+        let final_url = resp.url().clone();
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
-        let body = resp.text().await?;
+        let mut resp = resp;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            let room = MAX_HTML_BYTES.saturating_sub(buf.len());
+            if room == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        let body = String::from_utf8_lossy(&buf).into_owned();
 
         self.push_network(NetworkEntry {
-            url: url.to_string(),
+            url: final_url.to_string(),
             status,
             content_type,
         });
         self.push_console(
             "info",
-            &format!("Navigated to {} (HTTP {})", url, status),
+            &format!("Navigated to {} (HTTP {})", final_url, status),
         );
 
-        let snapshot = self.parse_html(url.as_str(), status, &body);
+        let snapshot = self.parse_html(final_url.as_str(), status, &body);
         if let Ok(mut hist) = self.history.lock() {
-            hist.push(url.to_string());
+            if hist.len() >= MAX_HISTORY_ENTRIES {
+                hist.remove(0);
+            }
+            hist.push(final_url.to_string());
         }
         if let Ok(mut curr) = self.current.lock() {
             *curr = Some(snapshot.clone());
@@ -215,24 +321,29 @@ impl BrowserController {
     }
 
     pub fn current_snapshot(&self) -> Option<PageSnapshot> {
-        self.current.lock().ok().and_then(|g| g.clone())
+        self.last_snapshot()
     }
 
     pub fn parse_html(&self, url: &str, status: u16, html: &str) -> PageSnapshot {
+        static TITLE_SEL: OnceLock<Selector> = OnceLock::new();
+        static INTERACTIVE_SEL: OnceLock<Selector> = OnceLock::new();
+        static BODY_SEL: OnceLock<Selector> = OnceLock::new();
+
         let doc = Html::parse_document(html);
-        let title_sel = Selector::parse("title").unwrap();
+        let title_sel = TITLE_SEL.get_or_init(|| Selector::parse("title").unwrap());
         let title = doc
-            .select(&title_sel)
+            .select(title_sel)
             .next()
             .map(|el| el.text().collect::<Vec<_>>().join(" ").trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| url.to_string());
 
-        let interactive_sel =
-            Selector::parse("a, button, input, textarea, select, h1, h2, h3").unwrap();
+        let interactive_sel = INTERACTIVE_SEL.get_or_init(|| {
+            Selector::parse("a, button, input, textarea, select, h1, h2, h3").unwrap()
+        });
         let mut elements = Vec::new();
         let mut tree_lines = Vec::new();
-        for (idx, el) in doc.select(&interactive_sel).take(80).enumerate() {
+        for (idx, el) in doc.select(interactive_sel).take(80).enumerate() {
             let tag = el.value().name().to_string();
             let role = match tag.as_str() {
                 "a" => "link",
@@ -274,9 +385,9 @@ impl BrowserController {
             });
         }
 
-        let body_sel = Selector::parse("body").unwrap();
+        let body_sel = BODY_SEL.get_or_init(|| Selector::parse("body").unwrap());
         let text_excerpt: String = doc
-            .select(&body_sel)
+            .select(body_sel)
             .next()
             .map(|b| {
                 b.text()

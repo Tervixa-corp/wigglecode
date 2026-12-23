@@ -104,10 +104,11 @@ pub fn build_system_instructions(os: &str) -> String {
 - Turn snapshots for `/undo` and `/redo` are stored in `<workspace>/.wiggle/snapshots/`.\n\n\
 ## Built-in Tervixa Wiggle Tools (via `wiggle` MCP Server)\n\
 You are wired directly into the Tervixa Wiggle desktop workstation and have native in-app tools available with prefix `wiggle_` (or `wiggle_wiggle_` depending on provider naming):\n\
-1. **In-App Browser (`wiggle_browser_open`, `wiggle_browser_inspect`, `wiggle_browser_actuate`)**:\n\
-   - Open URLs (`http://` / `https://`) directly in Wiggle's live embedded WebView2 Browser pane (`wiggle_browser_open`) so the user sees the rendered page side-by-side.\n\
-   - Inspect live rendered DOM accessibility trees (`[ref=eN]`), visible text, title, HTTP status, and captured console errors (`wiggle_browser_inspect`).\n\
-   - Click elements, type text, and scroll inside the live Browser pane (`wiggle_browser_actuate`).\n\
+1. **In-App Browser (`wiggle_browser_*`) — full agent control with a visible animated Wiggle cursor**:\n\
+   - Navigate & search: `wiggle_browser_open` (URL, waits for load), `wiggle_browser_search` (Google/Bing/DuckDuckGo/Brave in the pane), `wiggle_browser_history` (back/forward/reload).\n\
+   - Perceive: `wiggle_browser_inspect` returns `[ref=eN]` interactive elements (refs are refreshed on every snapshot), visible text, title, URL, readyState, focused element, scroll metrics, dialogs, and console errors.\n\
+   - Act: `wiggle_browser_click` (left/right/double), `wiggle_browser_type` (native input events, optional submit), `wiggle_browser_press_key` (Enter/Tab/Escape/shortcuts), `wiggle_browser_hover`, `wiggle_browser_select_option`, `wiggle_browser_scroll`, `wiggle_browser_wait_for`, `wiggle_browser_evaluate`; `wiggle_browser_actuate` remains a general-purpose fallback.\n\
+   - Every action moves the unique Wiggle cursor (gradient arrow, orbit ring, click ripple, typing bubble) to the target and returns a fresh snapshot, so work in the Browser pane is visible to the user side-by-side.\n\
 2. **Integrated Terminal (`wiggle_terminal_read`, `wiggle_terminal_run`)**:\n\
    - Inspect recent live output from Wiggle's integrated ConPTY terminal pane (`wiggle_terminal_read`) or run workspace commands (`wiggle_terminal_run`).\n\
 3. **Persistent Memory (`wiggle_memory_search`, `wiggle_memory_save`)**:\n\
@@ -150,7 +151,7 @@ Guidelines:\n\
 - Give direct, concise markdown answers immediately. Skip heavy software-engineering ceremony, repository tours, subagent delegation, and unrequested test suites.\n\
 - Answer general knowledge, writing, math, research, and conceptual coding questions directly without claiming to inspect local directories.\n\
 - Report only URLs, facts, and attached copy text you actually observed.\n\
-\n- End every final reply with a short summary of a few lines at most: plain everyday words, no jargon, no filler, each line one real idea explaining what was found or suggested."
+\n- End every final reply with a VERY SHORT summary: 1 to 3 short lines, plain everyday words, no jargon, no filler, no repetition of the main answer. Each line is one short idea. Separate from the main answer with a single blank line. Never write more than 3 lines for the summary."
         ),
         "general" => format!(
             "{base}\n\n\
@@ -160,7 +161,7 @@ You are a Tervixa Wiggle **General** task subagent. Execute your scoped assignme
             "{base}\n\n\
 You are Tervixa Wiggle's primary software engineering agent in **Build Mode**.\n\
 You are wired into the Tervixa Wiggle desktop workstation (in-app Browser pane via `wiggle_browser_*`, ConPTY Terminal via `wiggle_terminal_*`, persistent Memory via `wiggle_memory_*`, Skills via `wiggle_skill*`, and Workbench via `wiggle_ui_open`). Follow `WIGGLE_SYSTEM.md` and workspace instructions strictly.\n\
-- End every final reply with a short summary of a few lines at most: plain everyday words, no jargon, no filler, each line one real idea explaining what changed or what was found."
+- End every final reply with a VERY SHORT summary: 1 to 3 short lines, plain everyday words, no jargon, no filler, no repetition of the main answer. Each line is one short idea. Separate from the main answer with a single blank line. Never write more than 3 lines for the summary."
         ),
     }
 }
@@ -233,13 +234,35 @@ pub fn build_engine_config_content(auto_compact: bool, threshold_pct: i64) -> St
         ("webfetch", true),
         ("websearch", true),
         ("wiggle_browser_open", false),
+        ("wiggle_browser_search", false),
+        ("wiggle_browser_inspect", false),
         ("wiggle_browser_actuate", false),
+        ("wiggle_browser_click", false),
+        ("wiggle_browser_type", false),
+        ("wiggle_browser_press_key", false),
+        ("wiggle_browser_hover", false),
+        ("wiggle_browser_select_option", false),
+        ("wiggle_browser_scroll", false),
+        ("wiggle_browser_wait_for", false),
+        ("wiggle_browser_history", false),
+        ("wiggle_browser_evaluate", false),
         ("wiggle_terminal_run", false),
         ("wiggle_terminal_read", false),
         ("wiggle_memory_save", false),
         ("wiggle_ui_open", false),
         ("wiggle_wiggle_browser_open", false),
+        ("wiggle_wiggle_browser_search", false),
+        ("wiggle_wiggle_browser_inspect", false),
         ("wiggle_wiggle_browser_actuate", false),
+        ("wiggle_wiggle_browser_click", false),
+        ("wiggle_wiggle_browser_type", false),
+        ("wiggle_wiggle_browser_press_key", false),
+        ("wiggle_wiggle_browser_hover", false),
+        ("wiggle_wiggle_browser_select_option", false),
+        ("wiggle_wiggle_browser_scroll", false),
+        ("wiggle_wiggle_browser_wait_for", false),
+        ("wiggle_wiggle_browser_history", false),
+        ("wiggle_wiggle_browser_evaluate", false),
         ("wiggle_wiggle_terminal_run", false),
         ("wiggle_wiggle_terminal_read", false),
         ("wiggle_wiggle_memory_save", false),

@@ -72,7 +72,17 @@ impl StdioTransport {
     ) -> Result<Self, TransportError> {
         let mut cmd = Command::new(command);
         cmd.args(args)
-            .envs(env)
+            .kill_on_drop(true);
+        // Strip ambient API keys/tokens so untrusted MCP processes only receive explicit `env`.
+        for (k, _) in std::env::vars() {
+            let up = k.to_ascii_uppercase();
+            if (up.ends_with("_API_KEY") || up.ends_with("_TOKEN") || up.ends_with("_SECRET"))
+                && !env.contains_key(&k)
+            {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -111,13 +121,26 @@ impl McpTransport for StdioTransport {
             stdin.flush().await?;
         }
 
+        const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
         let mut reader = self.stdout.lock().await;
         let mut buf = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             buf.clear();
-            let read = reader.read_line(&mut buf).await?;
+            let read = tokio::time::timeout_at(deadline, reader.read_line(&mut buf))
+                .await
+                .map_err(|_| TransportError::Rpc {
+                    code: -32001,
+                    message: "MCP stdio request timed out".into(),
+                })??;
             if read == 0 {
                 return Err(TransportError::Closed);
+            }
+            if buf.len() > MAX_LINE_BYTES {
+                return Err(TransportError::Rpc {
+                    code: -32002,
+                    message: "MCP stdio response line exceeded 8 MiB limit".into(),
+                });
             }
             let trimmed = buf.trim();
             if trimmed.is_empty() {
@@ -161,8 +184,14 @@ pub struct StreamableHttpTransport {
 
 impl StreamableHttpTransport {
     pub fn new(endpoint: impl Into<String>, headers: HashMap<String, String>) -> Self {
+        let client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             endpoint: endpoint.into(),
             headers,
             next_id: AtomicU64::new(1),
@@ -192,7 +221,14 @@ impl McpTransport for StreamableHttpTransport {
             builder = builder.header(k, v);
         }
         let resp = builder.json(&req).send().await?;
+        let status = resp.status();
         let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(TransportError::Rpc {
+                code: status.as_u16() as i64,
+                message: format!("HTTP {}: {}", status.as_u16(), text.chars().take(300).collect::<String>()),
+            });
+        }
 
         // Handle either plain JSON or SSE `data:` frame responses.
         let json_payload = text
@@ -221,7 +257,13 @@ impl McpTransport for StreamableHttpTransport {
         for (k, v) in &self.headers {
             builder = builder.header(k, v);
         }
-        let _ = builder.json(&payload).send().await?;
+        let resp = builder.json(&payload).send().await?;
+        if !resp.status().is_success() {
+            return Err(TransportError::Rpc {
+                code: resp.status().as_u16() as i64,
+                message: format!("MCP notify failed with HTTP {}", resp.status().as_u16()),
+            });
+        }
         Ok(())
     }
 }

@@ -2,6 +2,21 @@
 
 All notable changes to **Wiggle** (by Tervixa Corporation) are documented in this file.
 
+## [1.5.0] - 2026-12-23
+
+Browser automation and UI cleanup release.
+
+### Built-in Agent Browser
+- Added full in-app WebView2 automation tools: open, search, inspect, click, type, press key, hover, select, scroll, wait, history and evaluate.
+- Added an animated "Wiggle Ace" cursor that shows clicks, typing and scrolling inside the Browser pane.
+- Chat mode still blocks all browser actions.
+
+### UI Fixes
+- Removed the Back/Forward arrows and the project/branch pill from the top bar.
+- Removed the oval ring around the Wiggle logo.
+- Fixed the active Code/Chat toggle contrast in dark and light themes.
+- Moved the right panel resize handle into the middle of the pane gap so it is always easy to grab.
+
 ## [1.4.0] - 2026-12-22
 
 Maintenance release with user edits across core, UI, and packaging.

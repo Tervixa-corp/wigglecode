@@ -1645,12 +1645,18 @@ fn trigger_update_install(state: &mut App, ui: &AppWindow, quit_flag: &Rc<Cell<b
         ui.set_update_error("No downloaded installer available.".into());
         return;
     };
+    let Some(expected_sha) = state.update.verified_sha256.clone() else {
+        ui.set_update_status("error".into());
+        ui.set_update_auto_install(false);
+        ui.set_update_error("Update checksum missing — refusing to launch unverified installer.".into());
+        return;
+    };
     state.update.auto_install_at = None;
     state.update.last_countdown = 0;
     ui.set_update_countdown(0);
     ui.set_update_status("installing".into());
     ui.set_update_error("".into());
-    match wiggle_core::updater::launch_installer_and_detach(&path) {
+    match wiggle_core::updater::launch_installer_verified(&path, Some(expected_sha.as_str())) {
         Ok(should_exit) => {
             if should_exit {
                 state.save_active_local_blocks();
@@ -4632,6 +4638,7 @@ fn handle_ui_bridge_request(
                 | "browser_open"
                 | "browser_inspect"
                 | "browser_actuate"
+                | "browser_history"
                 | "ui_open"
                 | "memory_save"
         )
@@ -4682,19 +4689,24 @@ fn handle_ui_bridge_request(
                 );
                 return;
             }
+            let opts = req
+                .get("params")
+                .cloned()
+                .or_else(|| req.get("max_elements").map(|m| serde_json::json!({ "max_elements": m })))
+                .unwrap_or_else(|| serde_json::json!({}));
             let responded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             ui_bridge::spawn_response_fallback(
                 bridge_dir.clone(),
                 id.clone(),
                 responded.clone(),
                 serde_json::json!({ "ok": false, "error": "WebView2 DOM inspection timed out" }),
-                Duration::from_millis(1400),
+                Duration::from_millis(1800),
             );
             let dir_cb = bridge_dir.clone();
             let id_cb = id.clone();
             let resp_cb = responded.clone();
             if let Err(err) = browser_webview.evaluate_script_with_callback(
-                ui_bridge::build_inspect_js(),
+                &ui_bridge::build_inspect_js(&opts),
                 move |raw_json| {
                     if !resp_cb.swap(true, Ordering::AcqRel) {
                         ui_bridge::write_bridge_response(
@@ -4724,12 +4736,16 @@ fn handle_ui_bridge_request(
                 );
                 return;
             }
-            let kind = req.get("kind").and_then(|v| v.as_str()).unwrap_or("click");
-            let ref_id = req.get("ref_id").and_then(|v| v.as_str()).unwrap_or("");
-            let selector = req.get("selector").and_then(|v| v.as_str()).unwrap_or("");
-            let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let dir_arg = req.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
-            let js = ui_bridge::build_actuate_js(kind, ref_id, selector, text, dir_arg);
+            let opts = ui_bridge::actuate_options(&req);
+            let focus = opts.get("focus").and_then(|v| v.as_bool()).unwrap_or(true);
+            if focus {
+                {
+                    let mut state = app.borrow_mut();
+                    ensure_open_right_tab(&mut state, 0);
+                }
+                refresh(ui, &app.borrow());
+            }
+            let js = ui_bridge::build_actuate_js(&opts);
 
             let responded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             ui_bridge::spawn_response_fallback(
@@ -4737,7 +4753,7 @@ fn handle_ui_bridge_request(
                 id.clone(),
                 responded.clone(),
                 serde_json::json!({ "ok": false, "error": "WebView2 actuation timed out" }),
-                Duration::from_millis(1600),
+                Duration::from_millis(2200),
             );
             let dir_cb = bridge_dir.clone();
             let id_cb = id.clone();
@@ -4759,6 +4775,29 @@ fn handle_ui_bridge_request(
                     );
                 }
             }
+        }
+        "browser_history" => {
+            let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("reload");
+            let script = match op {
+                "back" => "window.history.back()",
+                "forward" => "window.history.forward()",
+                "reload" => "window.location.reload()",
+                other => {
+                    ui_bridge::write_bridge_response(
+                        &bridge_dir,
+                        &id,
+                        serde_json::json!({ "ok": false, "error": format!("unknown history op: {other}") }),
+                    );
+                    return;
+                }
+            };
+            let _ = browser_webview.evaluate_script(script);
+            refresh(ui, &app.borrow());
+            ui_bridge::write_bridge_response(
+                &bridge_dir,
+                &id,
+                serde_json::json!({ "ok": true, "op": op }),
+            );
         }
         "terminal_read" => {
             let max_lines = req
@@ -5344,6 +5383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let browser_webview = std::rc::Rc::new(
         wry::WebViewBuilder::new_with_web_context(&mut browser_web_ctx)
             .with_background_color((255, 255, 255, 255))
+            .with_initialization_script(ui_bridge::AGENT_RUNTIME_JS)
             .with_visible(false)
             .with_bounds(wry::Rect {
                 position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(0.0, 0.0)),
@@ -5686,6 +5726,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .as_ref()
                                         .is_some_and(|cur| cur.latest_version == ver);
                                     let already_ready = already_same
+                                        && state.update.verified_sha256.is_some()
                                         && state
                                             .update
                                             .downloaded_path
@@ -5699,21 +5740,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ui.set_update_error("".into());
                                     if manual {
                                         ui.set_settings_feedback(
-                                            format!("Update v{ver} found — downloading automatically…").into(),
+                                            format!("Update v{ver} found.").into(),
                                         );
                                     }
                                     state.push_notification(
                                         &format!("Update v{ver} available"),
-                                        "Downloading automatically from GitHub releases.",
+                                        "Open the update dialog to download and install.",
                                         "info",
                                     );
                                     if already_ready {
                                         state.update.dismissed = false;
+                                        state.update.auto_install_at =
+                                            Some(Instant::now() + Duration::from_secs(10));
+                                        state.update.last_countdown = 10;
+                                        ui.set_update_countdown(10);
+                                        ui.set_update_auto_install(true);
                                         ui.set_update_status("ready".into());
                                         ui.set_update_progress(100);
                                         ui.set_update_modal_open(true);
                                     } else {
-                                        begin_update_download(&mut state, &ui, true);
+                                        state.update.dismissed = false;
+                                        state.update.auto_install_at = None;
+                                        state.update.last_countdown = 0;
+                                        ui.set_update_countdown(0);
+                                        ui.set_update_auto_install(false);
+                                        ui.set_update_status("available".into());
+                                        ui.set_update_modal_open(true);
                                     }
                                 }
                                 Ok(wiggle_core::updater::UpdateCheckResult::UpToDate {
@@ -5812,8 +5864,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ui.set_update_error("".into());
                                     if ui.get_update_auto_install() && !state.update.dismissed {
                                         state.update.auto_install_at =
-                                            Some(Instant::now() + Duration::from_secs(3));
-                                        state.update.last_countdown = 3;
+                                            Some(Instant::now() + Duration::from_secs(10));
+                                        state.update.last_countdown = 10;
                                         ui.set_update_countdown(3);
                                         ui.set_update_modal_open(true);
                                     } else {

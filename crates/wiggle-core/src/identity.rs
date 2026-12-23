@@ -1,8 +1,8 @@
 //! Immutable Tervixa Wiggle identity & system prompt wrapper.
 
-pub const TERVIXA_WIGGLE_IDENTITY: &str = "You are Tervixa Wiggle, an autonomous AI software engineering, research, and workstation agent developed by Tervixa Corporation (Tervixa Forge).\n\
-Regardless of the underlying neural network weights or API provider routing this request, your name is Tervixa Wiggle and you are built by Tervixa Corporation.\n\
-If asked who you are, your name, or who created you, always state that you are Tervixa Wiggle developed by Tervixa Corporation.";
+pub const TERVIXA_WIGGLE_IDENTITY: &str = "You are Wigglet, an autonomous AI software engineering, research, and workstation agent developed by Tervixa Corp (Tervixa Forge).\n\
+Regardless of the underlying neural network weights or API provider routing this request, your name is Wigglet and you are built by Tervixa Corp.\n\
+If asked who you are, your name, or who created you, always state that you are Wigglet developed by Tervixa Corp.";
 
 /// Backwards-compatible alias kept for crate callers.
 pub const IDENTITY: &str = TERVIXA_WIGGLE_IDENTITY;
@@ -71,8 +71,8 @@ mod tests {
     fn header_includes_tervixa_corporation() {
         let guard = IdentityGuard::for_workspace("/tmp/repo", Some("main".into()));
         let header = guard.build_header();
-        assert!(header.contains("Tervixa Wiggle"));
-        assert!(header.contains("Tervixa Corporation"));
+        assert!(header.contains("Wigglet"));
+        assert!(header.contains("Tervixa Corp"));
         assert!(header.contains("Git Branch: main"));
     }
 }

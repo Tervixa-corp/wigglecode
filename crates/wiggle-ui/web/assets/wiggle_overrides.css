@@ -2,18 +2,15 @@
    Visual tokens, typography, spacing, depth bevels, squircle masks, and layouts
    come from workbench.css loaded immediately before this file. */
 
-@font-face {
-  font-family: "Samsung Color Emoji";
-  font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: url("/fonts/samsung-emoji/SamsungColorEmoji.ttf") format("truetype");
-}
-
 :root {
   --font-sans: "Google Sans Flex", "Google Sans", "Samsung Color Emoji", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
   --font-mono: "DM Mono", ui-monospace, SFMono-Regular, Menlo, "Samsung Color Emoji", monospace;
   --warning: var(--warn);
+  --green: var(--ok, #4ade80);
+  --success-text: #86efac;
+  --accent: #60a5fa;
+  --radius-lg: var(--r-lg, 12px);
+  --radius-sm: var(--r-sm, 6px);
 }
 
 :root[data-theme="light"] {
@@ -282,7 +279,7 @@ html, body, #root {
   font-weight: 500;
 }
 .desktop-shell .explorer .file-row {
-  font-size: 14px;
+  font-size: 17px;
   font-weight: 500;
   min-height: 32px;
 }
@@ -540,7 +537,7 @@ html, body, #root {
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 14.5px;
+  font-size: 17px;
   font-weight: 600;
   text-align: left;
   cursor: pointer;
@@ -632,7 +629,7 @@ html, body, #root {
   padding: 4px 8px;
   border-radius: var(--radius-sm);
   color: var(--muted);
-  font-size: 14.5px;
+  font-size: 15px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -669,7 +666,7 @@ html, body, #root {
   border: 1px solid transparent;
   border-radius: var(--radius-md);
   color: var(--muted);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
   cursor: pointer;
 }
@@ -1350,11 +1347,11 @@ html, body, #root {
 }
 .desktop-shell .messages .msg.assistant .prose,
 .desktop-shell .messages .prose {
-  font-size: 16.5px;
-  line-height: 1.85;
+  font-size: 16px;
+  line-height: 1.78;
 }
 .desktop-shell .messages .prose > p {
-  margin: 0 0 14px 0;
+  margin: 0 0 40px 0;
 }
 .desktop-shell .messages .prose > p:last-child {
   margin-bottom: 0;
@@ -1363,7 +1360,7 @@ html, body, #root {
 .desktop-shell .messages .prose > h2,
 .desktop-shell .messages .prose > h3,
 .desktop-shell .messages .prose > h4 {
-  margin: 18px 0 8px 0;
+  margin: 20px 0 8px 0;
 }
 .desktop-shell .messages .prose > h1:first-child,
 .desktop-shell .messages .prose > h2:first-child,
@@ -1375,11 +1372,26 @@ html, body, #root {
 .desktop-shell .messages .prose > ol,
 .desktop-shell .messages .prose > .md-code,
 .desktop-shell .messages .prose > .md-table-wrap {
-  margin: 0 0 14px 0;
+  margin: 0 0 40px 0;
+}
+.desktop-shell .messages .prose ul,
+.desktop-shell .messages .prose ol {
+  padding-left: 26px;
+  margin-top: 8px;
+}
+.desktop-shell .messages .prose li {
+  margin: 0 0 10px 0;
+  line-height: 1.78;
+}
+.desktop-shell .messages .prose li:last-child {
+  margin-bottom: 0;
+}
+.desktop-shell .messages .prose .md-table-wrap {
+  margin: 48px 0;
 }
 .desktop-shell .messages .prose h1 { font-size: 24px; }
 .desktop-shell .messages .prose h2 { font-size: 20px; }
-.desktop-shell .messages .prose h3 { font-size: 18px; }
+.desktop-shell .messages .prose h3 { font-size: 17px; }
 .desktop-shell .messages .prose h4 { font-size: 16.5px; }
 .desktop-shell .messages .prose table { font-size: 15px; }
 .desktop-shell .messages .prose .md-inline { font-size: 14.5px; padding: 1px 6px; }
@@ -2432,7 +2444,7 @@ html, body, #root, .desktop-shell,
   z-index: 9999;
   min-width: 220px;
   padding: 6px;
-  background: #1c1c20;
+  background: #202020;
   border: 1px solid rgba(255,255,255,0.08);
   border-radius: 12px;
   box-shadow: 0 12px 32px rgba(0,0,0,0.45);
@@ -2483,3 +2495,23 @@ html, body, #root, .desktop-shell,
   margin: 4px 6px;
 }
 .ctx-menu .ctx-item.danger { color: #ff8a8a; }
+
+/* Dark theme: chat, code screen and right sidebar use #121212 (other parts stay #202020) */
+:root:not([data-theme="light"]) .chat-pane,
+:root:not([data-theme="light"]) .explorer,
+:root:not([data-theme="light"]) .explorer-content,
+:root:not([data-theme="light"]) .studio-home,
+:root:not([data-theme="light"]) .threadview,
+:root:not([data-theme="light"]) .composer-box,
+:root:not([data-theme="light"]) .files-panel,
+:root:not([data-theme="light"]) .terminal-panel,
+:root:not([data-theme="light"]) .changes-panel,
+:root:not([data-theme="light"]) .local-browser-shell,
+:root:not([data-theme="light"]) .local-browser-toolbar,
+:root:not([data-theme="light"]) .local-browser-stage,
+:root:not([data-theme="light"]) .md-code {
+  background: #121212;
+}
+:root:not([data-theme="light"]) .explorer-head {
+  background: color-mix(in srgb, #121212 55%, transparent);
+}

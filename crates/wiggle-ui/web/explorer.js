@@ -364,7 +364,7 @@ export function renderLocalBrowserHomeHtml(s) {
         <strong class="overview-card-title">AI Browser Automation (MCP)</strong>
         <span class="tab-badge" style="color:${pwMcp && pwMcp.enabled ? 'var(--ok)' : 'var(--faint)'}">${pwMcp ? (pwMcp.enabled ? 'Playwright ready' : 'Disabled') : 'Not set'}</span>
       </div>
-      <div class="overview-card-meta">Let the AI navigate, click, type, and inspect pages via open-source Playwright MCP or Chrome DevTools MCP. ${s.npxAvailable === false ? 'Install Node.js (npx) to enable local MCP servers.' : ''}</div>
+      <div class="overview-card-meta">Built-in agent browser is ready: the AI opens pages, searches, clicks, types, presses keys, and scrolls right here while the animated Wiggle cursor shows every action (no setup needed). Playwright MCP or Chrome DevTools MCP optionally add external browser sessions. ${s.npxAvailable === false ? 'Install Node.js (npx) to enable local MCP servers.' : ''}</div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px">
         <button type="button" class="btn" data-action="configure-ai-browser-mcp" data-kind="playwright">${pwMcp ? 'Reconfigure Playwright MCP' : 'Enable Playwright MCP'}</button>
         <button type="button" class="btn" data-action="configure-ai-browser-mcp" data-kind="chrome-devtools">${dtMcp ? 'Reconfigure Chrome DevTools' : 'Add Chrome DevTools MCP'}</button>

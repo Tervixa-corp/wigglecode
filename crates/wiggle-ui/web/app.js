@@ -1,4 +1,4 @@
-import { icon, logoMarkSvg, wiggleHeroSvg, wiggleBrandLockupHtml } from './icons.js';
+import { icon, wiggleBrandLockupHtml } from './icons.js';
 import { esc, renderTranscriptBlocks, renderFollowUpChips, buildConversationMarkdown, isSafeExternalUrl } from './markdown.js';
 import { renderExplorerBody, renderLocalBrowserSitesHtml, renderLocalBrowserHomeHtml } from './explorer.js';
 import { renderSettingsOverlay, renderSettingsNav, renderSettingsContentInner, renderModals } from './overlays.js';
@@ -61,11 +61,10 @@ function isInlineComposerCommand(rawText) {
 function formatModelDisplayLabel(raw) {
   const input = String(raw || '').trim();
   if (!input) return '';
-  const stripped = input
-    .replace(/^(?:(?:wiggle(?:\s+engine)?|kilo|opencode)\s*[\/·]\s*)+/i, '')
-    .replace(/^.*\s*\/\s*/, '')
-    .trim();
-  return stripped || input;
+  let out = input.replace(/^(?:(?:wiggle(?:\s+engine)?|kilo|opencode)\s*[\/·]\s*)+/i, '').trim();
+  // Strip at most a single leading provider/ slug (no spaces) so names like "Claude 3.7 (Thinking / Fast)" stay intact.
+  out = out.replace(/^[^\s\/]+\/\s*/, '').trim();
+  return out || input;
 }
 
 function isKiloModelId(rawId) {
@@ -598,6 +597,7 @@ let lastTranscriptSessionId = -1;
 let lastTranscriptItemCount = 0;
 let programmaticScrollUntil = 0;
 let isPatchingDom = false;
+let lastWindowControlAt = 0;
 let lastSyncedComposer = '';
 let prevModalKey = '';
 let prevThemeLight = null;
@@ -686,7 +686,7 @@ function ensureBrowserStageObserver() {
 function normalizeLocalBrowserUrl(raw) {
   const v = (raw || '').trim();
   if (!v) return '';
-  if (/^(https?|wiggle):\/\//i.test(v)) return v;
+  if (/^https?:\/\//i.test(v)) return v;
   if (!/\s/.test(v)) {
     if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/.*)?$/i.test(v)) return `http://${v}`;
     if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/.*)?$/.test(v)) return `http://${v}`;
@@ -1545,8 +1545,8 @@ function canMatchLiveChild(curNode, nextNode) {
     if (r1 === r2) return true;
     if (isLabelRole(r1) && isLabelRole(r2)) return true;
   }
-  const c1 = (curNode.className || '').split(/\s+/)[0] || '';
-  const c2 = (nextNode.className || '').split(/\s+/)[0] || '';
+  const c1 = (typeof curNode.className === 'string' ? curNode.className : (curNode.getAttribute?.('class') || '')).split(/\s+/)[0] || '';
+  const c2 = (typeof nextNode.className === 'string' ? nextNode.className : (nextNode.getAttribute?.('class') || '')).split(/\s+/)[0] || '';
   return c1 === c2;
 }
 
@@ -1783,7 +1783,8 @@ function reconcileActsRows(curList, nextList, turnKey) {
           !used.has(atIdx) &&
           atIdx.tagName === nextChild.tagName &&
           !atIdx.classList.contains('act-subgroup') &&
-          (atIdx.className.split(/\s+/)[0] || '') === (nextChild.className.split(/\s+/)[0] || '')
+          ((typeof atIdx.className === 'string' ? atIdx.className : (atIdx.getAttribute?.('class') || '')).split(/\s+/)[0] || '') ===
+            ((typeof nextChild.className === 'string' ? nextChild.className : (nextChild.getAttribute?.('class') || '')).split(/\s+/)[0] || '')
         ) {
           const atIdxId = getActRowId(atIdx);
           if (!rowId || !atIdxId || rowId === atIdxId) {
@@ -1830,7 +1831,8 @@ function getActsChildRole(el) {
   if (el.classList.contains('acts-list')) return 'list';
   if (el.classList.contains('acts-live-foot')) return 'live-foot';
   if (el.classList.contains('acts-files-bar') || el.classList.contains('files-changed-bar')) return 'files-bar';
-  return `other:${el.tagName}:${(el.className || '').split(/\s+/)[0] || ''}`;
+  const cls = typeof el.className === 'string' ? el.className : (el.getAttribute?.('class') || '');
+  return `other:${el.tagName}:${cls.split(/\s+/)[0] || ''}`;
 }
 
 function reconcileActsContainer(existing, nextNode, turnIdx) {
@@ -2059,13 +2061,6 @@ function patchTopBar(s) {
       ${wiggleBrandLockupHtml(19)}
     </button>
     <button type="button" class="icon-button quiet${s.sidebarOpen ? ' is-active' : ''}" data-action="toggle-sidebar" title="${s.sidebarOpen ? 'Collapse left sidebar (Ctrl+B)' : 'Expand left sidebar (Ctrl+B)'}" aria-label="${s.sidebarOpen ? 'Collapse left sidebar' : 'Expand left sidebar'}" aria-pressed="${s.sidebarOpen ? 'true' : 'false'}">${icon('panelLeft')}</button>
-    <button type="button" class="icon-button quiet" data-action="nav-back" ${s.canGoBack ? '' : 'disabled'} title="Back">${icon('arrowLeft')}</button>
-    <button type="button" class="icon-button quiet" data-action="nav-forward" ${s.canGoForward ? '' : 'disabled'} title="Forward">${icon('arrowRight')}</button>
-    ${codeMode ? `<button type="button" class="studio-breadcrumb-pill" data-action="${s.hasActiveProject ? 'pick-project' : 'open-new-project'}" title="${esc(s.hasActiveProject ? ((s.workspaceFull || s.workspace) + ' · Switch workspace') : 'Create or choose a project')}">
-      ${icon('folderOpen')}
-      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.hasActiveProject ? (s.workspace || 'Workspace') : 'New project')}</span>
-      ${s.hasActiveProject && s.branch ? `<span class="crumb-sep">/</span><span class="crumb-branch">${esc(s.branch)}</span>` : ''}
-    </button>` : ''}
     <div style="position:relative">
       <button type="button" class="studio-session-pill" data-action="toggle-thread-menu" title="${codeMode ? 'Open sessions & tabs' : 'Open chats'}">
         <span class="studio-status-dot${s.isBusy || activeTab.running ? ' busy' : hasErr ? ' error' : ''}"></span>
@@ -2241,19 +2236,23 @@ function renderSidebarUtils(s) {
 function patchSidebar(s) {
   const container = document.getElementById('left-sidebar-content');
   if (!container) return;
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
   if (!document.getElementById('sb-projects-slot')) {
-    container.innerHTML = `<div class="studio-drawer-head">
-        <span class="studio-drawer-title">Workspaces</span>
-        <button type="button" class="icon-button quiet" data-action="pick-project" title="Add or switch folder">${icon('folderPlus')}</button>
-        <button type="button" class="icon-button quiet" data-action="toggle-sidebar-search" title="Filter threads">${icon('search')}</button>
-        <button type="button" class="icon-button quiet" data-action="toggle-sidebar" title="Hide drawer (Ctrl+B)">${icon('x')}</button>
+    container.innerHTML = `<div id="sb-search-slot"></div>
+      <div class="studio-sidebar-actions">
+        <button type="button" class="studio-sidebar-action" data-action="new-session">
+          ${icon('filePen')}
+          <span class="studio-sidebar-action-label-new">${isChatMode ? 'New chat' : 'New thread'}</span>
+        </button>
+        <button type="button" class="studio-sidebar-action" data-action="open-new-project">
+          ${icon('folderPlus')}
+          <span>New project</span>
+        </button>
+        <button type="button" class="studio-sidebar-action" data-action="toggle-sidebar-search">
+          ${icon('search')}
+          <span>Search</span>
+        </button>
       </div>
-      <div id="sb-search-slot"></div>
-      <button type="button" class="studio-new-thread-btn" data-action="new-session">
-        ${icon('plus')}
-        <span>New thread</span>
-        <kbd class="wiggle-kbd">Ctrl N</kbd>
-      </button>
       <div class="studio-drawer-scroll">
         <div id="sb-projects-slot"></div>
       </div>
@@ -2274,12 +2273,7 @@ function patchSidebar(s) {
       </div>`;
   }
 
-  const isChatMode = (s.codeChatMode ?? 0) === 1;
-  const drawerTitleEl = container.querySelector('.studio-drawer-title');
-  if (drawerTitleEl) drawerTitleEl.textContent = isChatMode ? 'Chats' : 'Workspaces';
-  const pickFolderBtn = container.querySelector('[data-action="pick-project"]');
-  if (pickFolderBtn) pickFolderBtn.style.display = isChatMode ? 'none' : '';
-  const newBtnSpan = container.querySelector('.studio-new-thread-btn span');
+  const newBtnSpan = container.querySelector('.studio-sidebar-action-label-new');
   if (newBtnSpan) newBtnSpan.textContent = isChatMode ? 'New chat' : 'New thread';
 
   const showSearch = sidebarSearchOpen || Boolean((s.query || '').trim());
@@ -2809,18 +2803,18 @@ function modelBrandIcon(val, label) {
   const activeStop = chatEffortStops[activeStopIdx] || chatEffortStops[0];
   const activeRatio = activeStopIdx / (chatEffortStops.length - 1);
   const thumbLeft = `calc(19px + (100% - 38px) * ${activeRatio.toFixed(4)})`;
-  const fillPct = activeStopIdx === 0 ? 0 : Math.round(activeRatio * 100);
   const chatEffortPop = isChatMode && localPop.effortMenu
     ? `<div class="chat-effort-popover" data-pop-key="effortMenu">
         <div class="chat-effort-head">
           <span class="chat-effort-title" style="color:${activeStop.color}">${esc(activeStop.label)}</span>
         </div>
         <div class="chat-effort-track" role="radiogroup" aria-label="Effort level">
-          <div class="chat-effort-fill" style="width:${fillPct}%"></div>
+          <div class="chat-effort-fill" style="width:${activeStopIdx === 0 ? '0px' : thumbLeft}"></div>
           ${chatEffortStops.map((st, idx) => {
-            const pct = (idx / (chatEffortStops.length - 1)) * 100;
+            const ratio = idx / (chatEffortStops.length - 1);
+            const stopLeft = `calc(19px + (100% - 38px) * ${ratio.toFixed(4)})`;
             const isSel = idx === activeStopIdx;
-            return `<button type="button" class="chat-effort-stop${isSel ? ' is-active' : ''}" role="radio" aria-checked="${isSel ? 'true' : 'false'}" style="left:${pct}%" data-action="select-effort" data-val="${esc(st.value)}" title="${esc(st.label)}">
+            return `<button type="button" class="chat-effort-stop${isSel ? ' is-active' : ''}" role="radio" aria-checked="${isSel ? 'true' : 'false'}" style="left:${stopLeft}" data-action="select-effort" data-val="${esc(st.value)}" title="${esc(st.label)}">
               <span class="chat-effort-dot"></span>
             </button>`;
           }).join('')}
@@ -2938,6 +2932,9 @@ function updateComposerStatusSlot(_s) {
 function patchThreadRibbon(s) {
   const ribbonSlot = document.getElementById('thread-ribbon-slot');
   if (!ribbonSlot) return;
+  // Top tab bar removed per user request.
+  if (ribbonSlot.innerHTML !== '') ribbonSlot.innerHTML = '';
+  return;
   const openTabs = s.openTabs || [];
   const nextIds = new Set(openTabs.map((t) => String(t.sessionId)));
   const prevRibbon = ribbonSlot.querySelector('.studio-thread-ribbon');
@@ -2997,8 +2994,7 @@ function patchChatPane(s, { animateNewMsgs = false } = {}) {
   }
 
   if (!document.getElementById('transcript-messages')) {
-    slot.innerHTML = `<div id="thread-ribbon-slot"></div>
-      <div class="threadview" style="display:flex;flex:1;flex-direction:column;min-height:0">
+    slot.innerHTML = `<div class="threadview" style="display:flex;flex:1;flex-direction:column;min-height:0">
         <div class="thread-transcript">
           <div id="transcript-messages" class="messages"></div>
         </div>
@@ -3147,26 +3143,26 @@ function wireChatEffortSlider(popEl) {
   const stopBtns = Array.from(track.querySelectorAll('.chat-effort-stop'));
   const lblBtns = Array.from(popEl.querySelectorAll('.chat-effort-lbl'));
 
+  const curEffLow = String(currentState?.effortLabel || 'Instant').toLowerCase();
+  let lastIdx = Math.max(0, stops.findIndex((st) => st.label.toLowerCase() === curEffLow || st.value === curEffLow));
   let dragging = false;
-  let lastIdx = -1;
 
-  const stopFromClientX = (clientX) => {
+  const TRACK_INSET = 19;
+  const ratioFromClientX = (clientX) => {
     const rect = track.getBoundingClientRect();
-    if (!rect.width) return 0;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return Math.round(ratio * (stops.length - 1));
+    const usable = Math.max(1, rect.width - TRACK_INSET * 2);
+    return Math.max(0, Math.min(1, (clientX - rect.left - TRACK_INSET) / usable));
   };
+  const stopFromClientX = (clientX) => Math.round(ratioFromClientX(clientX) * (stops.length - 1));
 
   const previewIdx = (idx, ratioOverride) => {
     const st = stops[idx] || stops[0];
     const ratio = ratioOverride != null
       ? Math.max(0, Math.min(1, ratioOverride))
       : (idx / (stops.length - 1));
-    const pct = ratioOverride != null
-      ? ratio * 100
-      : (idx === 0 ? 0 : Math.round(ratio * 100));
-    if (fill) fill.style.width = `${pct}%`;
-    if (thumb) thumb.style.left = `calc(19px + (100% - 38px) * ${ratio.toFixed(4)})`;
+    const pos = `calc(${TRACK_INSET}px + (100% - ${TRACK_INSET * 2}px) * ${ratio.toFixed(4)})`;
+    if (fill) fill.style.width = ratio === 0 ? '0px' : pos;
+    if (thumb) thumb.style.left = pos;
     if (title) {
       title.textContent = st.label;
       title.style.color = st.color;
@@ -3191,25 +3187,21 @@ function wireChatEffortSlider(popEl) {
   track.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     e.preventDefault();
+    e.stopPropagation();
     dragging = true;
     track.classList.add('is-dragging');
     try { track.setPointerCapture(e.pointerId); } catch {}
-    const rect = track.getBoundingClientRect();
-    const ratio = rect.width ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
-    const idx = Math.round(ratio * (stops.length - 1));
-    previewIdx(idx, ratio);
-    lastIdx = -1;
+    const ratio = ratioFromClientX(e.clientX);
+    previewIdx(Math.round(ratio * (stops.length - 1)), ratio);
   });
 
   track.addEventListener('pointermove', (e) => {
     if (!dragging) return;
-    const rect = track.getBoundingClientRect();
-    const ratio = rect.width ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
-    const idx = Math.round(ratio * (stops.length - 1));
-    previewIdx(idx, ratio);
+    const ratio = ratioFromClientX(e.clientX);
+    previewIdx(Math.round(ratio * (stops.length - 1)), ratio);
   });
 
-  const endDrag = (e) => {
+  const finishDrag = (e) => {
     if (!dragging) return;
     dragging = false;
     track.classList.remove('is-dragging');
@@ -3217,8 +3209,18 @@ function wireChatEffortSlider(popEl) {
     commitIdx(stopFromClientX(e.clientX));
   };
 
-  track.addEventListener('pointerup', endDrag);
-  track.addEventListener('pointercancel', endDrag);
+  const cancelDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    track.classList.remove('is-dragging');
+    try { track.releasePointerCapture(e.pointerId); } catch {}
+    // Revert preview on pointercancel rather than committing a bogus position.
+    previewIdx(lastIdx, null);
+  };
+
+  track.addEventListener('pointerup', finishDrag);
+  track.addEventListener('pointercancel', cancelDrag);
+  track.addEventListener('click', (e) => e.stopPropagation());
 }
 
 function wireModelPickerHover(pickerEl) {
@@ -3343,7 +3345,27 @@ function choreographHomeHub() {
   );
 }
 
+function syncPaneResizeHandle() {
+  const panes = document.querySelector('.studio-panes');
+  const handle = panes ? panes.querySelector(':scope > .pane-resize-handle') : null;
+  const explorer = document.getElementById('right-explorer-el');
+  if (!panes || !handle) return;
+  if (!explorer || explorer.classList.contains('collapsed')) {
+    handle.style.display = 'none';
+    return;
+  }
+  const pRect = panes.getBoundingClientRect();
+  const eRect = explorer.getBoundingClientRect();
+  if (pRect.width <= 0 || eRect.width <= 0) {
+    handle.style.display = 'none';
+    return;
+  }
+  handle.style.display = '';
+  handle.style.left = `${eRect.left - pRect.left - 11}px`;
+}
+
 function syncMorphIndicators(animate = true) {
+  syncPaneResizeHandle();
   morphPillGroup('dock-top', document.querySelector('[data-morph-group="dock-top"]'), document.querySelector('[data-morph-group="dock-top"] .studio-dock-btn.is-active'), animate);
   morphPillGroup('topbar-mode', document.querySelector('#tb-controls-slot .mode-pills'), document.querySelector('#tb-controls-slot .mode-pill.active'), animate);
   morphPillGroup('composer-mode', document.querySelector('#composer-agent-slot .mode-pills'), document.querySelector('#composer-agent-slot .mode-pill.active'), animate);
@@ -3375,19 +3397,21 @@ function render(s) {
   if (typeof window.__wiggleSyncSplashBoot === 'function') {
     window.__wiggleSyncSplashBoot(s);
   }
-  applyRootAttributes(s);
-
-  const root = document.getElementById('root');
-  if (!root) return;
 
   const isLightNow = Boolean(s.isLight);
   const themeSwitched = prevThemeLight !== null && prevThemeLight !== isLightNow;
   prevThemeLight = isLightNow;
 
-  const nextPops = collectOpenPops(s);
-  captureClosingPopGhosts(nextPops);
+  const doRender = () => {
+    applyRootAttributes(s);
 
-  const firstShellMount = !document.getElementById('topbar-slot');
+    const root = document.getElementById('root');
+    if (!root) return;
+
+    const nextPops = collectOpenPops(s);
+    captureClosingPopGhosts(nextPops);
+
+    const firstShellMount = !document.getElementById('topbar-slot');
   if (firstShellMount) {
     root.innerHTML = `<div class="studio-shell matte-controls" data-window-controls="" data-explorer="${s.auxOpen ? 'open' : 'collapsed'}" data-sidebar-collapsed="${s.sidebarOpen ? 'false' : 'true'}">
         <div id="topbar-slot"></div>
@@ -3407,7 +3431,6 @@ function render(s) {
     if (shell) {
       shell.setAttribute('data-explorer', s.auxOpen ? 'open' : 'collapsed');
       shell.setAttribute('data-sidebar-collapsed', s.sidebarOpen ? 'false' : 'true');
-      if (themeSwitched) playThemeMorph(shell);
     }
   }
 
@@ -3440,10 +3463,10 @@ function render(s) {
       frameContent.innerHTML = `<div class="studio-panes">
         <section id="chat-pane-slot" class="chat-pane"></section>
         <aside id="right-explorer-el" class="explorer">
-          <div class="pane-resize-handle"></div>
           <div id="explorer-head-slot" class="explorer-head"></div>
           <div id="explorer-body" class="explorer-content"></div>
         </aside>
+        <div class="pane-resize-handle"></div>
       </div>`;
       wireDrawerBoundsSync();
     }
@@ -3604,10 +3627,20 @@ function render(s) {
         const c = modalsSlot.querySelector(curSel);
         if (n && c && c.innerHTML !== n.innerHTML) c.innerHTML = n.innerHTML;
       }
+      const nextPanel = tpl.content.querySelector('.upd-modal-panel');
+      const curPanel = modalsSlot.querySelector('.upd-modal-panel');
+      if (nextPanel && curPanel) {
+        const nextLabel = nextPanel.getAttribute('aria-label') || '';
+        if (nextLabel && curPanel.getAttribute('aria-label') !== nextLabel) {
+          curPanel.setAttribute('aria-label', nextLabel);
+        }
+      }
       const nextNotes = tpl.content.querySelector('.upd-notes-wrap');
       const curNotes = modalsSlot.querySelector('.upd-notes-wrap');
       const curBody = modalsSlot.querySelector('.upd-modal-body');
-      if (nextNotes && !curNotes && curBody) {
+      if (nextNotes && curNotes) {
+        if (curNotes.innerHTML !== nextNotes.innerHTML) curNotes.innerHTML = nextNotes.innerHTML;
+      } else if (nextNotes && !curNotes && curBody) {
         curBody.appendChild(nextNotes);
       } else if (!nextNotes && curNotes) {
         curNotes.remove();
@@ -3712,6 +3745,176 @@ function render(s) {
   } else {
     transcriptPinnedBottom = true;
   }
+  };
+
+  if (themeSwitched && typeof document.startViewTransition === 'function' && !prefersReducedMotion()) {
+    try {
+      const origin = window.__themeOrigin || { x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight / 2) };
+      const transition = document.startViewTransition(() => { doRender(); });
+      transition.ready.then(() => {
+        const w = window.innerWidth, h = window.innerHeight;
+        const ox = origin.x, oy = origin.y;
+        const maxR = Math.ceil(Math.hypot(Math.max(ox, w - ox), Math.max(oy, h - oy))) + 10;
+        // Functional reveal: circle grows from origin (reliable).
+        document.documentElement.animate(
+          [
+            { clipPath: `circle(0px at ${ox}px ${oy}px)` },
+            { clipPath: `circle(${maxR}px at ${ox}px ${oy}px)` }
+          ],
+          { duration: 1100, easing: 'cubic-bezier(0.1, 0.7, 0.2, 1)', pseudoElement: '::view-transition-new(root)' }
+        );
+
+        // 3D venom torus ring expanding from origin, rendered with WebGL2 (real 3D lighting).
+        try {
+          const dialog = document.createElement('div');
+          dialog.setAttribute('popover', 'manual');
+          dialog.style.cssText = 'position:fixed;inset:0;margin:0;border:0;padding:0;background:transparent;pointer-events:none;';
+          const cvs = document.createElement('canvas');
+          cvs.style.cssText = 'width:100%;height:100%;display:block;';
+          dialog.appendChild(cvs);
+          document.body.appendChild(dialog);
+          try { dialog.showPopover(); } catch (e) {}
+          const dpr = window.devicePixelRatio || 1;
+          const cw = w, ch = h;
+          cvs.width = Math.round(cw * dpr);
+          cvs.height = Math.round(ch * dpr);
+          const gl = cvs.getContext('webgl2', { alpha: true, antialias: true });
+          if (!gl) throw new Error('no webgl2');
+          gl.viewport(0, 0, cvs.width, cvs.height);
+          gl.enable(gl.DEPTH_TEST);
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+          const VERT = `#version 300 es
+          in float aU;
+          in float aV;
+          uniform float uMajor;
+          uniform float uMinor;
+          uniform float uTime;
+          uniform mat4 uMVP;
+          out vec3 vNorm;
+          out vec3 vPos;
+          void main(){
+            float cu=cos(aU), su=sin(aU);
+            float cv=cos(aV), sv=sin(aV);
+            float mr = uMinor;
+            vec3 p = vec3((uMajor + mr*cv)*cu, (uMajor + mr*cv)*su, mr*sv);
+            vec3 n = vec3(cv*cu, cv*su, sv);
+            vPos = p;
+            vNorm = n;
+            gl_Position = uMVP * vec4(p, 1.0);
+          }`;
+          const FRAG = `#version 300 es
+          precision highp float;
+          in vec3 vNorm;
+          in vec3 vPos;
+          uniform float uOpacity;
+          out vec4 outColor;
+          void main(){
+            vec3 n = normalize(vNorm);
+            vec3 L = normalize(vec3(0.4, 0.6, 0.8));
+            float diff = max(dot(n, L), 0.0);
+            vec3 col = vec3(0.05, 0.05, 0.06);
+            col += vec3(0.12) * diff;
+            outColor = vec4(col, uOpacity);
+          }`;
+          function compile(type, src){ const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s); if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+          const prog = gl.createProgram();
+          gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
+          gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+          gl.linkProgram(prog);
+          if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+          gl.useProgram(prog);
+
+          // torus geometry
+          const majorSegs = 96, minorSegs = 24;
+          const uArr = [], vArr = [], idx = [];
+          for (let i = 0; i <= majorSegs; i++) {
+            for (let j = 0; j <= minorSegs; j++) {
+              uArr.push((i / majorSegs) * Math.PI * 2);
+              vArr.push((j / minorSegs) * Math.PI * 2);
+            }
+          }
+          for (let i = 0; i < majorSegs; i++) {
+            for (let j = 0; j < minorSegs; j++) {
+              const a = i * (minorSegs + 1) + j;
+              const b = a + (minorSegs + 1);
+              const c = a + 1;
+              const d = b + 1;
+              idx.push(a, b, c, c, b, d);
+            }
+          }
+          const uBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, uBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(uArr), gl.STATIC_DRAW);
+          const locU = gl.getAttribLocation(prog, 'aU'); gl.enableVertexAttribArray(locU); gl.vertexAttribPointer(locU, 1, gl.FLOAT, false, 0, 0);
+          const vBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vArr), gl.STATIC_DRAW);
+          const locV = gl.getAttribLocation(prog, 'aV'); gl.enableVertexAttribArray(locV); gl.vertexAttribPointer(locV, 1, gl.FLOAT, false, 0, 0);
+          const iBuf = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+
+          const locMajor = gl.getUniformLocation(prog, 'uMajor');
+          const locMinor = gl.getUniformLocation(prog, 'uMinor');
+          const locTime = gl.getUniformLocation(prog, 'uTime');
+          const locMVP = gl.getUniformLocation(prog, 'uMVP');
+          const locOpacity = gl.getUniformLocation(prog, 'uOpacity');
+
+          // orthographic MVP: world units = css pixels, origin at (ox,oy) -> center
+          function buildMVP() {
+            const cx = cw / 2, cy = ch / 2;
+            // map origin (ox,oy) to (0,0) in clip space
+            const sx = 2 / cw, sy = 2 / ch;
+            // translate so origin is center: point (px,py) -> ((px-ox)*sx, -(py-oy)*sy)
+            const m = new Float32Array(16);
+            // column-major
+            m[0] = sx; m[1] = 0; m[2] = 0; m[3] = 0;
+            m[4] = 0; m[5] = -sy; m[6] = 0; m[7] = 0;
+            m[8] = 0; m[9] = 0; m[10] = 1; m[11] = 0;
+            m[12] = ox * sx - 1; m[13] = 1 - oy * sy; m[14] = 0; m[15] = 1;
+            return m;
+          }
+          const mvp = buildMVP();
+          gl.uniformMatrix4fv(locMVP, false, mvp);
+          const minorRadius = Math.max(22, Math.min(40, Math.min(cw, ch) * 0.035));
+          gl.uniform1f(locMinor, minorRadius);
+
+          const dur = 1100;
+          const animStart = performance.now();
+          let raf;
+          function ease(t) { return 1 - Math.pow(1 - t, 3); }
+          function frame(now) {
+            const t = Math.min(1, (now - animStart) / dur);
+            const e = ease(t);
+            const R = maxR * e;
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            gl.uniform1f(locMajor, Math.max(0.001, R));
+            gl.uniform1f(locMinor, minorRadius);
+            gl.uniform1f(locTime, (now - animStart) / 1000);
+            gl.uniform1f(locOpacity, 1.0 - Math.max(0, (t - 0.75) / 0.25));
+            gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_INT, 0);
+            if (t < 1) {
+              raf = requestAnimationFrame(frame);
+            } else {
+              let fStart = performance.now();
+              function fade(now) {
+                const ft = Math.min(1, (now - fStart) / 300);
+                cvs.style.opacity = String(1 - ft);
+                if (ft < 1) requestAnimationFrame(fade);
+                else { try { dialog.hidePopover(); } catch (e) {} dialog.remove(); }
+              }
+              requestAnimationFrame(fade);
+            }
+          }
+          raf = requestAnimationFrame(frame);
+        } catch (err) {
+          console.error('venom 3d torus failed', err);
+        }
+      }).catch(() => {});
+      return;
+    } catch (err) {
+      console.error('theme spread transition failed', err);
+    }
+  }
+
+  doRender();
 }
 
 window.__wiggleRender = function (snapshot) {
@@ -3728,6 +3931,17 @@ document.addEventListener('mousedown', (e) => {
     explorerResize = { startX: e.clientX, startW: currentW };
     const shell = document.querySelector('.studio-shell');
     if (shell) shell.setAttribute('data-resizing', 'true');
+    return;
+  }
+  const winBtn = e.target.closest('[data-action="win-min"], [data-action="win-max"], [data-action="win-close"]');
+  if (winBtn) {
+    const action = winBtn.getAttribute('data-action');
+    lastWindowControlAt = Date.now();
+    if (action === 'win-min') callRust('minimize');
+    else if (action === 'win-max') callRust('toggle_maximize');
+    else if (action === 'win-close') callRust('close_app');
+    e.preventDefault();
+    e.stopPropagation();
     return;
   }
   const drag = e.target.closest('[data-drag-strip]');
@@ -3747,6 +3961,7 @@ document.addEventListener('mousemove', (e) => {
   const next = Math.min(maxW, Math.max(280, explorerResize.startW + delta));
   document.documentElement.style.setProperty('--explorer-width', `${next}px`);
   if (currentState) syncNativeBrowserBounds(currentState);
+  syncPaneResizeHandle();
   syncMorphIndicators(false);
 });
 
@@ -3802,6 +4017,12 @@ document.addEventListener('click', (e) => {
 
   const insidePopover = Boolean(e.target.closest('.header-menu, .agent-menu, .effort-menu, .chat-effort-popover, .context-popover, .workspace-panel'));
   const btn = e.target.closest('[data-action]');
+  if (btn) {
+    try {
+      const _r = btn.getBoundingClientRect();
+      window.__themeOrigin = { x: Math.round(_r.left + _r.width / 2), y: Math.round(_r.top + _r.height / 2) };
+    } catch {}
+  }
   if (!btn) {
     if (!insidePopover) {
       const anyOpen = Object.values(localPop).some(Boolean);
@@ -3822,9 +4043,9 @@ document.addEventListener('click', (e) => {
   }
 
   switch (action) {
-    case 'win-min': callRust('minimize'); break;
-    case 'win-max': callRust('toggle_maximize'); break;
-    case 'win-close': callRust('close_app'); break;
+    case 'win-min': if (Date.now() - lastWindowControlAt < 500) break; callRust('minimize'); break;
+    case 'win-max': if (Date.now() - lastWindowControlAt < 500) break; callRust('toggle_maximize'); break;
+    case 'win-close': if (Date.now() - lastWindowControlAt < 500) break; callRust('close_app'); break;
     case 'toggle-sidebar':
       if (currentState.settingsOpen) {
         setProp('settingsOpen', false);
@@ -3833,8 +4054,6 @@ document.addEventListener('click', (e) => {
         setProp('sidebarOpen', !currentState.sidebarOpen);
       }
       break;
-    case 'nav-back': callRust('nav_back'); break;
-    case 'nav-forward': callRust('nav_forward'); break;
     case 'set-code-chat': callRust('toggle_code_chat_mode', [Number(btn.getAttribute('data-val'))]); break;
     case 'toggle-aux': callRust('toggle_aux_panel'); break;
     case 'switch-right-tab': {
@@ -4333,7 +4552,9 @@ document.addEventListener('click', (e) => {
       break;
     }
     case 'browser-open-external': {
-      if (localBrowser.url) callRust('open_external', [localBrowser.url]);
+      if (localBrowser.url && isSafeExternalUrl(localBrowser.url)) {
+        callRust('open_external', [localBrowser.url]);
+      }
       break;
     }
     case 'configure-ai-browser-mcp': {

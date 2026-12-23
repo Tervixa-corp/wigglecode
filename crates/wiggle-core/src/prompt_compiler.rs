@@ -57,7 +57,13 @@ impl PromptCompiler {
                     injected_memories = hits.len();
                     let lines: Vec<String> = hits
                         .iter()
-                        .map(|h| format!("- [{}] {}", h.entry.category.as_str(), h.entry.content))
+                        .map(|h| {
+                            format!(
+                                "- [{}] {}",
+                                escape_xml_attr(h.entry.category.as_str()),
+                                escape_xml_text(&h.entry.content, 1000)
+                            )
+                        })
                         .collect();
                     system_sections.push(format!(
                         "<personal_context>\n{}\n</personal_context>",
@@ -76,7 +82,9 @@ impl PromptCompiler {
                 if !trimmed.is_empty() {
                     project_instruction_files.push(fname.to_string());
                     system_sections.push(format!(
-                        "<project_instructions file=\"{fname}\">\n{trimmed}\n</project_instructions>"
+                        "<project_instructions file=\"{}\">\n{}\n</project_instructions>",
+                        escape_xml_attr(fname),
+                        escape_xml_text(trimmed, 16_000)
                     ));
                 }
             }
@@ -91,7 +99,8 @@ impl PromptCompiler {
                 matched_skills.push(s.name.clone());
                 skill_blocks.push(format!(
                     "<skill name=\"{}\">\n{}\n</skill>",
-                    s.name, s.body
+                    escape_xml_attr(&s.name),
+                    escape_xml_text(&s.body, 8_000)
                 ));
             }
             system_sections.push(format!(
@@ -125,10 +134,8 @@ impl PromptCompiler {
 
         // Stage 7: Task Decomposition & Agent Routing
         let lower = transformed_prompt.to_lowercase();
-        let route = if lower.starts_with("/swarm")
-            || lower.contains("parallel agents")
-            || lower.contains("multi-agent")
-        {
+        let is_swarm_cmd = lower == "/swarm" || lower.starts_with("/swarm ");
+        let route = if is_swarm_cmd || lower.contains("use parallel agents") {
             ExecutionRoute::ParallelSwarm
         } else {
             ExecutionRoute::SingleAgent
@@ -146,15 +153,38 @@ impl PromptCompiler {
     }
 }
 
+fn escape_xml_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_xml_text(s: &str, max_chars: usize) -> String {
+    let truncated: String = if s.chars().count() > max_chars {
+        let mut t: String = s.chars().take(max_chars).collect();
+        t.push_str("\n…[truncated]");
+        t
+    } else {
+        s.to_string()
+    };
+    truncated
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn expand_slash_command(input: &str) -> String {
     let trimmed = input.trim();
-    if let Some(rest) = trimmed.strip_prefix("/review") {
+    if trimmed == "/review" || trimmed.starts_with("/review ") {
+        let rest = trimmed.strip_prefix("/review").unwrap_or("").trim();
         format!(
-            "Perform a thorough engineering code review focusing on correctness, security, and tests. {}",
-            rest.trim()
+            "Perform a thorough engineering code review focusing on correctness, security, and tests. {rest}"
         )
-    } else if let Some(rest) = trimmed.strip_prefix("/compact") {
-        format!("Summarize the key decisions and current state concisely. {}", rest.trim())
+    } else if trimmed == "/compact" || trimmed.starts_with("/compact ") {
+        let rest = trimmed.strip_prefix("/compact").unwrap_or("").trim();
+        format!("Summarize the key decisions and current state concisely. {rest}")
     } else {
         trimmed.to_string()
     }

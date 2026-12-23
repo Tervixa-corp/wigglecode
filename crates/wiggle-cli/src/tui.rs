@@ -1,5 +1,5 @@
 use crossterm::{
-    event::{self, Event, KeyCode, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -24,10 +24,20 @@ use wiggle_core::{
 };
 use wiggle_memory::{MemoryExtractor, MemoryStore};
 
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    }
+}
+
 pub async fn run_tui(workspace: &Path) -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    let _term_guard = TerminalGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -101,13 +111,21 @@ pub async fn run_tui(workspace: &Path) -> anyhow::Result<()> {
 
         if event::poll(std::time::Duration::from_millis(80))? {
             if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
                 if key.code == KeyCode::Esc
                     || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
                 {
                     break;
                 }
                 match key.code {
-                    KeyCode::Char(c) => input.push(c),
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        input.push(c)
+                    }
                     KeyCode::Backspace => {
                         input.pop();
                     }
@@ -192,8 +210,7 @@ pub async fn run_tui(workspace: &Path) -> anyhow::Result<()> {
         }
     }
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    drop(_term_guard);
     terminal.show_cursor()?;
     Ok(())
 }

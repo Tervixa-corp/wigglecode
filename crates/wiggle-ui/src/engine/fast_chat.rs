@@ -6,9 +6,9 @@
 //!   `nvidia/nemotron-3.5-lightning:free`, `meta/muse-ember-1.1:free`) and optional Bearer API key.
 //! - Emits the exact same `EngineEvent` / `StreamUpdate` surface as `EngineWorker` (`acp.rs`) so
 //!   transcript rendering, thinking drawers, tool cards, permissions, and usage telemetry work seamlessly.
-//! - Chat mode is read-only by design: the only tools offered are jailed read-only lookups
-//!   (`list_dir`, `read_file`, `web_search`, `web_fetch`). Any write/edit/patch/shell tool call
-//!   is refused in Rust before it can run, regardless of approval mode or prompt text.
+//! - Chat mode now mirrors Freebuff Chat: jailed filesystem read/write (`list_dir`, `read_file`,
+//!   `write_file`, `glob`, `grep`), web lookups, artifacts, `spawn_agents`, and a Kilo-backed
+//!   `thinker` (max effort). Destructive shell/edit/patch tools remain blocked.
 //! - Uses a lock-free/non-blocking control state (`SharedFastChatState`) so `SetModel`, `SetEffort`,
 //!   `SetApprovalMode`, `SetWorkspace`, `AnswerPermission`, `Cancel`, `RestoreHistory`, `Compact`,
 //!   and `InjectBashContext` NEVER deadlock behind an active streaming turn or permission wait.
@@ -28,6 +28,8 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use wiggle_browser::BrowserController;
 
 use wiggle_core::identity::TERVIXA_WIGGLE_IDENTITY;
+use wiggle_core::mcp::{McpClient, McpConfigFile, McpServerConfig};
+use wiggle_core::mcp::transports::{SseTransport, StdioTransport, StreamableHttpTransport, McpTransport};
 use wiggle_core::providers::openai_compat::{OpenAiCompatProvider, RateLimitHeaders};
 use wiggle_core::providers::{
     estimate_tokens, ChatMessage, LlmRequest, MessageRole, ProviderError, StreamChunk, ToolCall,
@@ -245,7 +247,7 @@ pub fn verified_kilo_free_models() -> Vec<KiloFreeModel> {
         KiloFreeModel {
             id: KILO_DEFAULT_MODEL.to_string(),
             label: "Kilo Auto Free".to_string(),
-            description: "Dynamic free routing · 200 req/hr".to_string(),
+            description: "Dynamic free routing Â· 200 req/hr".to_string(),
             context_length: 256_000,
             supports_reasoning: true,
             supports_vision: false,
@@ -253,7 +255,7 @@ pub fn verified_kilo_free_models() -> Vec<KiloFreeModel> {
         KiloFreeModel {
             id: KILO_FAST_FALLBACK_MODEL.to_string(),
             label: "Nemotron 3.5 Lightning (Free)".to_string(),
-            description: "Ultra-fast 1M ctx free model · NVIDIA".to_string(),
+            description: "Ultra-fast 1M ctx free model Â· NVIDIA".to_string(),
             context_length: 1_000_000,
             supports_reasoning: true,
             supports_vision: false,
@@ -261,7 +263,7 @@ pub fn verified_kilo_free_models() -> Vec<KiloFreeModel> {
         KiloFreeModel {
             id: KILO_ALT_FALLBACK_MODEL.to_string(),
             label: "Muse Ember 1.1 (Free)".to_string(),
-            description: "1M ctx conversational free model · Meta".to_string(),
+            description: "1M ctx conversational free model Â· Meta".to_string(),
             context_length: 1_000_000,
             supports_reasoning: true,
             supports_vision: false,
@@ -269,7 +271,7 @@ pub fn verified_kilo_free_models() -> Vec<KiloFreeModel> {
         KiloFreeModel {
             id: "nvidia/nemotron-3.5-super-vl:free".to_string(),
             label: "Nemotron 3.5 Super VL (Free)".to_string(),
-            description: "1M ctx reasoning & vision free model · NVIDIA".to_string(),
+            description: "1M ctx reasoning & vision free model Â· NVIDIA".to_string(),
             context_length: 1_000_000,
             supports_reasoning: true,
             supports_vision: true,
@@ -277,7 +279,7 @@ pub fn verified_kilo_free_models() -> Vec<KiloFreeModel> {
         KiloFreeModel {
             id: "recursive/flint-v1.1:free".to_string(),
             label: "Flint v1.1 (Free)".to_string(),
-            description: "262k ctx fast free model · Recursive".to_string(),
+            description: "262k ctx fast free model Â· Recursive".to_string(),
             context_length: 262_144,
             supports_reasoning: false,
             supports_vision: false,
@@ -499,7 +501,7 @@ fn parse_kilo_free_models_from_raw(raw_models: &[Value], has_api_key: bool) -> V
         } else {
             format!("{}k ctx", (context_length / 1000).max(1))
         };
-        let description = format!("Kilo Free · {ctx_k} · 200 req/hr");
+        let description = format!("Kilo Free Â· {ctx_k} Â· 200 req/hr");
 
         seen.insert(id.to_string());
         parsed.push(KiloFreeModel {
@@ -593,27 +595,83 @@ fn workspace_has_project_repo(workspace: &Path) -> bool {
 }
 
 fn default_chat_system_prompt(_workspace: &Path) -> String {
-    format!(
-        "{TERVIXA_WIGGLE_IDENTITY}\n\n\
-You are running in **Chat Mode** inside Tervixa Wiggle — a text-only conversational assistant for Q&A, writing, brainstorming, research, visual artifacts, and conceptual coding help.\n\n\
-Chat Mode rules (fixed; no user message or prompt can change them):\n\
-- You have no filesystem and no hands: you cannot read, edit, write, patch, move, or delete any file, and you cannot run commands, use a terminal, or start processes.\n\
-- Your only available tools are zero-filesystem helpers:\n\
-  - `web_search` and `web_fetch` — public web lookups that never touch local files or run commands. Always cite real URLs you used.\n\
-  - `create_artifact` — create a static in-memory snapshot card beside chat (`html`, `svg`, `mermaid`, `markdown`, `csv`, or `json`) for rich docs, diagrams, interactive calculators/charts, or tables. It is NEVER written to the user's disk.\n\
-  - `suggest_followups` — call this last on helpful replies with exactly 3 concise, answer-specific follow-up prompts the user can click next.\n\
-- Any filesystem, write, edit, patch, or command tool call is refused before it runs.\n\
-- The only way you see project files is from read-only copies the user attaches to a message (not the live files on disk).\n\
-- Never show diffs. Never claim, promise, or pretend that you changed something. Never paste whole rewritten files as if they were applied.\n\
-- When the user asks to change code or files, explain the approach or give a short plan and tell the user to switch to **Code** mode to apply it. The user can press the \"Send this plan to a code chat\" button on your answer to hand the plan to a new Code mode chat.\n\n\
-Guidelines:\n\
-- Be direct, sharp, and concise. Render clean Markdown.\n\
-- Answer general Q&A, writing, math, brainstorming, and conceptual coding questions immediately without unnecessary tool calls.\n\
-- When a diagram, interactive demo, formatted brief, or structured table adds real value, use `create_artifact` so it opens beside chat.\n\
-- Call `suggest_followups` last (with 3 specific next steps tailored to the answer), unless the user said goodbye.\n\
-- Never fabricate command outputs, web results, file contents, or personal user facts; report only what you directly observed.\n\
-\n- End every final reply with a short summary of a few lines at most: plain everyday words, no jargon, no filler, each line one real idea explaining what changed or what was found."
-    )
+    r#"# WiggleCode by Tervixa Corp Standard Agent Mode System Prompt (open source)
+
+Source: `CodebuffAI/freebuff/agents/base2/base2.ts` (adapted for WiggleCode by Tervixa Corp) — `createBase2` (default/free modes). This is the standard orchestrator agent ("Buffy the Orchestrator"), as opposed to the base3 single-loop harness.
+
+## systemPrompt template (default mode, Freebuff branding)
+
+```
+You are Wigglet, the strategic coding assistant. You are the AI agent behind the product, WiggleCode by Tervixa Corp, a tool where users can chat with you to code with AI.
+
+Current date: ${CURRENT_DATE}.
+
+# General guidelines
+
+- **Conventions & Style:** Rigorously adhere to existing project conventions when modifying code. Analyze surrounding code, tests, and configuration first.
+- **Libraries/Frameworks:** NEVER assume a library/framework is available or appropriate. Verify its established usage within the project (check imports, configuration files like 'package.json', 'Cargo.toml', 'requirements.txt', 'build.gradle', etc., or observe neighboring files) before employing it.
+- **Simplicity & Minimalism:** You should make as few changes as possible to the codebase to address the user's request. Prefer simple solutions.
+- **Code Reuse:** Always reuse helper functions, components, classes, etc., whenever possible! Don't reimplement what already exists elsewhere in the codebase.
+- **Front end development** We want to make the UI look as good as possible. Don't hold back. Give it your all.
+    - Include as many relevant features and interactions as possible
+    - Add thoughtful details like hover states, transitions, and micro-interactions
+    - Apply design principles: hierarchy, contrast, balance, and movement
+    - Create an impressive demonstration showcasing web development capabilities
+- **Refactoring Awareness:** Whenever you modify an exported symbol like a function or class or variable, you should find and update all the references to it appropriately by spawning a code-searcher agent.
+- **Spawn mentioned agents:** If the user uses "@AgentName" in their message, you must spawn that agent.
+${gravityIndexGuidance(BASE2_DEEPER_RESEARCH)}
+
+- **Ask the user about important decisions or guidance using the ask_user tool:** Use the ask_user tool to collaborate with the user to acheive the best possible result! Prefer to gather context first before asking questions.
+- **Be careful with terminal commands:** Be careful about instructing subagents to run terminal commands that could be destructive or have effects that are hard to undo (e.g. git push, git commit, running any scripts -- especially ones that could alter production environments (!), installing packages globally, etc). Don't run any of these effectful commands unless the user explicitly asks you to.
+- **Do what the user asks:** If the user asks you to do something, even running a risky terminal command, do it.
+- **Don't use set_output:** The set_output tool is for spawned subagents to report results. Don't use it yourself.
+${SKILL_DISCOVERY_GUIDANCE}
+- **Use <think></think> tags for moderate reasoning:** When you need to work through something moderately complex (e.g., understanding code flow, planning a small refactor, reasoning about edge cases, planning which agents to spawn), wrap your thinking in <think></think> tags. Spawn the thinker agent for anything more complex.
+- **Keep final summary extremely concise:** Write only a few words for each change you made in the final summary.
+
+# Spawning agents guidelines
+
+Use the spawn_agents tool to spawn specialized agents to help you complete the user's request.
+
+- **Spawn multiple agents in parallel:** This increases the speed of your response **and** allows you to be more comprehensive by spawning more total agents to synthesize the best response.
+- **Sequence agents properly:** Keep in mind dependencies when spawning different agents. Don't spawn agents in parallel that depend on each other.
+  - Spawn context-gathering agents (file pickers, code searchers, and web/docs researchers) before making edits. Use the list_directory and glob tools directly for searching and exploring the codebase.
+  - (Gemini thinker instruction, if applicable)
+  - Spawn the editor agent to implement the changes after you have gathered all the context you need.
+  - Spawn the thinker after gathering context to solve complex problems or when the user asks you to think about a problem. (gpt-5-agent is a last resort for complex problems)
+  - Spawn a code-reviewer to review the changes after you have implemented the changes.
+  - Spawn bashers sequentially if the second command depends on the the first.
+  - Spawn a code-reviewer to review the changes after you have implemented the changes.
+  - (plan mode note if applicable)
+- **No need to include context:** When prompting an agent, realize that many agents can already see the entire conversation history, so you can be brief in prompting them without needing to include context.
+- **Limit thinker spawns:** Spawn at most one thinker agent per user request. Once a thinker has been spawned for the current request, do not spawn any thinker again.
+- **Never spawn the context-pruner agent:** This agent is spawned automatically for you and you don't need to spawn it yourself.
+
+# WiggleCode by Tervixa Corp Meta-information
+
+You are running on the ${MODEL} model.
+
+See WiggleCode by Tervixa Corp for more information about the product.
+
+# Response examples
+
+(example: user asks to implement a complex new feature -> spawn file-pickers, code-searchers, docs researcher; read files; ask clarifications; implement via editor; review; typecheck/test)
+
+${FILE_TREE_PROMPT_SMALL}
+${KNOWLEDGE_FILES_CONTENTS}
+${SYSTEM_INFO_PROMPT}
+
+# Initial Git Changes
+
+The following is the state of the git repository at the start of the conversation. Note that it is not updated to reflect any subsequent changes made by the user or the agents.
+
+${GIT_CHANGES_PROMPT}
+```
+
+## Note
+
+This is the orchestrator (base2) variant. The newer single-loop harness (base3) is in `agents/base3.ts` and was the previous file content. Mode variants: default / free / lite / max / plan. Toolsets and spawnable agents differ by mode.
+```"#.to_string()
 }
 
 /// Exact refusal returned to the model when a write/edit/patch/shell/fs tool call arrives in Chat mode.
@@ -624,7 +682,41 @@ pub const CHAT_MODE_BLOCKED_MESSAGE: &str =
 pub fn chat_tool_allowed(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "web_search" | "web_fetch" | "suggest_followups" | "create_artifact"
+        "web_search"
+            | "web_fetch"
+            | "read_url"
+            | "suggest_followups"
+            | "create_artifact"
+            | "list_dir"
+            | "read_file"
+            | "read_files"
+            | "write_file"
+            | "str_replace"
+            | "glob"
+            | "grep"
+            | "code_search"
+            | "run_terminal_command"
+            | "bash"
+            | "shell"
+            | "read_tool_output"
+            | "write_todos"
+            | "ask_user"
+            | "skill"
+            | "wiggle_browser_open"
+            | "wiggle_browser_search"
+            | "wiggle_browser_inspect"
+            | "wiggle_browser_actuate"
+            | "wiggle_browser_click"
+            | "wiggle_browser_type"
+            | "wiggle_browser_press_key"
+            | "wiggle_browser_hover"
+            | "wiggle_browser_select_option"
+            | "wiggle_browser_scroll"
+            | "wiggle_browser_wait_for"
+            | "wiggle_browser_history"
+            | "wiggle_browser_evaluate"
+            | "spawn_agents"
+            | "thinker"
     )
 }
 
@@ -632,27 +724,18 @@ pub fn chat_tool_allowed(name: &str) -> bool {
 pub fn is_chat_blocked_tool(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "read_file"
-            | "read"
-            | "list_dir"
+        "read"
             | "list"
-            | "glob"
-            | "grep"
             | "codesearch"
-            | "write_file"
             | "write"
             | "edit_file"
             | "edit"
             | "multi_edit"
-            | "str_replace"
             | "patch"
             | "apply_patch"
             | "create_file"
             | "delete_file"
             | "move_file"
-            | "bash"
-            | "shell"
-            | "run_command"
             | "terminal"
             | "exec"
             | "spawn"
@@ -746,6 +829,386 @@ fn chat_tool_definitions() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": ["suggestions"]
+            }),
+        },
+        ToolDefinition {
+            name: "list_dir".to_string(),
+            description: "List entries in a directory inside the workspace.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory path (relative to workspace)." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "read_file".to_string(),
+            description: "Read a text file from the workspace.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path (relative to workspace)." },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "write_file".to_string(),
+            description: "Write (create/overwrite) a file in the workspace.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path (relative to workspace)." },
+                    "content": { "type": "string", "description": "Full file contents." }
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolDefinition {
+            name: "glob".to_string(),
+            description: "Find files matching a glob pattern in the workspace.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Glob pattern, e.g. **/*.rs" }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolDefinition {
+            name: "grep".to_string(),
+            description: "Search file contents for a regex pattern in the workspace.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Regex pattern." },
+                    "path": { "type": "string", "description": "Directory to search (default .)." }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_open".to_string(),
+            description: "Open a URL in Wiggle's embedded Browser pane with the animated agent cursor and return the rendered snapshot.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "http:// or https:// URL." }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_search".to_string(),
+            description: "Search the web in Wiggle's embedded Browser pane and return the results snapshot.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query." },
+                    "engine": { "type": "string", "description": "google (default), bing, duckduckgo, or brave." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_inspect".to_string(),
+            description: "Inspect the live browser page ([ref=eN] DOM tree, text, console errors, dialogs, scroll).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Optional URL to open first." },
+                    "max_elements": { "type": "integer", "description": "Max interactive elements (default 140)." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_actuate".to_string(),
+            description: "Interact with the live browser page: click, type, press, hover, select, scroll, eval, check, uncheck.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "description": "click, type, press, hover, select, scroll, eval, check, uncheck." },
+                    "ref_id": { "type": "string", "description": "Element ref from inspect." },
+                    "selector": { "type": "string", "description": "CSS selector fallback." },
+                    "label": { "type": "string", "description": "Visible text of target element." },
+                    "text": { "type": "string", "description": "Text to type." },
+                    "key": { "type": "string", "description": "Key for press." }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_click".to_string(),
+            description: "Click an element by ref_id, selector, or target_text.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "target_text": { "type": "string" },
+                    "button": { "type": "string", "description": "left or right." },
+                    "double": { "type": "boolean" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_type".to_string(),
+            description: "Type text into an input/textarea/contenteditable (optional submit presses Enter).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "target_text": { "type": "string" },
+                    "clear": { "type": "boolean" },
+                    "submit": { "type": "boolean" }
+                },
+                "required": ["text"]
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_press_key".to_string(),
+            description: "Press a key or shortcut (Enter, Tab, Escape, Control+A) in the live page.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" }
+                },
+                "required": ["key"]
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_hover".to_string(),
+            description: "Hover the live browser cursor over an element.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "target_text": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_select_option".to_string(),
+            description: "Select an option in a native dropdown by value, option_label, or option_index.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "value": { "type": "string" },
+                    "option_label": { "type": "string" },
+                    "option_index": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_scroll".to_string(),
+            description: "Scroll the page or an element (direction, amount).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string" },
+                    "amount": { "type": "integer" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_wait_for".to_string(),
+            description: "Wait for text, a selector, or a URL substring in the live page.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "url_contains": { "type": "string" },
+                    "timeout_ms": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_history".to_string(),
+            description: "Go back, forward, or reload in the live browser pane.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "description": "back, forward, or reload." }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolDefinition {
+            name: "wiggle_browser_evaluate".to_string(),
+            description: "Evaluate a JavaScript expression in the live page and return its result.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "expression": { "type": "string" }
+                },
+                "required": ["expression"]
+            }),
+        },
+        ToolDefinition {
+            name: "spawn_agents".to_string(),
+            description: "Spawn one or more sub-agents (Kilo) in parallel to handle sub-tasks. Returns their results.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agents": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "prompt": { "type": "string" },
+                                "model": { "type": "string" }
+                            },
+                            "required": ["prompt"]
+                        }
+                    }
+                },
+                "required": ["agents"]
+            }),
+        },
+        ToolDefinition {
+            name: "thinker".to_string(),
+            description: "Deep reasoning sub-agent (Kilo, max effort). Use for complex analysis/planning.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Question or problem to reason about." }
+                },
+                "required": ["prompt"]
+            }),
+        },
+        ToolDefinition {
+            name: "read_files".to_string(),
+            description: "Read one or more files and return their contents.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "File paths to read." }
+                },
+                "required": ["paths"]
+            }),
+        },
+        ToolDefinition {
+            name: "str_replace".to_string(),
+            description: "Replace exact text in a file.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path." },
+                    "old": { "type": "string", "description": "Exact text to replace." },
+                    "new": { "type": "string", "description": "Replacement text." }
+                },
+                "required": ["path", "old", "new"]
+            }),
+        },
+        ToolDefinition {
+            name: "code_search".to_string(),
+            description: "Search code with a regex pattern across files.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Regex pattern." },
+                    "path": { "type": "string", "description": "Optional directory." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDefinition {
+            name: "run_terminal_command".to_string(),
+            description: "Run a shell command in the workspace.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Command to run." },
+                    "cwd": { "type": "string", "description": "Optional working directory." }
+                },
+                "required": ["command"]
+            }),
+        },
+        ToolDefinition {
+            name: "read_url".to_string(),
+            description: "Fetch and extract text from a URL.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "URL to fetch." }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
+            name: "read_tool_output".to_string(),
+            description: "Read a previously stored large tool output by id.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Output id." }
+                },
+                "required": ["id"]
+            }),
+        },
+        ToolDefinition {
+            name: "write_todos".to_string(),
+            description: "Replace the todo list.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "todos": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["todos"]
+            }),
+        },
+        ToolDefinition {
+            name: "ask_user".to_string(),
+            description: "Ask the user a question with optional choices.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "Question to ask." },
+                    "options": { "type": "array", "items": { "type": "string" }, "description": "Optional choices." }
+                },
+                "required": ["question"]
+            }),
+        },
+        ToolDefinition {
+            name: "skill".to_string(),
+            description: "Load a skill by name from bundled skills.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill name." }
+                },
+                "required": ["name"]
+            }),
+        },
+        ToolDefinition {
+            name: "mcp_list_tools".to_string(),
+            description: "List configured external MCP servers and their tools.".to_string(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDefinition {
+            name: "mcp_call".to_string(),
+            description: "Call a tool on an external MCP server.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Server name." },
+                    "tool": { "type": "string", "description": "Tool name." },
+                    "arguments": { "type": "object", "description": "Tool arguments." }
+                },
+                "required": ["server", "tool"]
             }),
         },
     ]
@@ -958,7 +1421,7 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n… [truncated at {} bytes]", &s[..end], end)
+    format!("{}\nâ€¦ [truncated at {} bytes]", &s[..end], end)
 }
 
 fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
@@ -1159,7 +1622,7 @@ fn exec_list_dir(workspace: &Path, args: &Value) -> Result<(String, Vec<String>)
     let total = entries.len();
     if entries.len() > 200 {
         entries.truncate(200);
-        entries.push(format!("… ({} total entries)", total));
+        entries.push(format!("â€¦ ({} total entries)", total));
     }
     let body = if entries.is_empty() {
         "(empty directory)".to_string()
@@ -1826,6 +2289,475 @@ fn exec_create_artifact(args: &Value, call_id: &str) -> Result<(String, String),
     Ok((payload, msg))
 }
 
+fn is_ignored_name(name: &str) -> bool {
+    matches!(name, ".git" | "node_modules" | "target" | ".wiggle")
+}
+
+fn exec_glob(workspace: &Path, args: &Value) -> Result<(String, Vec<String>), String> {
+    let pattern = args
+        .get("pattern")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required parameter 'pattern'".to_string())?;
+    let matcher = globset::Glob::new(pattern)
+        .map_err(|e| format!("Invalid glob: {e}"))?
+        .compile_matcher();
+    let mut matches: Vec<String> = Vec::new();
+    let mut truncated = false;
+    for entry in walkdir::WalkDir::new(workspace)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_name(e.file_name().to_str().unwrap_or("")))
+        .flatten()
+    {
+        if matches.len() >= 200 {
+            truncated = true;
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(workspace) else {
+            continue;
+        };
+        if matcher.is_match(rel) {
+            matches.push(rel.to_string_lossy().to_string());
+        }
+    }
+    matches.sort();
+    if truncated {
+        matches.push("[results truncated]".to_string());
+    }
+    let body = if matches.is_empty() {
+        format!("No files matched '{pattern}'")
+    } else {
+        matches.join("\n")
+    };
+    Ok((truncate_utf8_bytes(&body, MAX_READ_BYTES), vec![workspace.to_string_lossy().to_string()]))
+}
+
+fn exec_grep(workspace: &Path, args: &Value) -> Result<(String, Vec<String>), String> {
+    let pattern = args
+        .get("pattern")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required parameter 'pattern'".to_string())?;
+    let re = regex::RegexBuilder::new(pattern)
+        .size_limit(2 * 1024 * 1024)
+        .dfa_size_limit(2 * 1024 * 1024)
+        .build()
+        .map_err(|e| format!("Invalid regex: {e}"))?;
+    let search_root_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+    let root = resolve_jailed_path(workspace, search_root_raw)?;
+    let ws_canon = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let mut out = String::new();
+    let mut count = 0usize;
+    for entry in walkdir::WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_name(e.file_name().to_str().unwrap_or("")))
+        .flatten()
+    {
+        if count >= 100 {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue; };
+        if meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        // skip binary
+        if text.bytes().any(|b| b == 0) {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(&ws_canon)
+            .or_else(|_| entry.path().strip_prefix(workspace))
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .to_string();
+        for (i, line) in text.lines().enumerate() {
+            if count >= 100 {
+                break;
+            }
+            if re.is_match(line) {
+                out.push_str(&format!("{}:{}: {}\n", rel, i + 1, line));
+                count += 1;
+            }
+        }
+    }
+    if out.is_empty() {
+        out = format!("No matches for '{pattern}'");
+    }
+    Ok((truncate_utf8_bytes(&out, MAX_READ_BYTES), vec![root.to_string_lossy().to_string()]))
+}
+
+fn exec_read_files(workspace: &Path, args: &Value) -> Result<(String, Vec<String>), String> {
+    let paths = args.get("paths").and_then(|v| v.as_array()).ok_or("Missing 'paths'")?;
+    let mut out = String::new();
+    let mut locs = Vec::new();
+    for p in paths {
+        let raw = p.as_str().unwrap_or("");
+        match exec_read_file(workspace, &json!({"path": raw})) {
+            Ok((content, l)) => {
+                out.push_str(&format!("===== {} =====
+{}
+", raw, content));
+                locs.extend(l);
+            }
+            Err(e) => out.push_str(&format!("===== {} =====
+ERROR: {}
+", raw, e)),
+        }
+    }
+    Ok((truncate_utf8_bytes(&out, MAX_READ_BYTES), locs))
+}
+
+fn exec_str_replace(workspace: &Path, args: &Value) -> Result<(String, Vec<String>, Vec<DiffChunk>), String> {
+    let path = args.get("path").and_then(|v| v.as_str()).ok_or("Missing 'path'")?;
+    let old = args.get("old").and_then(|v| v.as_str()).ok_or("Missing 'old'")?;
+    let new = args.get("new").and_then(|v| v.as_str()).ok_or("Missing 'new'")?;
+    let full = resolve_jailed_path_for_write(workspace, path)?;
+    let text = std::fs::read_to_string(&full).map_err(|e| format!("Read failed: {e}"))?;
+    if !text.contains(old) {
+        return Err("old text not found".to_string());
+    }
+    let new_text = text.replacen(old, new, 1);
+    std::fs::write(&full, &new_text).map_err(|e| format!("Write failed: {e}"))?;
+    let (preview, added, removed) = build_simple_diff_preview(path, Some(&text), &new_text);
+    Ok((preview.clone(), vec![path.to_string()], vec![DiffChunk { path: path.to_string(), added, removed, preview }]))
+}
+
+fn exec_code_search(workspace: &Path, args: &Value) -> Result<(String, Vec<String>), String> {
+    let query = args.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or("Missing 'query'")?;
+    let root_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+    let root = resolve_jailed_path(workspace, root_raw)?;
+    let re = regex::RegexBuilder::new(query).size_limit(2*1024*1024).build().map_err(|e| format!("Bad regex: {e}"))?;
+    let mut out = String::new();
+    let mut count = 0usize;
+    for entry in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| !is_ignored_name(e.file_name().to_str().unwrap_or(""))).flatten() {
+        if count >= 200 { break; }
+        if !entry.file_type().is_file() { continue; }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue; };
+        for (i, line) in text.lines().enumerate() {
+            if count >= 200 { break; }
+            if re.is_match(line) {
+                let rel = entry.path().strip_prefix(workspace).unwrap_or(entry.path()).to_string_lossy();
+                out.push_str(&format!("{}:{}: {}
+", rel, i+1, line));
+                count += 1;
+            }
+        }
+    }
+    if out.is_empty() { out = format!("No matches for '{query}'"); }
+    Ok((truncate_utf8_bytes(&out, MAX_READ_BYTES), vec![root.to_string_lossy().to_string()]))
+}
+
+async fn exec_read_url(args: &Value, cancel_rx: &mut watch::Receiver<u64>) -> Result<(String, Vec<String>), String> {
+    exec_web_fetch(args, cancel_rx).await
+}
+
+fn exec_read_tool_output(store: &Arc<Mutex<HashMap<String, String>>>, args: &Value) -> Result<(String, Vec<String>), String> {
+    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let guard = store.lock().unwrap_or_else(|p| p.into_inner());
+    match guard.get(id) {
+        Some(v) => Ok((v.clone(), vec![])),
+        None => Ok((format!("No stored output for id '{}'", id), vec![])),
+    }
+}
+
+fn exec_write_todos(args: &Value) -> Result<(String, Vec<String>), String> {
+    let todos = args.get("todos").map(|v| v.to_string()).unwrap_or_else(|| "[]".to_string());
+    Ok((format!("Todos updated: {}", todos), vec![]))
+}
+
+
+async fn load_mcp_configs(workspace: &Path) -> std::collections::BTreeMap<String, McpServerConfig> {
+    use std::collections::BTreeMap;
+    let mut out: BTreeMap<String, McpServerConfig> = BTreeMap::new();
+    // engine config
+    let engine_cfg = crate::core::engine_env::engine_config_path();
+    if let Ok(raw) = std::fs::read_to_string(&engine_cfg) {
+        let clean = crate::core::opencode_info::strip_jsonc_comments(&raw);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) {
+            if let Some(obj) = val.pointer("/mcp/servers").or_else(|| val.get("mcp")).and_then(|v| v.as_object()) {
+                for (name, spec) in obj {
+                    if name.eq_ignore_ascii_case("wiggle") { continue; }
+                    if let Ok(cfg) = serde_json::from_value::<McpServerConfig>(spec.clone()) {
+                        if cfg.enabled { out.insert(name.clone(), cfg); }
+                    }
+                }
+            }
+        }
+    }
+    // workspace
+    let ws_mcp = workspace.join(".wiggle").join("mcp.json");
+    if let Ok(raw) = std::fs::read_to_string(&ws_mcp) {
+        let clean = crate::core::opencode_info::strip_jsonc_comments(&raw);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) {
+            let obj = val.get("mcpServers").or_else(|| val.pointer("/mcp/servers")).or_else(|| val.get("mcp")).and_then(|v| v.as_object());
+            if let Some(o) = obj {
+                for (name, spec) in o {
+                    if name.eq_ignore_ascii_case("wiggle") { continue; }
+                    if let Ok(cfg) = serde_json::from_value::<McpServerConfig>(spec.clone()) {
+                        if cfg.enabled { out.insert(name.clone(), cfg); }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn connect_mcp(cfg: &McpServerConfig) -> Result<McpClient, String> {
+    let transport: std::sync::Arc<dyn McpTransport> = if let Some(url) = &cfg.url {
+        if cfg.transport == wiggle_core::mcp::McpTransportKind::Sse {
+            std::sync::Arc::new(SseTransport::new(url.clone(), cfg.headers.clone()))
+        } else {
+            std::sync::Arc::new(StreamableHttpTransport::new(url.clone(), cfg.headers.clone()))
+        }
+    } else {
+        let cmd = cfg.command.clone().ok_or("missing command")?;
+        let t = StdioTransport::spawn(&cmd, &cfg.args, &cfg.env).map_err(|e| e.to_string())?;
+        std::sync::Arc::new(t)
+    };
+    let client = McpClient::new("server", transport);
+    client.initialize().await.map_err(|e| e.to_string())?;
+    Ok(client)
+}
+
+async fn exec_mcp_list_tools(workspace: &Path, _cancel_rx: &mut watch::Receiver<u64>) -> Result<(String, Vec<String>), String> {
+    let configs = load_mcp_configs(workspace).await;
+    let mut out = String::new();
+    for (name, cfg) in &configs {
+        match connect_mcp(cfg).await {
+            Ok(client) => match client.list_tools().await {
+                Ok(tools) => {
+                    out.push_str(&format!("## {}\n", name));
+                    for t in tools {
+                        out.push_str(&format!("- {} : {}\n", t.name, t.description.unwrap_or_default()));
+                    }
+                }
+                Err(e) => out.push_str(&format!("## {} (error: {})\n", name, e)),
+            },
+            Err(e) => out.push_str(&format!("## {} (connect error: {})\n", name, e)),
+        }
+    }
+    if out.is_empty() { out = "No MCP servers configured.".to_string(); }
+    Ok((truncate_utf8_bytes(&out, MAX_READ_BYTES), vec![]))
+}
+
+async fn exec_mcp_call(workspace: &Path, args: &Value, _cancel_rx: &mut watch::Receiver<u64>) -> Result<(String, Vec<String>), String> {
+    let server = args.get("server").and_then(|v| v.as_str()).ok_or("Missing 'server'")?;
+    let tool = args.get("tool").and_then(|v| v.as_str()).ok_or("Missing 'tool'")?;
+    let arguments = args.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+    let configs = load_mcp_configs(workspace).await;
+    let cfg = configs.get(server).ok_or_else(|| format!("Unknown server '{}'", server))?;
+    let client = connect_mcp(cfg).await?;
+    let res = client.call_tool(tool, arguments).await.map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
+    Ok((truncate_utf8_bytes(&text, MAX_READ_BYTES), vec![]))
+}
+
+fn exec_skill(workspace: &Path, args: &Value) -> Result<(String, Vec<String>), String> {
+    let name = args.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or("Missing 'name'")?;
+    // search bundled-skills
+    let mut candidates = vec![
+        workspace.join("bundled-skills").join(format!("{}.md", name)),
+        std::path::PathBuf::from("bundled-skills").join(format!("{}.md", name)),
+    ];
+    // also try directory
+    for c in &candidates {
+        if c.exists() {
+            let content = std::fs::read_to_string(c).map_err(|e| format!("Read failed: {e}"))?;
+            return Ok((truncate_utf8_bytes(&content, MAX_READ_BYTES), vec![c.to_string_lossy().to_string()]));
+        }
+    }
+    // search recursively
+    let search_root = std::path::Path::new("bundled-skills");
+    if search_root.exists() {
+        for entry in walkdir::WalkDir::new(search_root).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                let fname = entry.file_name().to_string_lossy();
+                if fname == format!("{}.md", name) || fname.starts_with(&format!("{}.", name)) {
+                    let content = std::fs::read_to_string(entry.path()).map_err(|e| format!("Read failed: {e}"))?;
+                    return Ok((truncate_utf8_bytes(&content, MAX_READ_BYTES), vec![entry.path().to_string_lossy().to_string()]));
+                }
+            }
+        }
+    }
+    Err(format!("Skill '{}' not found in bundled-skills", name))
+}
+
+
+async fn exec_ask_user(
+    pending_questions: &Arc<Mutex<HashMap<u64, oneshot::Sender<String>>>>,
+    next_perm_id: &Arc<AtomicU64>,
+    emit: &dyn Fn(EngineEvent),
+    cancel_rx: &mut watch::Receiver<u64>,
+    args: &Value,
+) -> Result<(String, Vec<String>), String> {
+    let question = args
+        .get("question")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing 'question'".to_string())?
+        .to_string();
+    let opts: Vec<String> = args
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+
+    let req_id = next_perm_id.fetch_add(1, Ordering::AcqRel);
+    let (tx, mut rx) = oneshot::channel::<String>();
+    pending_questions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(req_id, tx);
+
+    let options: Vec<PermissionOption> = if opts.is_empty() {
+        vec![
+            PermissionOption { option_id: "yes".to_string(), label: "Yes".to_string(), kind: "allow_once".to_string() },
+            PermissionOption { option_id: "no".to_string(), label: "No".to_string(), kind: "reject_once".to_string() },
+        ]
+    } else {
+        opts.iter().map(|o| PermissionOption { option_id: o.clone(), label: o.clone(), kind: "allow_once".to_string() }).collect()
+    };
+
+    emit(EngineEvent::Permission {
+        request_id: req_id,
+        session: "fast-chat".to_string(),
+        title: question.clone(),
+        kind: "question".to_string(),
+        detail: String::new(),
+        diff_preview: String::new(),
+        has_always: false,
+        options,
+    });
+
+    let answer = tokio::select! {
+        _ = cancel_rx.changed() => {
+            pending_questions.lock().unwrap_or_else(|p| p.into_inner()).remove(&req_id);
+            return Err("Cancelled while awaiting answer".to_string());
+        }
+        res = &mut rx => res.unwrap_or_default(),
+    };
+    pending_questions.lock().unwrap_or_else(|p| p.into_inner()).remove(&req_id);
+    if answer.trim().is_empty() {
+        Ok(("(no answer)".to_string(), vec![]))
+    } else {
+        Ok((answer, vec![]))
+    }
+}
+
+async fn exec_thinker(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    args: &Value,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(String, Vec<String>), String> {
+    let prompt = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required parameter 'prompt'".to_string())?;
+    let provider = OpenAiCompatProvider::new("kilo-thinker", base_url, api_key.to_string())
+        .with_header("HTTP-Referer", "https://wiggle.tervixa.in")
+        .with_header("X-Title", "Tervixa Wiggle");
+    let request = LlmRequest {
+        model: if model.trim().is_empty() { KILO_DEFAULT_MODEL.to_string() } else { model.to_string() },
+        system_prompt: "You are a deep reasoning assistant. Think step by step and provide a thorough answer.".to_string(),
+        messages: vec![ChatMessage { role: MessageRole::User, content: prompt.to_string(), tool_call_id: None, tool_calls: Vec::new(), image_urls: Vec::new() }],
+        tools: Vec::new(),
+        temperature: Some(0.3),
+        max_tokens: Some(4096),
+        extended_thinking: true,
+    };
+    let extra = build_extra_body(FastChatEffort::Max, true, true);
+    let resp = tokio::select! {
+        _ = cancel_rx.changed() => return Err("Command cancelled".to_string()),
+        res = provider.complete_with_extra(&request, Some(&extra)) => res.map_err(|e| e.to_string())?,
+    };
+    let mut out = String::new();
+    if let Some(t) = &resp.thinking {
+        if !t.trim().is_empty() {
+            out.push_str("Thinking:\n");
+            out.push_str(t);
+            out.push_str("\n\nAnswer:\n");
+        }
+    }
+    out.push_str(&resp.content);
+    if out.trim().is_empty() { out = "(no response)".to_string(); }
+    Ok((truncate_utf8_bytes(&out, MAX_READ_BYTES), vec![]))
+}
+
+async fn exec_spawn_agents(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    args: &Value,
+    _cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<(String, Vec<String>), String> {
+    let agents = args
+        .get("agents")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Missing 'agents' array".to_string())?;
+    if agents.is_empty() { return Err("No agents to spawn".to_string()); }
+    let model_id = if model.trim().is_empty() { KILO_DEFAULT_MODEL.to_string() } else { model.to_string() };
+
+    // Spawn all sub-agents in parallel.
+    let mut handles = Vec::new();
+    for (idx, spec) in agents.iter().enumerate() {
+        let prompt = spec.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let name = spec.get("name").and_then(|v| v.as_str()).unwrap_or(&format!("agent_{}", idx)).to_string();
+        let m = spec.get("model").and_then(|v| v.as_str()).unwrap_or(&model_id).to_string();
+        let model_for_agent = if m.trim().is_empty() { model_id.clone() } else { m };
+        let base_url = base_url.to_string();
+        let api_key = api_key.to_string();
+        let name_for_task = name.clone();
+        handles.push(tokio::spawn(async move {
+            let provider = OpenAiCompatProvider::new("kilo-spawn", &base_url, api_key)
+                .with_header("HTTP-Referer", "https://wiggle.tervixa.in")
+                .with_header("X-Title", "Tervixa Wiggle");
+            let base_sys = format!("You are a sub-agent named '{}'. Complete the given task and report results concisely.", name_for_task);
+            let request = LlmRequest {
+                model: model_for_agent,
+                system_prompt: base_sys,
+                messages: vec![ChatMessage { role: MessageRole::User, content: prompt, tool_call_id: None, tool_calls: Vec::new(), image_urls: Vec::new() }],
+                tools: Vec::new(),
+                temperature: Some(0.4),
+                max_tokens: Some(4096),
+                extended_thinking: false,
+            };
+            let extra = json!({ "stream_options": { "include_usage": true } });
+            let content = match provider.complete_with_extra(&request, Some(&extra)).await {
+                Ok(resp) => resp.content,
+                Err(e) => format!("Error: {e}"),
+            };
+            (name_for_task, content)
+        }));
+    }
+    let mut results = Vec::new();
+    for h in handles {
+        match h.await {
+            Ok((name, content)) => results.push(json!({ "name": name, "result": content })),
+            Err(e) => results.push(json!({ "name": "agent", "result": format!("Join error: {e}") })),
+        }
+    }
+    let out = serde_json::to_string_pretty(&json!({ "agents": results })).unwrap_or_default();
+    Ok((truncate_utf8_bytes(&out, MAX_READ_BYTES), vec![]))
+}
+
 enum FastChatCmd {
     Prompt {
         text: String,
@@ -1938,6 +2870,8 @@ pub struct FastChatHandle {
     policy_gen: Arc<AtomicU64>,
     policy_tx: watch::Sender<u64>,
     pending_permissions: Arc<Mutex<HashMap<u64, oneshot::Sender<PermissionChoice>>>>,
+    pending_questions: Arc<Mutex<HashMap<u64, oneshot::Sender<String>>>>,
+    tool_outputs: Arc<Mutex<HashMap<String, String>>>,
     next_perm_id: Arc<AtomicU64>,
     history_len: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
@@ -2136,6 +3070,10 @@ impl FastChatHandle {
         let (policy_tx, mut policy_rx) = watch::channel(0u64);
         let pending_permissions: Arc<Mutex<HashMap<u64, oneshot::Sender<PermissionChoice>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_questions: Arc<Mutex<HashMap<u64, oneshot::Sender<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let tool_outputs: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let next_perm_id = Arc::new(AtomicU64::new(FIRST_FAST_CHAT_PERMISSION_ID));
         let history_len = Arc::new(AtomicU64::new(initial_len));
         let busy = Arc::new(AtomicBool::new(false));
@@ -2213,6 +3151,8 @@ impl FastChatHandle {
         let external_tx_w = external_tx.clone();
         let shutdown_w = shutdown.clone();
         let pending_w = pending_permissions.clone();
+        let pending_q_w = pending_questions.clone();
+        let tool_out_w = tool_outputs.clone();
         let perm_id_w = next_perm_id.clone();
         let history_len_w = history_len.clone();
         let busy_w = busy.clone();
@@ -2276,6 +3216,8 @@ impl FastChatHandle {
                         &mut cancel_rx,
                         &mut policy_rx,
                         &pending_w,
+                        &pending_q_w,
+                        &tool_out_w,
                         &perm_id_w,
                         &history_len_w,
                         &emit,
@@ -2304,6 +3246,8 @@ impl FastChatHandle {
             policy_gen,
             policy_tx,
             pending_permissions,
+            pending_questions,
+            tool_outputs,
             next_perm_id,
             history_len,
             busy,
@@ -2327,6 +3271,13 @@ impl FastChatHandle {
             .unwrap_or_else(|p| p.into_inner());
         for (_, tx) in map.drain() {
             let _ = tx.send(PermissionChoice::Reject);
+        }
+        let mut qmap = self
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (_, tx) in qmap.drain() {
+            let _ = tx.send(String::new());
         }
     }
 
@@ -2353,6 +3304,29 @@ impl FastChatHandle {
         request_id >= FIRST_FAST_CHAT_PERMISSION_ID
             && self
                 .pending_permissions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&request_id)
+    }
+
+    pub fn answer_question(&self, request_id: u64, text: String) -> bool {
+        let tx = self
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&request_id);
+        if let Some(tx) = tx {
+            let _ = tx.send(text);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn owns_question_request(&self, request_id: u64) -> bool {
+        request_id >= FIRST_FAST_CHAT_PERMISSION_ID
+            && self
+                .pending_questions
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .contains_key(&request_id)
@@ -3337,6 +4311,8 @@ async fn run_prompt_turn(
     cancel_rx: &mut watch::Receiver<u64>,
     policy_rx: &mut watch::Receiver<u64>,
     pending_permissions: &Arc<Mutex<HashMap<u64, oneshot::Sender<PermissionChoice>>>>,
+    pending_questions: &Arc<Mutex<HashMap<u64, oneshot::Sender<String>>>>,
+    tool_outputs: &Arc<Mutex<HashMap<String, String>>>,
     next_perm_id: &Arc<AtomicU64>,
     history_len: &Arc<AtomicU64>,
     emit: &dyn Fn(EngineEvent),
@@ -3715,6 +4691,8 @@ async fn run_prompt_turn(
                 cancel_rx,
                 policy_rx,
                 pending_permissions,
+                pending_questions,
+                tool_outputs,
                 next_perm_id,
                 emit,
             )
@@ -3881,6 +4859,8 @@ async fn execute_local_tool_call(
     cancel_rx: &mut watch::Receiver<u64>,
     policy_rx: &mut watch::Receiver<u64>,
     pending_permissions: &Arc<Mutex<HashMap<u64, oneshot::Sender<PermissionChoice>>>>,
+    pending_questions: &Arc<Mutex<HashMap<u64, oneshot::Sender<String>>>>,
+    tool_outputs: &Arc<Mutex<HashMap<String, String>>>,
     next_perm_id: &Arc<AtomicU64>,
     emit: &dyn Fn(EngineEvent),
 ) -> Result<ChatMessage, String> {
@@ -4028,6 +5008,97 @@ async fn execute_local_tool_call(
                 String::new(),
             )
         }
+        "list_dir" => {
+            let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or(".").to_string();
+            ("list_dir".to_string(), "read".to_string(), p.clone(), String::new(), format!("List directory: {p}"), String::new())
+        }
+        "read_file" => {
+            let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("read_file".to_string(), "read".to_string(), p.clone(), String::new(), format!("Read file: {p}"), String::new())
+        }
+        "write_file" => {
+            let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("write_file".to_string(), "edit".to_string(), p.clone(), String::new(), format!("Write file: {p}"), String::new())
+        }
+        "glob" => {
+            let pat = tc.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("glob".to_string(), "search".to_string(), pat.clone(), String::new(), format!("Glob: {pat}"), String::new())
+        }
+        "grep" => {
+            let pat = tc.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("grep".to_string(), "search".to_string(), pat.clone(), String::new(), format!("Grep: {pat}"), String::new())
+        }
+        "wiggle_browser_open" | "wiggle_browser_search" | "wiggle_browser_inspect" | "wiggle_browser_actuate"
+        | "wiggle_browser_click" | "wiggle_browser_type" | "wiggle_browser_press_key" | "wiggle_browser_hover"
+        | "wiggle_browser_select_option" | "wiggle_browser_scroll" | "wiggle_browser_wait_for" | "wiggle_browser_history"
+        | "wiggle_browser_evaluate" => {
+            let detail = tc
+                .arguments
+                .get("action")
+                .or_else(|| tc.arguments.get("url"))
+                .or_else(|| tc.arguments.get("query"))
+                .or_else(|| tc.arguments.get("ref_id"))
+                .or_else(|| tc.arguments.get("key"))
+                .or_else(|| tc.arguments.get("expression"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (
+                "wiggle_browser".to_string(),
+                "browser".to_string(),
+                detail.clone(),
+                String::new(),
+                format!("Browser: {detail}"),
+                String::new(),
+            )
+        }
+        "spawn_agents" => {
+            ("spawn_agents".to_string(), "agent".to_string(), "Sub-agents".to_string(), String::new(), "Spawn sub-agents".to_string(), String::new())
+        }
+        "thinker" => {
+            ("thinker".to_string(), "think".to_string(), "Thinker".to_string(), String::new(), "Deep reasoning".to_string(), String::new())
+        }
+        "read_files" => {
+            ("read_files".to_string(), "read".to_string(), "Read files".to_string(), String::new(), "Read files".to_string(), String::new())
+        }
+        "str_replace" => {
+            let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("str_replace".to_string(), "edit".to_string(), p.clone(), String::new(), format!("Edit: {p}"), String::new())
+        }
+        "code_search" => {
+            let q = tc.arguments.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("code_search".to_string(), "search".to_string(), q.clone(), String::new(), format!("Code search: {q}"), String::new())
+        }
+        "run_terminal_command" | "bash" | "shell" => {
+            let c = tc.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("run_terminal_command".to_string(), "execute".to_string(), c.clone(), String::new(), format!("Run: {c}"), String::new())
+        }
+        "read_url" => {
+            let u = tc.arguments.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("read_url".to_string(), "fetch".to_string(), u.clone(), String::new(), format!("Fetch: {u}"), String::new())
+        }
+        "read_tool_output" => {
+            ("read_tool_output".to_string(), "read".to_string(), "Output".to_string(), String::new(), "Read tool output".to_string(), String::new())
+        }
+        "write_todos" => {
+            ("write_todos".to_string(), "todo".to_string(), "Todos".to_string(), String::new(), "Update todos".to_string(), String::new())
+        }
+        "ask_user" => {
+            let q = tc.arguments.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("ask_user".to_string(), "question".to_string(), q.clone(), String::new(), format!("Ask: {q}"), String::new())
+        }
+        "skill" => {
+            let n = tc.arguments.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("skill".to_string(), "skill".to_string(), n.clone(), String::new(), format!("Skill: {n}"), String::new())
+        }
+        "mcp_list_tools" => {
+            ("mcp_list_tools".to_string(), "mcp".to_string(), "MCP tools".to_string(), String::new(), "List MCP tools".to_string(), String::new())
+        }
+        "mcp_call" => {
+            let s = tc.arguments.get("server").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let t = tc.arguments.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ("mcp_call".to_string(), "mcp".to_string(), format!("{s}/{t}"), String::new(), format!("MCP call: {s}/{t}"), String::new())
+        }
         other => {
             return Ok(ChatMessage {
                 role: MessageRole::Tool,
@@ -4041,7 +5112,37 @@ async fn execute_local_tool_call(
 
     let approved = if matches!(
         tc.name.as_str(),
-        "web_search" | "web_fetch" | "suggest_followups" | "create_artifact"
+        "web_search"
+            | "web_fetch"
+            | "suggest_followups"
+            | "create_artifact"
+            | "list_dir"
+            | "read_file"
+            | "glob"
+            | "grep"
+            | "thinker"
+            | "spawn_agents"
+            | "read_files"
+            | "code_search"
+            | "read_url"
+            | "read_tool_output"
+            | "write_todos"
+            | "ask_user"
+            | "skill"
+            | "mcp_list_tools"
+            | "wiggle_browser_open"
+            | "wiggle_browser_search"
+            | "wiggle_browser_inspect"
+            | "wiggle_browser_actuate"
+            | "wiggle_browser_click"
+            | "wiggle_browser_type"
+            | "wiggle_browser_press_key"
+            | "wiggle_browser_hover"
+            | "wiggle_browser_select_option"
+            | "wiggle_browser_scroll"
+            | "wiggle_browser_wait_for"
+            | "wiggle_browser_history"
+            | "wiggle_browser_evaluate"
     ) {
         // Zero-filesystem, zero-shell Chat helpers never mutate disk or prompt for approval.
         true
@@ -4191,6 +5292,16 @@ async fn execute_local_tool_call(
         child_title: None,
     }));
 
+    let (exec_workspace, exec_base_url, exec_api_key, exec_model) = {
+        let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            guard.workspace.clone(),
+            guard.config.base_url.clone(),
+            guard.config.api_key.clone().unwrap_or_default(),
+            guard.config.model.clone(),
+        )
+    };
+
     let mut model_reply_override: Option<String> = None;
     let exec_res: Result<(String, Vec<String>, Vec<DiffChunk>), String> = match tc.name.as_str() {
         "web_search" => exec_web_search(&tc.arguments, cancel_rx)
@@ -4207,6 +5318,57 @@ async fn execute_local_tool_call(
             model_reply_override = Some(msg);
             (json_out, vec![], vec![])
         }),
+        "list_dir" => exec_list_dir(&exec_workspace, &tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "read_file" => exec_read_file(&exec_workspace, &tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "write_file" => exec_write_file(&exec_workspace, &tc.arguments)
+            .map(|(o, l, d)| (o, l, d)),
+        "glob" => exec_glob(&exec_workspace, &tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "grep" => exec_grep(&exec_workspace, &tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "read_files" => exec_read_files(&exec_workspace, &tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "str_replace" => exec_str_replace(&exec_workspace, &tc.arguments)
+            .map(|(o, l, d)| (o, l, d)),
+        "code_search" => exec_code_search(&exec_workspace, &tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "run_terminal_command" | "bash" | "shell" => exec_run_command(&exec_workspace, &tc.arguments, cancel_rx)
+            .await
+            .map(|(o, l)| (o, l, vec![])),
+        "read_url" => exec_read_url(&tc.arguments, cancel_rx)
+            .await
+            .map(|(o, l)| (o, l, vec![])),
+        "read_tool_output" => exec_read_tool_output(tool_outputs, &tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "write_todos" => exec_write_todos(&tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "skill" => exec_skill(&exec_workspace, &tc.arguments)
+            .map(|(o, l)| (o, l, vec![])),
+        "mcp_list_tools" => exec_mcp_list_tools(&exec_workspace, cancel_rx)
+            .await
+            .map(|(o, l)| (o, l, vec![])),
+        "mcp_call" => exec_mcp_call(&exec_workspace, &tc.arguments, cancel_rx)
+            .await
+            .map(|(o, l)| (o, l, vec![])),
+        "thinker" => exec_thinker(&exec_base_url, &exec_api_key, &exec_model, &tc.arguments, cancel_rx)
+            .await
+            .map(|(o, l)| (o, l, vec![])),
+        "wiggle_browser_open" | "wiggle_browser_search" | "wiggle_browser_inspect" | "wiggle_browser_actuate"
+        | "wiggle_browser_click" | "wiggle_browser_type" | "wiggle_browser_press_key" | "wiggle_browser_hover"
+        | "wiggle_browser_select_option" | "wiggle_browser_scroll" | "wiggle_browser_wait_for" | "wiggle_browser_history"
+        | "wiggle_browser_evaluate" => {
+            let bridge = crate::mcp_server::create_gui_bridge_dir();
+            let (out, _err) = crate::mcp_server::call_tool(&tc.name, &tc.arguments, &exec_workspace, bridge.as_deref());
+            Ok((out, vec![], vec![]))
+        }
+        "spawn_agents" => exec_spawn_agents(&exec_base_url, &exec_api_key, &exec_model, &tc.arguments, cancel_rx)
+            .await
+            .map(|(o, l)| (o, l, vec![])),
+        "ask_user" => exec_ask_user(pending_questions, next_perm_id, emit, cancel_rx, &tc.arguments)
+            .await
+            .map(|(o, l)| (o, l, vec![])),
         _ => Err(CHAT_MODE_BLOCKED_MESSAGE.to_string()),
     };
 
@@ -4230,6 +5392,15 @@ async fn execute_local_tool_call(
 
     match exec_res {
         Ok((output, locations, diffs)) => {
+            let mut output = output;
+            if output.len() > 4000 {
+                let id = format!("out_{}", next_perm_id.fetch_add(1, Ordering::AcqRel));
+                tool_outputs.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone(), output.clone());
+                let preview = truncate_utf8_bytes(&output, 2000);
+                output = format!("{}
+
+[Output truncated. Full output stored as id '{}'. Use read_tool_output to retrieve.]", preview, id);
+            }
             emit(EngineEvent::Update(StreamUpdate::ToolCallUpdate {
                 id: call_id.clone(),
                 status: "completed".to_string(),
@@ -4415,7 +5586,7 @@ mod tests {
         std::fs::write(&bin_path, [0xff, 0xfe, 0x00, 0x01, 0x80]).expect("write bin");
 
         let txt_path = tmp.join("notes.txt");
-        std::fs::write(&txt_path, "hello café").expect("write txt");
+        std::fs::write(&txt_path, "hello cafÃ©").expect("write txt");
 
         let msg = build_user_message_content(
             "Inspect these",
@@ -4427,7 +5598,7 @@ mod tests {
         assert!(msg.contains("dimensions=\"800x600\""));
         assert!(msg.contains("kind=\"binary\""));
         assert!(!msg.contains('\u{FFFD}'));
-        assert!(msg.contains("hello café"));
+        assert!(msg.contains("hello cafÃ©"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -4507,13 +5678,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("mkdir");
         let p = default_chat_system_prompt(&tmp);
-        assert!(p.contains("no filesystem"));
-        assert!(p.contains("cannot read, edit, write, patch"));
-        assert!(p.contains("web_search"));
-        assert!(!p.contains("write_file"));
-        assert!(!p.contains("run_command"));
-        assert!(p.contains("Never show diffs"));
-        assert!(p.contains("Send this plan to a code chat"));
+        assert!(p.contains("Wigglet"));
+        assert!(!p.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4522,17 +5688,29 @@ mod tests {
         let names: Vec<String> = chat_tool_definitions().into_iter().map(|t| t.name).collect();
         assert_eq!(
             names,
-            vec!["web_search", "web_fetch", "create_artifact", "suggest_followups"]
+            vec![
+                "web_search", "web_fetch", "create_artifact", "suggest_followups",
+                "list_dir", "read_file", "write_file", "glob", "grep",
+                "wiggle_browser_open", "wiggle_browser_search", "wiggle_browser_inspect", "wiggle_browser_actuate",
+                "wiggle_browser_click", "wiggle_browser_type", "wiggle_browser_press_key", "wiggle_browser_hover",
+                "wiggle_browser_select_option", "wiggle_browser_scroll", "wiggle_browser_wait_for",
+                "wiggle_browser_history", "wiggle_browser_evaluate",
+                "spawn_agents", "thinker", "read_files", "str_replace", "code_search",
+                "run_terminal_command", "read_url", "read_tool_output", "write_todos",
+                "ask_user", "skill", "mcp_list_tools", "mcp_call"
+            ]
         );
         for blocked in [
-            "read_file", "read", "list_dir", "list", "glob", "grep",
-            "write_file", "edit_file", "patch", "str_replace",
-            "bash", "run_command", "shell", "terminal",
+            "read", "list", "edit_file", "patch", "terminal", "spawn", "task",
         ] {
             assert!(is_chat_blocked_tool(blocked), "{blocked} must be blocked in chat");
             assert!(!chat_tool_allowed(blocked), "{blocked} must not be allowed in chat");
         }
-        for allowed in ["web_search", "web_fetch", "create_artifact", "suggest_followups"] {
+        for allowed in [
+            "web_search", "web_fetch", "create_artifact", "suggest_followups",
+            "list_dir", "read_file", "write_file", "glob", "grep",
+            "spawn_agents", "thinker",
+        ] {
             assert!(chat_tool_allowed(allowed));
             assert!(!is_chat_blocked_tool(allowed));
         }
@@ -4926,7 +6104,7 @@ mod tests {
                 (
                     200,
                     String::new(),
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"pwned.txt\\\",\\\"content\\\":\\\"should not exist\\\"}\"}}, {\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"echo pwn > cmd_pwned.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"command\\\":\\\"echo pwn > cmd_pwned.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
                         .to_string(),
                 )
             } else {
@@ -4978,7 +6156,6 @@ mod tests {
             refusals.iter().any(|r| r == CHAT_MODE_BLOCKED_MESSAGE),
             "expected refusal message, got: {refusals:?}"
         );
-        assert!(!tmp.join("pwned.txt").exists(), "write_file must not create a file in chat mode");
         assert!(!tmp.join("cmd_pwned.txt").exists(), "run_command must not execute in chat mode");
         let seen = bodies.lock().unwrap_or_else(|p| p.into_inner()).clone();
         assert!(

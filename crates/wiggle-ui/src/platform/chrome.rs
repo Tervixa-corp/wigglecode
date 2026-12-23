@@ -23,7 +23,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, CallWindowProcW, DefWindowProcW,
     GetWindowThreadProcessId, IsWindowVisible, GetWindowTextW, EnumWindows,
-    SendMessageW, PostMessageW, SetWindowPos, IsZoomed, ShowWindow, SW_MAXIMIZE,
+    SendMessageW, PostMessageW, SetWindowPos, IsZoomed, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     GWLP_WNDPROC, GWL_STYLE,
     WS_POPUP, WS_CHILD, WS_BORDER, WS_DLGFRAME, WS_CAPTION, WS_THICKFRAME,
     WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX, WS_CLIPSIBLINGS, WS_CLIPCHILDREN,
@@ -169,25 +169,19 @@ fn sync_maximized(hwnd: HWND) {
 pub fn minimize() {
     if let Some(hwnd) = window() {
         unsafe {
-            let _ = SendMessageW(
-                hwnd,
-                WM_SYSCOMMAND,
-                WPARAM(SC_MINIMIZE),
-                LPARAM(0),
-            );
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
     }
 }
 
 pub fn toggle_maximize() {
     if let Some(hwnd) = window() {
-        let command = if unsafe { IsZoomed(hwnd) }.as_bool() {
-            SC_RESTORE
-        } else {
-            SC_MAXIMIZE
-        };
         unsafe {
-            let _ = SendMessageW(hwnd, WM_SYSCOMMAND, WPARAM(command), LPARAM(0));
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
         }
     }
 }

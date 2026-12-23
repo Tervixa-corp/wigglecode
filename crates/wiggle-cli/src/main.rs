@@ -129,7 +129,15 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Some(Commands::Mcp) => {
-            let cfg = McpConfigFile::load_from(&workspace.join(".wiggle").join("mcp.json"));
+            let mut cfg = McpConfigFile::load_from(&workspace.join(".wiggle").join("mcp.json"));
+            for srv in cfg.mcp_servers.values_mut() {
+                for val in srv.env.values_mut() {
+                    *val = "***".to_string();
+                }
+                for val in srv.headers.values_mut() {
+                    *val = "***".to_string();
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&cfg)?);
         }
         Some(Commands::Memory { query, add }) => {

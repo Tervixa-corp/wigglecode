@@ -437,7 +437,7 @@ body,
   margin: 4px 8px 2px;
   padding: 6px 8px;
   border-radius: var(--r-sm);
-  font-size: 12.5px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--muted);
 }
@@ -448,7 +448,7 @@ body,
   padding: 7px 10px;
   border-radius: var(--r-sm);
   border: 1px solid transparent;
-  font-size: 13px;
+  font-size: 15px;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
@@ -1170,7 +1170,7 @@ body,
 }
 
 .desktop-shell .kpi-val {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 600;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
@@ -1390,3 +1390,6 @@ body,
   background: var(--primary-action-text);
   transform: translateX(16px);
 }
+
+.desktop-shell .sidebar-project-head svg { width: 18px; height: 18px; }
+.desktop-shell .sidebar-thread svg { width: 18px; height: 18px; }

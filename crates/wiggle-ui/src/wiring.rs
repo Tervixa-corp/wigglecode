@@ -4348,14 +4348,17 @@ pub fn wire_permissions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             if let Some(fc) = rt
                 .fast_chat
                 .as_ref()
-                .filter(|fc| fc.owns_permission_request(pending.request_id))
             {
-                let choice = match opt.trim().to_ascii_lowercase().as_str() {
-                    "allow_always" | "always" => PermissionChoice::AllowAlways,
-                    "allow_once" | "allow" | "once" => PermissionChoice::AllowOnce,
-                    _ => PermissionChoice::Reject,
-                };
-                fc.answer_permission(pending.request_id, choice);
+                if fc.owns_question_request(pending.request_id) {
+                    let _ = fc.answer_question(pending.request_id, opt.clone());
+                } else if fc.owns_permission_request(pending.request_id) {
+                    let choice = match opt.trim().to_ascii_lowercase().as_str() {
+                        "allow_always" | "always" => PermissionChoice::AllowAlways,
+                        "allow_once" | "allow" | "once" => PermissionChoice::AllowOnce,
+                        _ => PermissionChoice::Reject,
+                    };
+                    fc.answer_permission(pending.request_id, choice);
+                }
             } else if pending.request_id < 1_000_000 {
                 if let Some(engine) = rt.engine.as_ref() {
                     engine.answer_permission_option(pending.request_id, opt);
@@ -4405,18 +4408,21 @@ pub fn wire_permissions(ui: &AppWindow, app: &Rc<RefCell<App>>) {
             if let Some(fc) = rt
                 .fast_chat
                 .as_ref()
-                .filter(|fc| fc.owns_permission_request(pending.request_id))
             {
-                let norm = trimmed.to_ascii_lowercase();
-                let choice = match norm.as_str() {
-                    "always" | "allow always" | "allow_always" | "always allow" => {
-                        PermissionChoice::AllowAlways
-                    }
-                    "allow" | "allow once" | "allow_once" | "yes" | "y" | "ok" | "approve"
-                    | "once" | "proceed" => PermissionChoice::AllowOnce,
-                    _ => PermissionChoice::Reject,
-                };
-                fc.answer_permission(pending.request_id, choice);
+                if fc.owns_question_request(pending.request_id) {
+                    let _ = fc.answer_question(pending.request_id, trimmed.clone());
+                } else if fc.owns_permission_request(pending.request_id) {
+                    let norm = trimmed.to_ascii_lowercase();
+                    let choice = match norm.as_str() {
+                        "always" | "allow always" | "allow_always" | "always allow" => {
+                            PermissionChoice::AllowAlways
+                        }
+                        "allow" | "allow once" | "allow_once" | "yes" | "y" | "ok" | "approve"
+                        | "once" | "proceed" => PermissionChoice::AllowOnce,
+                        _ => PermissionChoice::Reject,
+                    };
+                    fc.answer_permission(pending.request_id, choice);
+                }
             } else if pending.request_id < 1_000_000 {
                 if let Some(engine) = rt.engine.as_ref() {
                     engine.answer_permission_text(pending.request_id, trimmed.clone());

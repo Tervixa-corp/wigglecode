@@ -614,7 +614,7 @@ export function renderModals(s) {
             ? 'Installing update'
             : status === 'error'
               ? 'Update failed'
-              : 'Update available';
+              : 'New update available';
 
     const statusLine = status === 'downloading'
       ? (sizeLbl || 'Connecting to GitHub releases…')
@@ -683,7 +683,10 @@ export function renderModals(s) {
           </div>
           ${notes ? `<div class="upd-notes-wrap">
             <div class="upd-notes-label">What&apos;s new</div>
-            <pre class="upd-notes-body">${esc(notes)}</pre>
+            <details class="upd-notes-details">
+              <summary class="upd-read-more">Read More</summary>
+              <pre class="upd-notes-body">${esc(notes)}</pre>
+            </details>
           </div>` : ''}
         </div>
         <div class="np-modal-foot upd-modal-foot">

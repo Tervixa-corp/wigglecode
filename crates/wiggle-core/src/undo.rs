@@ -111,7 +111,11 @@ impl SnapshotEngine {
                     let suffix = joined
                         .strip_prefix(&cursor)
                         .map_err(|_| UndoError::InvalidPath(rel.to_string()))?;
-                    return Ok(canon.join(suffix));
+                    return if suffix.as_os_str().is_empty() {
+                        Ok(canon)
+                    } else {
+                        Ok(canon.join(suffix))
+                    };
                 }
                 Ok(_) => break,
                 Err(_) => {
@@ -128,7 +132,11 @@ impl SnapshotEngine {
         let suffix = joined
             .strip_prefix(&cursor)
             .map_err(|_| UndoError::InvalidPath(rel.to_string()))?;
-        Ok(canon_ancestor.join(suffix))
+        if suffix.as_os_str().is_empty() {
+            Ok(canon_ancestor)
+        } else {
+            Ok(canon_ancestor.join(suffix))
+        }
     }
 
     fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), UndoError> {

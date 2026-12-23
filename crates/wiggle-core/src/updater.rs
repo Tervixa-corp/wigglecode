@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::StreamExt;
 use reqwest::redirect::Policy;
@@ -737,31 +737,39 @@ async fn download_update_async(
         let _ = std::fs::remove_file(&part_path);
     }
 
-    let client = build_client(&update.current_version, Duration::from_secs(900))?;
-    let resp = client
-        .get(&update.asset.url)
-        .send()
-        .await
-        .map_err(|e| format!("download failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "download failed with HTTP {}",
-            resp.status().as_u16()
-        ));
-    }
-
-    let content_length = resp.content_length();
-    if let (Some(cl), Some(expected_size)) = (content_length, update.asset.size) {
-        if cl != expected_size {
-            return Err(format!(
-                "update Content-Length mismatch (server {cl} bytes, manifest {expected_size} bytes)"
-            ));
+    // Determine total size up front (prefer manifest size; fall back to a HEAD request).
+    let mut total_bytes = update.asset.size.unwrap_or(0);
+    if total_bytes == 0 {
+        let client = build_client(&update.current_version, Duration::from_secs(30))?;
+        let resp = client
+            .head(&update.asset.url)
+            .send()
+            .await
+            .map_err(|e| format!("download failed: {e}"))?;
+        if !resp.status().is_success() && resp.status() != StatusCode::METHOD_NOT_ALLOWED {
+            return Err(format!("download failed with HTTP {}", resp.status().as_u16()));
         }
+        total_bytes = resp.content_length().unwrap_or(0);
     }
-    let total_bytes = content_length.or(update.asset.size).unwrap_or(0);
+    if total_bytes == 0 {
+        return Err("update asset size is unknown".to_string());
+    }
     if total_bytes > MAX_UPDATE_BYTES {
         return Err("update asset exceeds 1 GB safety limit".to_string());
     }
+
+    // Verify the server accepts byte ranges (required for multi-thread download).
+    let range_supported = {
+        let client = build_client(&update.current_version, Duration::from_secs(30))?;
+        let resp = client
+            .get(&update.asset.url)
+            .header("Range", "bytes=0-0")
+            .send()
+            .await
+            .map_err(|e| format!("download failed: {e}"))?;
+        resp.status() == StatusCode::PARTIAL_CONTENT
+    };
+
     on_progress(UpdateProgress::Started { total_bytes });
 
     let mut opts = std::fs::OpenOptions::new();
@@ -771,73 +779,176 @@ async fn download_update_async(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts
+    let file = opts
         .open(&part_path)
         .map_err(|e| format!("failed to create temporary update file: {e}"))?;
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now();
-    let mut last_pct: i32 = -1;
-    let mut stream = resp.bytes_stream();
 
-    while let Some(chunk_res) = stream.next().await {
-        if cancel.load(Ordering::Acquire) {
-            drop(file);
-            let _ = std::fs::remove_file(&part_path);
-            on_progress(UpdateProgress::Cancelled);
-            return Err("download cancelled".to_string());
-        }
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("download stream interrupted: {e}"));
-            }
-        };
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > MAX_UPDATE_BYTES {
-            drop(file);
-            let _ = std::fs::remove_file(&part_path);
-            return Err("update asset exceeded 1 GB safety limit".to_string());
-        }
-        if let Err(e) = file.write_all(&chunk) {
-            drop(file);
-            let _ = std::fs::remove_file(&part_path);
-            return Err(format!("failed writing update file: {e}"));
-        }
-        hasher.update(&chunk);
-
-        let pct = if total_bytes > 0 {
-            ((downloaded.saturating_mul(100)) / total_bytes).min(100) as i32
-        } else {
-            0
-        };
-        if pct != last_pct || last_emit.elapsed() >= Duration::from_millis(90) {
-            last_pct = pct;
-            last_emit = Instant::now();
-            on_progress(UpdateProgress::Chunk {
-                downloaded,
-                total_bytes,
-                percent: pct,
-            });
-        }
-    }
-
-    if let Err(e) = file.flush() {
-        drop(file);
-        let _ = std::fs::remove_file(&part_path);
-        return Err(format!("failed flushing update file: {e}"));
-    }
-    if let Err(e) = file.sync_all() {
-        drop(file);
-        let _ = std::fs::remove_file(&part_path);
-        return Err(format!("failed syncing update file: {e}"));
-    }
+    // Preallocate the destination file so parallel workers can write at offsets.
+    file.set_len(total_bytes)
+        .map_err(|e| format!("failed preallocating update file: {e}"))?;
     drop(file);
+
+    let downloaded_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_pct = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(-1));
+
+    let combined: Vec<u8> = if range_supported {
+        const THREADS: usize = 14;
+        let chunk_size = total_bytes.div_ceil(THREADS as u64);
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut start = 0u64;
+        while start < total_bytes {
+            let end = (start + chunk_size).min(total_bytes).saturating_sub(1);
+            ranges.push((start, end));
+            start = end + 1;
+        }
+
+        let mut handles = Vec::new();
+        for (range_start, range_end) in ranges {
+            let url = update.asset.url.clone();
+            let cancel = cancel.clone();
+            let counter = downloaded_counter.clone();
+            let pct_state = last_pct.clone();
+            let on_progress = std::sync::Arc::clone(&on_progress);
+            let current_version = update.current_version.clone();
+            handles.push(tokio::spawn(async move {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("download cancelled".to_string());
+                }
+                let client = build_client(&current_version, Duration::from_secs(900))?;
+                let resp = client
+                    .get(&url)
+                    .header("Range", format!("bytes={range_start}-{range_end}"))
+                    .send()
+                    .await
+                    .map_err(|e| format!("download failed: {e}"))?;
+                if resp.status() != StatusCode::PARTIAL_CONTENT {
+                    return Err("server did not honour range request".to_string());
+                }
+                let mut buf = vec![0u8; (range_end - range_start + 1) as usize];
+                let mut pos = 0usize;
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk_res) = stream.next().await {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("download cancelled".to_string());
+                    }
+                    let chunk = chunk_res.map_err(|e| format!("download stream interrupted: {e}"))?;
+                    let len = chunk.len();
+                    if pos + len > buf.len() {
+                        return Err("downloaded range exceeded expected size".to_string());
+                    }
+                    buf[pos..pos + len].copy_from_slice(&chunk);
+                    pos += len;
+                    let new_total = counter.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+                    let pct = ((new_total.saturating_mul(100)) / total_bytes).min(100) as i32;
+                    let prev = pct_state.load(Ordering::Relaxed);
+                    if pct != prev
+                        && pct_state.compare_exchange(prev, pct, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                    {
+                        on_progress(UpdateProgress::Chunk {
+                            downloaded: new_total,
+                            total_bytes,
+                            percent: pct,
+                        });
+                    }
+                }
+                if pos != buf.len() {
+                    return Err(format!(
+                        "incomplete range download (got {pos} of {} bytes)",
+                        buf.len()
+                    ));
+                }
+                Ok((range_start, buf))
+            }));
+        }
+
+        let mut results: Vec<(u64, Vec<u8>)> = Vec::with_capacity(handles.len());
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(r)) => results.push(r),
+                Ok(Err(e)) => {
+                    cancel.store(true, Ordering::Release);
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(e);
+                }
+                Err(e) => {
+                    cancel.store(true, Ordering::Release);
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(format!("download worker panicked: {e}"));
+                }
+            }
+        }
+
+        let mut full = vec![0u8; total_bytes as usize];
+        for (offset, data) in results {
+            let start = offset as usize;
+            full[start..start + data.len()].copy_from_slice(&data);
+        }
+        full
+    } else {
+        // Fallback: single-stream download when the server does not support ranges.
+        let client = build_client(&update.current_version, Duration::from_secs(900))?;
+        let resp = client
+            .get(&update.asset.url)
+            .send()
+            .await
+            .map_err(|e| format!("download failed: {e}"))?;
+        if !resp.status().is_success() {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("download failed with HTTP {}", resp.status().as_u16()));
+        }
+        let mut downloaded: u64 = 0;
+        let mut hasher_single = Sha256::new();
+        let mut buf_all: Vec<u8> = Vec::with_capacity(total_bytes as usize);
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            if cancel.load(Ordering::Acquire) {
+                let _ = std::fs::remove_file(&part_path);
+                on_progress(UpdateProgress::Cancelled);
+                return Err("download cancelled".to_string());
+            }
+            let chunk = chunk_res.map_err(|e| format!("download stream interrupted: {e}"))?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_UPDATE_BYTES {
+                let _ = std::fs::remove_file(&part_path);
+                return Err("update asset exceeded 1 GB safety limit".to_string());
+            }
+            buf_all.extend_from_slice(&chunk);
+            hasher_single.update(&chunk);
+            let pct = ((downloaded.saturating_mul(100)) / total_bytes).min(100) as i32;
+            let prev = last_pct.load(Ordering::Relaxed);
+            if pct != prev {
+                last_pct.store(pct, Ordering::Relaxed);
+                on_progress(UpdateProgress::Chunk {
+                    downloaded,
+                    total_bytes,
+                    percent: pct,
+                });
+            }
+        }
+        if downloaded != total_bytes {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("downloaded size mismatch (got {downloaded} bytes, expected {total_bytes})"));
+        }
+        // Hash already computed; store in a temp? We'll recompute below from combined for uniformity.
+        let _ = hasher_single;
+        buf_all
+    };
+
+    // Write combined bytes to part file.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| format!("failed to open temporary update file: {e}"))?;
+        f.write_all(&combined)
+            .map_err(|e| format!("failed writing update file: {e}"))?;
+        f.flush().map_err(|e| format!("failed flushing update file: {e}"))?;
+        f.sync_all().map_err(|e| format!("failed syncing update file: {e}"))?;
+    }
 
     on_progress(UpdateProgress::Verifying);
 
+    let downloaded = combined.len() as u64;
     if downloaded == 0 {
         let _ = std::fs::remove_file(&part_path);
         return Err("downloaded update file is empty".to_string());
@@ -851,6 +962,8 @@ async fn download_update_async(
         }
     }
 
+    let mut hasher = Sha256::new();
+    hasher.update(&combined);
     let digest_hex = format!("{:x}", hasher.finalize());
     if !constant_time_eq(digest_hex.as_bytes(), expected_sha.as_bytes()) {
         let _ = std::fs::remove_file(&part_path);

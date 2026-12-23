@@ -2169,6 +2169,14 @@ function renderRail(s) {
             : '<div style="padding:8px;font-size:var(--font-size-label);color:var(--faint)">No notifications yet.</div>')}
         </div>` : ''}
       </div>
+      ${(() => {
+        const updStatus = String(s.updateStatus || 'idle');
+        const hasUpdate = updStatus === 'available' || updStatus === 'downloading' || updStatus === 'verifying' || updStatus === 'ready' || updStatus === 'installing' || (updStatus === 'error' && Boolean(s.updateVersion));
+        return hasUpdate ? `<div style="display:flex;flex-direction:column;align-items:center;gap:4px;padding:4px 0 8px">
+          <span style="font-size:10px;font-weight:600;color:var(--text);text-align:center;line-height:1.2">New version<br>Available</span>
+          <button type="button" class="btn" style="min-height:20px;margin:0;padding:0 6px;font-size:10px" data-action="open-update-modal">More details</button>
+        </div>` : '';
+      })()}
       <button id="sb-settings-btn" type="button" class="studio-dock-btn${s.settingsOpen ? ' is-active' : ''}" data-action="open-settings" title="Settings">${icon('settings')}</button>
       <button id="sb-help-btn" type="button" class="studio-dock-btn${s.helpModalOpen ? ' is-active' : ''}" data-action="open-help" title="Help &amp; Shortcuts">${icon('helpCircle')}</button>
       <div style="position:relative">

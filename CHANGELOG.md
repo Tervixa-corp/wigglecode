@@ -2,6 +2,17 @@
 
 All notable changes to **Wiggle** (by Tervixa Corporation) are documented in this file.
 
+## [1.5.1] - 2026-12-23
+
+Background auto-update release.
+
+### Auto-Updates
+- Updates now download automatically in the background (14-thread high-speed download).
+- Frequent background checks for new `latest.json` releases.
+- Left sidebar shows "New version Available" with a "More details" button.
+- "More details" opens the update & restart prompt with changelog and version details.
+- Removed the manual download prompt; only update & restart prompt remains.
+
 ## [1.5.0] - 2026-12-23
 
 Browser automation and UI cleanup release.

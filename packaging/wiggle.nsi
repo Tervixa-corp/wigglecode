@@ -16,7 +16,7 @@ SetCompressorDictSize 64
 
 !define APP_NAME        "wigglecode"
 !ifndef APP_VERSION
-  !define APP_VERSION   "1.5.0"
+  !define APP_VERSION   "1.5.1"
 !endif
 !ifndef APP_FILE_VERSION
   !define APP_FILE_VERSION "${APP_VERSION}"

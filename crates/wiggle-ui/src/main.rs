@@ -182,7 +182,6 @@ enum BgTaskEvent {
     },
 }
 
-#[derive(Default)]
 struct UpdateState {
     checking: bool,
     downloading: bool,
@@ -194,6 +193,25 @@ struct UpdateState {
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     auto_install_at: Option<Instant>,
     last_countdown: i32,
+    last_check: Option<Instant>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            checking: false,
+            downloading: false,
+            dismissed: false,
+            download_gen: 0,
+            available: None,
+            downloaded_path: None,
+            verified_sha256: None,
+            cancel_flag: None,
+            auto_install_at: None,
+            last_countdown: 0,
+            last_check: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -5168,6 +5186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spawn_env_info_refresh(state.bg_tx.clone(), state.settings.workspace());
         spawn_kilo_models_refresh(state.bg_tx.clone());
         state.update.checking = true;
+        state.update.last_check = Some(Instant::now());
         spawn_update_check(state.bg_tx.clone(), false);
         ui.set_update_status("checking".into());
             ui.set_shell_cwd(state.shell_cwd.display().to_string().into());
@@ -5223,6 +5242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             state.update.checking = true;
+            state.update.last_check = Some(Instant::now());
             ui.set_update_status("checking".into());
             ui.set_update_error("".into());
             ui.set_settings_feedback("Checking GitHub latest.json for updates…".into());
@@ -5292,9 +5312,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.on_open_update_modal(move || {
             let Some(ui) = weak.upgrade() else { return };
             let mut state = app_c.borrow_mut();
-            if state.update.available.is_some() || state.update.downloaded_path.is_some() {
+            if state.update.downloaded_path.is_some() {
                 state.update.dismissed = false;
                 ui.set_update_modal_open(true);
+            } else if state.update.available.is_some() {
+                state.update.dismissed = false;
+                begin_update_download(&mut state, &ui, true);
             }
         });
     }
@@ -5526,6 +5549,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_daily_hours_label(dl.into());
                 }
 
+                // Periodic background update check (every 10 minutes) when no update is in flight.
+                {
+                    let mut state = app.borrow_mut();
+                    if !state.update.checking
+                        && !state.update.downloading
+                        && state.update.available.is_none()
+                    {
+                        let due = state
+                            .update
+                            .last_check
+                            .map(|t| t.elapsed().as_secs() >= 600)
+                            .unwrap_or(true);
+                        if due {
+                            state.update.checking = true;
+                            state.update.last_check = Some(Instant::now());
+                            spawn_update_check(state.bg_tx.clone(), false);
+                            ui.set_update_status("checking".into());
+                        }
+                    }
+                }
+
                 // 2. Drain background UI tasks
                 let bg_events: Vec<BgTaskEvent> = {
                     let state = app.borrow();
@@ -5745,27 +5789,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     state.push_notification(
                                         &format!("Update v{ver} available"),
-                                        "Open the update dialog to download and install.",
+                                        "Downloading in the background…",
                                         "info",
                                     );
                                     if already_ready {
-                                        state.update.dismissed = false;
-                                        state.update.auto_install_at =
-                                            Some(Instant::now() + Duration::from_secs(10));
-                                        state.update.last_countdown = 10;
-                                        ui.set_update_countdown(10);
-                                        ui.set_update_auto_install(true);
+                                        state.update.dismissed = true;
+                                        state.update.auto_install_at = None;
+                                        state.update.last_countdown = 0;
+                                        ui.set_update_countdown(0);
+                                        ui.set_update_auto_install(false);
                                         ui.set_update_status("ready".into());
                                         ui.set_update_progress(100);
-                                        ui.set_update_modal_open(true);
                                     } else {
-                                        state.update.dismissed = false;
+                                        state.update.dismissed = true;
                                         state.update.auto_install_at = None;
                                         state.update.last_countdown = 0;
                                         ui.set_update_countdown(0);
                                         ui.set_update_auto_install(false);
                                         ui.set_update_status("available".into());
-                                        ui.set_update_modal_open(true);
+                                        begin_update_download(&mut state, &ui, false);
                                     }
                                 }
                                 Ok(wiggle_core::updater::UpdateCheckResult::UpToDate {

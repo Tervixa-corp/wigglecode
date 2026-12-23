@@ -652,7 +652,7 @@ export function renderModals(s) {
               ? `${isSafeExternalUrl(relUrl) ? `<button type="button" class="btn" style="margin:0" data-ext-url="${esc(relUrl)}">${icon('externalLink')} Release Page</button>` : ''}
                  <button type="button" class="np-create-btn is-ready" data-action="start-update-download">Retry Download</button>`
               : `<button type="button" class="btn" style="margin:0" data-action="dismiss-update-modal">Later</button>
-                 <button type="button" class="np-create-btn is-ready" data-action="start-update-download">Download &amp; Install</button>`;
+                 <button type="button" class="np-create-btn" disabled aria-disabled="true">Downloading…</button>`;
 
     return `<div class="modal-backdrop np-modal-backdrop upd-modal-backdrop" data-action="dismiss-update-modal">
       <div class="np-modal-scrim" aria-hidden="true"></div>

@@ -1056,8 +1056,9 @@
       var c2 = centerOf(el);
       moveCursor(c2.x, c2.y, wantChecked ? 'Check' : 'Uncheck');
       ripple(c2.x, c2.y, false);
-      el.click();
-      return actionResult((selected ? 'Toggled ' : 'Toggled ') + describeEl(el));
+      popArrow();
+      if (selected !== wantChecked) el.click();
+      return actionResult((wantChecked ? 'Checked ' : 'Unchecked ') + describeEl(el));
     }
     return fail('Target ' + describeEl(el) + ' is not a checkbox, radio, or switch. Use click instead.');
   }

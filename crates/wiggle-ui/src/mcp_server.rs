@@ -400,7 +400,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "wiggle_browser_evaluate",
-            "description": "Evaluate a JavaScript expression inside the live Browser pane page and return its JSON result (plus a fresh snapshot). Use for extraction, computed styles, localStorage, or DOM checks.",
+            "description": "Evaluate a JavaScript expression inside the live Browser pane page and return its JSON result (plus a fresh snapshot). Use for extraction, computed styles, localStorage, or DOM checks. Expression is evaluated synchronously: return a plain JSON-serializable value (Promises are not awaited).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -755,56 +755,61 @@ fn tool_browser_open(args: &Value, bridge_dir: Option<&Path>) -> (String, bool) 
         .unwrap_or(4000)
         .clamp(300, 15000);
 
-    let bridged = bridge_call(
+    // Live in-app Browser pane path first. Never block on the extra headless
+    // HTTP fetch when the WebView2 pane already answered: that fetch can wait
+    // for a proxy timeout on localhost and delay every open by ~20s.
+    if let Some(res) = bridge_call(
         bridge_dir,
         json!({ "action": "browser_open", "url": raw_url, "focus": focus }),
         Duration::from_secs(3),
-    )
-    .map(|r| r.get("ok").and_then(|v| v.as_bool()) != Some(false))
-    .unwrap_or(false);
-
-    let http_snap = shared_rt().block_on(shared_browser().navigate(raw_url));
-
-    if bridged {
+    ) {
+        if res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let err = res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Browser navigation blocked");
+            return (format!("Browser navigation failed: {err}"), true);
+        }
         std::thread::sleep(Duration::from_millis(200));
         if let Some(live) = live_inspect_with_wait(bridge_dir, &json!({}), wait_ms, true) {
+            let live_url = live.get("url").and_then(|x| x.as_str()).unwrap_or("");
             if live.get("ok").and_then(|v| v.as_bool()) == Some(true)
-                && !live
-                    .get("url")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .starts_with("about:")
+                && live_url.starts_with("chrome-error://")
             {
-                let status = http_snap.as_ref().ok().map(|s| s.status);
+                return (
+                    format!(
+                        "Browser navigation failed: {raw_url} did not load (network or DNS error).\n{}",
+                        format_live_dom_report(&live, None)
+                    ),
+                    true,
+                );
+            }
+            if live.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && !live_url.starts_with("about:")
+            {
                 return (
                     format!(
                         "[Opened in Wiggle Browser Pane — animated agent cursor active]\n{}",
-                        format_live_dom_report(&live, status)
+                        format_live_dom_report(&live, None)
                     ),
                     false,
                 );
             }
         }
+        return (
+            format!(
+                "Opened {raw_url} in Wiggle's Browser pane, but the page did not finish loading in time. Call wiggle_browser_inspect to check it."
+            ),
+            false,
+        );
     }
 
-    match http_snap {
-        Ok(snap) => {
-            let prefix = if bridged {
-                "[Opened in Wiggle Browser Pane + HTTP snapshot]\n"
-            } else {
-                "[Headless HTTP snapshot]\n"
-            };
-            (
-                format!(
-                    "{prefix}URL: {}\nHTTP Status: {}\nTitle: {}\n\nInteractive Elements:\n{}\n\nVisible Text:\n{}",
-                    snap.url, snap.status, snap.title, snap.accessibility_tree, snap.text_excerpt
-                ),
-                false,
-            )
-        }
-        Err(err) if bridged => (
+    // Headless HTTP/HTML fallback only when no live GUI bridge is attached.
+    match shared_rt().block_on(shared_browser().navigate(raw_url)) {
+        Ok(snap) => (
             format!(
-                "Opened {raw_url} in Wiggle's Browser pane, though direct HTTP fetch returned: {err}"
+                "[Headless HTTP snapshot]\nURL: {}\nHTTP Status: {}\nTitle: {}\n\nInteractive Elements:\n{}\n\nVisible Text:\n{}",
+                snap.url, snap.status, snap.title, snap.accessibility_tree, snap.text_excerpt
             ),
             false,
         ),
@@ -1833,5 +1838,58 @@ mod tests {
         std::fs::create_dir_all(&empty_dir).expect("mkdir");
         assert!(is_chat_mode_live(Some(&empty_dir)));
         let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn browser_open_honors_bridge_error_and_skips_headless_fetch() {
+        let dir = std::env::temp_dir().join(format!("wiggle-mcp-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir_bg = dir.clone();
+        let responder = std::thread::spawn(move || {
+            for _ in 0..300 {
+                if let Ok(entries) = std::fs::read_dir(&dir_bg) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if let Some(rest) = name
+                            .strip_prefix("req_")
+                            .and_then(|s| s.strip_suffix(".json"))
+                        {
+                            let raw = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                            let id = serde_json::from_str::<Value>(&raw)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string())
+                                })
+                                .unwrap_or_else(|| rest.to_string());
+                            let resp = json!({
+                                "ok": false,
+                                "error": "Chat mode cannot use the browser."
+                            });
+                            let _ = std::fs::write(
+                                dir_bg.join(format!("resp_{id}.json")),
+                                serde_json::to_vec(&resp).unwrap_or_default(),
+                            );
+                            return;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let started = Instant::now();
+        let (msg, is_err) = tool_browser_open(&json!({ "url": "http://127.0.0.1:9/" }), Some(&dir));
+        let elapsed = started.elapsed();
+        let _ = responder.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(is_err, "bridge error must be a tool error: {msg}");
+        assert!(
+            msg.contains("Chat mode cannot use the browser."),
+            "unexpected message: {msg}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "headless fallback must not run after a bridge error, took {elapsed:?}"
+        );
     }
 }

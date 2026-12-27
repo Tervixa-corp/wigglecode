@@ -1,4 +1,4 @@
-// Vector trace of the Wiggle app icon & monoline "iggle" wordmark (single source
+// Vector trace of the Wiggle app icon & monoline "wiggle" wordmark (single source
 // of truth shared by the startup splash choreography and the topbar brand lockup).
 
 export const TILE = { x: 15.33, y: 15.33, size: 225.34, r: 55.3 };
@@ -91,16 +91,24 @@ export const W_D = pathD(W_PTS);
 export const W_POLY = makePoly(W_PTS);
 
 const S = W_STROKE;
+// Letter x-height band is relative to the icon tile, matching the W inside it
 const YT = W_PTS[0][1] - TILE.y;
 const YB = W_PTS[1][1] - TILE.y;
 const R = (YB - YT) / 2;
 const CY = (YT + YB) / 2;
 
 const GAP_TILE = 34;
+const GAP_WI = 24;
 const GAP_STEM = 20;
 const GAP_ROUND = 18;
 
-const XI = TILE.size + GAP_TILE + S / 2;
+// Monoline "w" letter placed right after the icon tile
+export const W_LETTER_X0 = TILE.size + GAP_TILE + S / 2;
+const W_DX = W_LETTER_X0 - W_PTS[0][0];
+const W_LETTER_PTS = W_PTS.map(([x, y]) => [x + W_DX, y - TILE.y]);
+const W_LETTER_W = W_PTS[W_PTS.length - 1][0] - W_PTS[0][0];
+
+const XI = W_LETTER_X0 + W_LETTER_W + GAP_WI + S / 2;
 const G1 = XI + S / 2 + GAP_STEM + S / 2 + R;
 const G2 = G1 + R + S / 2 + GAP_ROUND + S / 2 + R;
 const LX = G2 + R + S / 2 + GAP_STEM + S / 2;
@@ -111,11 +119,15 @@ const ASC = 46;
 export const XH = { top: YT, base: YB, cy: CY, r: R };
 export const DOT = { x: XI, y: YT - S / 2 - 13 - 13.8, r: 13.8 };
 export const WORDMARK_W = EC + R + S / 2;
+export const WORDMARK_LETTERS_W = WORDMARK_W - W_LETTER_X0;
+// Width of the SVG canvas that holds every wordmark letter (used as viewBox width)
+export const WORDMARK_VB_W = Math.ceil(WORDMARK_W + 24);
 
 const bowl = (c) => arcPts(c, CY, R, -50, -360, 64);
 const stemHook = (c) => join(line([c + R, YT], [c + R, YH]), arcPts(c, YH, R, 0, 146, 40));
 
 export const LETTER_STROKES = [
+  { id: 'w', pts: W_LETTER_PTS },
   { id: 'i-stem', pts: line([XI, YT], [XI, YB]) },
   { id: 'g1-bowl', pts: bowl(G1) },
   { id: 'g1-stem', pts: stemHook(G1) },

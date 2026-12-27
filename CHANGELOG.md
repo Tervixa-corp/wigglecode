@@ -2,6 +2,35 @@
 
 All notable changes to **Wiggle** (by Tervixa Corporation) are documented in this file.
 
+## [1.6.0] - 2026-12-27
+
+UI refresh and browser robustness release.
+
+### Window Controls & Top Bar
+- Moved window controls into the top-left leading slot.
+- Added macOS-style traffic lights (close, minimize, zoom) with dark and light mode colors and an unfocused grey state.
+- Topbar brand is now letters-only; the icon fades out during the splash animation.
+
+### Chat Composer & Text
+- Set the dark-mode chat composer background to #1e1e1e.
+- Changed the text color to #dcdcdc with matching muted and faint tokens.
+- Replaced the send button graphic with a visible arrow glyph.
+
+### New Tab & Sidebar
+- Redesigned the new tab page with a search bar, an Open header, and four cards.
+- Removed the worktree icon next to chats.
+- Removed the explorer header, the MCP card, the workspace overview panel, and the Google Search card.
+- Sidebar toggles now use the grey highlight.
+
+### Browser Automation
+- Fixed checkbox toggle behavior in the browser runtime.
+- Browser open now honors bridge errors and skips the headless fallback.
+- Updated the in-app browser tool documentation.
+
+### Scrollbars & Splash
+- Hidden scrollbars in chat and transcript areas.
+- Updated splash animation for the letters-only lockup.
+
 ## [1.5.1] - 2026-12-23
 
 Background auto-update release.

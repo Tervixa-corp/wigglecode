@@ -9,11 +9,11 @@
   --ws-ink: #eff1f7;
 }
 
-/* Immediate dark obsidian canvas prior to full Studio stylesheet hydration */
+/* Immediate canvas prior to full Studio stylesheet hydration (matches the dark chat screen bg #121212) */
 html,
 body {
   margin: 0;
-  background: #030304;
+  background: #121212;
 }
 
 #wiggle-splash {
@@ -23,8 +23,8 @@ body {
   height: 100vh;
   z-index: 99999;
   overflow: hidden;
-  background: radial-gradient(ellipse 78% 78% at 50% 50%, #060608 52%, #030304 100%);
-  color: #fff;
+  background: #121212;
+  color: #dcdcdc;
   font-family: "Manrope", "Google Sans Flex", system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -57,11 +57,12 @@ body {
   inset: 0;
   pointer-events: none;
   z-index: 0;
-  background: radial-gradient(ellipse 78% 78% at 50% 50%, #060608 52%, #030304 100%);
+  background: #121212;
   will-change: opacity;
 }
 
 .ws-glow {
+  display: none;
   position: absolute;
   left: 50%;
   top: 50%;
@@ -78,6 +79,7 @@ body {
 }
 
 .ws-grid {
+  display: none;
   position: absolute;
   inset: 0;
   background-image: radial-gradient(circle, rgba(255, 255, 255, 0.26) 0.8px, transparent 1.4px);
@@ -88,6 +90,7 @@ body {
 }
 
 .ws-noise {
+  display: none;
   position: absolute;
   inset: 0;
   pointer-events: none;
@@ -95,13 +98,13 @@ body {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .6 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
-/* Solid obsidian black lead-in curtain before hero choreography begins */
+/* Solid lead-in curtain before hero choreography begins */
 .ws-curtain {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 4;
-  background: #030304;
+  background: #121212;
   opacity: 1;
   will-change: opacity;
 }
@@ -128,7 +131,7 @@ body {
   height: 34px;
   white-space: pre;
   font: 400 34px/34px "JetBrains Mono", "DM Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: rgba(255, 255, 255, 0.92);
+  color: rgba(220, 220, 220, 0.92);
   will-change: transform, opacity, filter;
 }
 
@@ -271,7 +274,7 @@ body {
   white-space: nowrap;
   font: 400 31px/1.2 "Manrope", "Google Sans Flex", system-ui, sans-serif;
   letter-spacing: 0.012em;
-  color: rgba(255, 255, 255, 0.78);
+  color: rgba(220, 220, 220, 0.78);
   will-change: transform, opacity, filter;
 }
 
@@ -299,7 +302,7 @@ body {
   gap: 24px;
   font: 400 15px/1 "JetBrains Mono", "DM Mono", ui-monospace, monospace;
   letter-spacing: 0.34em;
-  color: rgba(255, 255, 255, 0.4);
+  color: rgba(220, 220, 220, 0.4);
   will-change: transform, opacity, filter;
 }
 
@@ -310,7 +313,7 @@ body {
 
 .ws-byline b {
   font-weight: 500;
-  color: rgba(255, 255, 255, 0.72);
+  color: rgba(220, 220, 220, 0.72);
 }
 
 .ws-byline i {
@@ -347,7 +350,7 @@ body {
   align-items: center;
   gap: 7px;
   font: 400 11.5px/1.2 "JetBrains Mono", "DM Mono", ui-monospace, monospace;
-  color: rgba(255, 255, 255, 0.46);
+  color: rgba(220, 220, 220, 0.46);
   letter-spacing: 0.02em;
   white-space: nowrap;
 }

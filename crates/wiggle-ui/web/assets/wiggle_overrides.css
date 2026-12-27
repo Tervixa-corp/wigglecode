@@ -145,32 +145,69 @@ html, body, #root {
   display: none;
 }
 .desktop-shell .window-controls {
-  position: absolute !important;
-  top: 0;
-  right: var(--shell-inset, 8px);
-  z-index: 12;
   display: flex;
   align-items: center;
-  gap: 2px;
-  height: var(--tabbar-height);
+  gap: 9px;
+  height: auto;
   margin: 0 !important;
-  padding-left: 8px;
-  border-left: 1px solid var(--border);
+  padding: 0 12px 0 4px;
+  border-right: 1px solid var(--border);
 }
 .desktop-shell .window-control {
-  width: 32px;
-  height: 28px;
-  border-radius: 6px;
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+  min-height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
   cursor: pointer;
+  position: relative;
+  transition: filter 120ms ease, transform 120ms ease;
 }
 .desktop-shell .window-control svg {
-  width: 11px;
-  height: 11px;
+  width: 8px;
+  height: 8px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  pointer-events: none;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
 }
+.desktop-shell .window-controls:hover .window-control svg,
+.desktop-shell .window-controls .window-control:focus-visible svg {
+  opacity: 1;
+}
+.desktop-shell .window-control:active {
+  transform: scale(0.85);
+  filter: brightness(0.85);
+}
+/* Apple traffic-light colors: dark mode (Dark Aqua) */
+:root:not([data-theme="light"]) .desktop-shell .window-control-close { background: radial-gradient(circle at 35% 30%, #fa685f, #f45146 60%, #ef6961); box-shadow: inset 0 0 0 0.5px #f35b50, 0 0 0 0.5px rgba(0,0,0,0.35); }
+:root:not([data-theme="light"]) .desktop-shell .window-control-min { background: radial-gradient(circle at 35% 30%, #fbb800, #fbb300 60%, #fecf31); box-shadow: inset 0 0 0 0.5px #fdc300, 0 0 0 0.5px rgba(0,0,0,0.35); }
+:root:not([data-theme="light"]) .desktop-shell .window-control-max { background: radial-gradient(circle at 35% 30%, #50c800, #00bc00 60%, #50c43a); box-shadow: inset 0 0 0 0.5px #2cbf00, 0 0 0 0.5px rgba(0,0,0,0.35); }
+/* Apple traffic-light colors: light mode (Aqua) */
+:root[data-theme="light"] .desktop-shell .window-control-close { background: linear-gradient(180deg, #fd6c62 0%, #fa6e64 45%, #f57368 100%); box-shadow: inset 0 0 0 0.5px #c20000, 0 0 0 0.5px rgba(0,0,0,0.18); }
+:root[data-theme="light"] .desktop-shell .window-control-min { background: linear-gradient(180deg, #fcb81f 0%, #fec228 45%, #ffd131 100%); box-shadow: inset 0 0 0 0.5px #990000, 0 0 0 0.5px rgba(0,0,0,0.18); }
+:root[data-theme="light"] .desktop-shell .window-control-max { background: linear-gradient(180deg, #5fce2b 0%, #6ad13c 45%, #78d24a 100%); box-shadow: inset 0 0 0 0.5px #004e00, 0 0 0 0.5px rgba(0,0,0,0.18); }
+/* Glyph color */
+.desktop-shell .window-control svg { color: rgba(0,0,0,0.72); stroke: currentColor; fill: currentColor; }
+/* Unfocused (window blurred): all grey, glyph only on hovered control */
+:root.is-blurred .desktop-shell .window-controls .window-control { background: #9a9a9a !important; box-shadow: 0 0 0 0.5px rgba(0,0,0,0.2) !important; }
+:root.is-blurred .desktop-shell .window-controls:hover .window-control svg { opacity: 0; }
+:root.is-blurred .desktop-shell .window-controls .window-control:hover svg { opacity: 1; }
+:root.is-blurred .desktop-shell .window-controls .window-control-close:hover { background: radial-gradient(circle at 35% 30%, #fa685f, #f45146 60%, #ef6961) !important; }
+:root.is-blurred .desktop-shell .window-controls .window-control-min:hover { background: radial-gradient(circle at 35% 30%, #fbb800, #fbb300 60%, #fecf31) !important; }
+:root.is-blurred .desktop-shell .window-controls .window-control-max:hover { background: radial-gradient(circle at 35% 30%, #50c800, #00bc00 60%, #50c43a) !important; }
+:root[data-theme="light"].is-blurred .desktop-shell .window-controls .window-control-close:hover { background: linear-gradient(180deg, #fd6c62 0%, #fa6e64 45%, #f57368 100%) !important; }
+:root[data-theme="light"].is-blurred .desktop-shell .window-controls .window-control-min:hover { background: linear-gradient(180deg, #fcb81f 0%, #fec228 45%, #ffd131 100%) !important; }
+:root[data-theme="light"].is-blurred .desktop-shell .window-controls .window-control-max:hover { background: linear-gradient(180deg, #5fce2b 0%, #6ad13c 45%, #78d24a 100%) !important; }
 
 /* Workspace panes: explorer sits as a non-overlapping flex column beside chat-pane */
 :root {
-  --explorer-width: 360px;
+  --explorer-width: 486px;
 }
 .desktop-shell .project-workspace {
   display: flex;
@@ -205,8 +242,8 @@ html, body, #root {
   bottom: auto !important;
   flex: 0 0 var(--explorer-width);
   width: var(--explorer-width);
-  max-width: 680px;
-  min-width: 300px;
+  max-width: 788px;
+  min-width: 486px;
   border-left: 1px solid var(--panel-divider);
   box-shadow: none !important;
 }
@@ -346,11 +383,11 @@ html, body, #root {
 }
 .new-tab-launcher {
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   width: 100%;
   height: 100%;
-  padding: 24px;
   box-sizing: border-box;
 }
 .new-tab-list {
@@ -2460,7 +2497,7 @@ html, body, #root, .desktop-shell,
   padding: 8px 10px;
   border: 0;
   background: transparent;
-  color: #fff;
+  color: #dcdcdc;
   font-size: 14px;
   text-align: left;
   border-radius: 8px;
@@ -2475,7 +2512,7 @@ html, body, #root, .desktop-shell,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #fff;
+  color: #dcdcdc;
   flex-shrink: 0;
 }
 .ctx-menu .ctx-label { flex: 1; }
@@ -2500,9 +2537,9 @@ html, body, #root, .desktop-shell,
 :root:not([data-theme="light"]) .chat-pane,
 :root:not([data-theme="light"]) .explorer,
 :root:not([data-theme="light"]) .explorer-content,
+:root:not([data-theme="light"]) .new-tab-launcher,
 :root:not([data-theme="light"]) .studio-home,
 :root:not([data-theme="light"]) .threadview,
-:root:not([data-theme="light"]) .composer-box,
 :root:not([data-theme="light"]) .files-panel,
 :root:not([data-theme="light"]) .terminal-panel,
 :root:not([data-theme="light"]) .changes-panel,
@@ -2511,6 +2548,10 @@ html, body, #root, .desktop-shell,
 :root:not([data-theme="light"]) .local-browser-stage,
 :root:not([data-theme="light"]) .md-code {
   background: #121212;
+}
+/* Chat box (composer) grey */
+:root:not([data-theme="light"]) .composer-box {
+  background: #1e1e1e;
 }
 :root:not([data-theme="light"]) .explorer-head {
   background: color-mix(in srgb, #121212 55%, transparent);

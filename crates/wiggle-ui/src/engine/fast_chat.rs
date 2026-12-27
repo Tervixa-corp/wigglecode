@@ -1047,7 +1047,7 @@ fn chat_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "wiggle_browser_evaluate".to_string(),
-            description: "Evaluate a JavaScript expression in the live page and return its result.".to_string(),
+            description: "Evaluate a JavaScript expression in the live page and return its JSON result (returns a plain value; Promises are not awaited).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

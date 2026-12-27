@@ -1,5 +1,5 @@
 // Lucide 1.75px SVG icons & Wiggle geometric mark helpers.
-import { DOT, LETTER_STROKES, TILE, WORDMARK_W, W_STROKE } from './brand.js';
+import { DOT, LETTER_STROKES, TILE, WORDMARK_VB_W, WORDMARK_W, WORDMARK_LETTERS_W, W_LETTER_X0, W_STROKE } from './brand.js';
 
 const SVG_OPEN = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
 
@@ -22,6 +22,7 @@ export function icon(name, cls = '') {
     arrowLeft: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
     arrowRight: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
     arrowUp: '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
+    send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
     code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
     messageSquare: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
     chevronDown: '<path d="m6 9 6 6 6-6"/>',
@@ -87,23 +88,40 @@ export function icon(name, cls = '') {
     checkCircle: '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
     xCircle: '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>',
     zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
+    messageCirclePlus: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M8 12h8"/><path d="M12 8v8"/>',
+    squareTerminal: '<path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/>',
+    folders: '<path d="M20 17a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3.9a2 2 0 0 1-1.69-.9l-.81-1.2a2 2 0 0 0-1.67-.9H8a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2Z"/><path d="M2 8v11a2 2 0 0 0 2 2h14"/>',
+    solidSquare: '<rect x="3" y="3" width="18" height="18" rx="3" fill="currentColor" stroke="none"/>',
+    moreHorizontal: '<circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
   };
   const body = paths[name] || paths.fileText;
   if (!cls) return `${SVG_OPEN}${body}</svg>`;
   return `<svg class="${escAttr(cls)}" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 }
 
-export function wiggleBrandLockupHtml(tilePx = 19) {
+export function wiggleBrandLockupHtml(tilePx = 19, showIcon = true) {
   const s = tilePx / TILE.size;
-  const lockW = (WORDMARK_W * s).toFixed(2);
-  const imgW = (256 * s).toFixed(2);
-  const offPx = (-TILE.x * s).toFixed(2);
-  const svgW = (730 * s).toFixed(2);
-  const svgH = (240 * s).toFixed(2);
   const paths = LETTER_STROKES.map((st) => `<path d="${st.d}"/>`).join('');
-  return `<span class="studio-brand-lockup" data-brand-lockup="1" style="width:${lockW}px;height:${tilePx}px">
+  if (showIcon) {
+    const lockW = (WORDMARK_W * s).toFixed(2);
+    const imgW = (256 * s).toFixed(2);
+    const offPx = (-TILE.x * s).toFixed(2);
+    const svgW = (WORDMARK_VB_W * s).toFixed(2);
+    const svgH = (240 * s).toFixed(2);
+    return `<span class="studio-brand-lockup" data-brand-lockup="1" style="width:${lockW}px;height:${tilePx}px">
     <img class="studio-brand-tile" src="/assets/wiggle-icon.png" alt="" draggable="false" style="width:${imgW}px;height:${imgW}px;left:${offPx}px;top:${offPx}px" />
-    <svg class="studio-brand-letters" viewBox="0 0 730 240" width="${svgW}" height="${svgH}" aria-hidden="true">
+    <svg class="studio-brand-letters" viewBox="0 0 ${WORDMARK_VB_W} 240" width="${svgW}" height="${svgH}" aria-hidden="true">
+      <g fill="none" stroke="currentColor" stroke-width="${W_STROKE}" stroke-linecap="round" stroke-linejoin="round">${paths}</g>
+      <circle cx="${DOT.x.toFixed(2)}" cy="${DOT.y.toFixed(2)}" r="${DOT.r}" fill="currentColor" />
+    </svg>
+  </span>`;
+  }
+  const lettersW = WORDMARK_LETTERS_W;
+  const lockW = (lettersW * s).toFixed(2);
+  const svgW = (lettersW * s).toFixed(2);
+  const svgH = (240 * s).toFixed(2);
+  return `<span class="studio-brand-lockup" data-brand-lockup="1" style="width:${lockW}px;height:${tilePx}px">
+    <svg class="studio-brand-letters" viewBox="${W_LETTER_X0} 0 ${lettersW} 240" width="${svgW}" height="${svgH}" aria-hidden="true">
       <g fill="none" stroke="currentColor" stroke-width="${W_STROKE}" stroke-linecap="round" stroke-linejoin="round">${paths}</g>
       <circle cx="${DOT.x.toFixed(2)}" cy="${DOT.y.toFixed(2)}" r="${DOT.r}" fill="currentColor" />
     </svg>

@@ -5365,7 +5365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "wiggle://localhost/index.html"
     };
     let webview = wry::WebViewBuilder::new()
-        .with_background_color((3, 3, 4, 255))
+        .with_background_color((18, 18, 18, 255))
         .with_custom_protocol("wiggle".into(), move |_webview_id, req| {
             assets::handle_protocol_request(req)
         })

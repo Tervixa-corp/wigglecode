@@ -24,6 +24,12 @@ let cmdkIdx = 0;
 let transcriptPinnedBottom = true;
 let settingsSearchQuery = '';
 let sidebarSearchOpen = false;
+
+// Toggle blurred state for Apple-style unfocused traffic lights.
+const syncFocusState = () => document.documentElement.classList.toggle('is-blurred', !document.hasFocus());
+syncFocusState();
+window.addEventListener('blur', syncFocusState);
+window.addEventListener('focus', syncFocusState);
 let explorerResize = null;
 let slashSelIdx = 0;
 let mentionSelIdx = 0;
@@ -787,6 +793,7 @@ let shellCmdIdx = 0;
 
 function closeMenus() {
   localPop = { threadMenu: false, manageMenu: false, localMenu: false, effortMenu: false, bellMenu: false, accountMenu: false, homeBranchMenu: false, contextMenu: false, cmdk: false };
+  localBrowser.newTabMenuOpen = false;
 }
 
 function ctxSession(target) {
@@ -2047,7 +2054,6 @@ function patchTopBar(s) {
       <div id="tb-center-slot" style="display:flex;justify-content:center;min-width:0"></div>
       <div id="tb-right-slot" class="studio-topbar-right">
         <div id="tb-controls-slot" style="display:inline-flex;align-items:center;gap:6px"></div>
-        <div id="tb-win-slot" class="window-controls"></div>
       </div>
     </header>`;
   }
@@ -2057,8 +2063,9 @@ function patchTopBar(s) {
   const hasErr = Boolean(s.noticeIsError) || /error|failed/i.test(s.status || '');
 
   const codeMode = (s.codeChatMode ?? 0) === 0;
-  patchRegion('tb-leading-slot', `<button type="button" class="studio-brand-pill" data-action="go-home" title="Wiggle Studio Home" aria-label="Wiggle Studio Home">
-      ${wiggleBrandLockupHtml(19)}
+  patchRegion('tb-leading-slot', `<div id="tb-win-slot" class="window-controls"></div>
+    <button type="button" class="studio-brand-pill" data-action="go-home" title="Wiggle Studio Home" aria-label="Wiggle Studio Home">
+      ${wiggleBrandLockupHtml(19, false)}
     </button>
     <button type="button" class="icon-button quiet${s.sidebarOpen ? ' is-active' : ''}" data-action="toggle-sidebar" title="${s.sidebarOpen ? 'Collapse left sidebar (Ctrl+B)' : 'Expand left sidebar (Ctrl+B)'}" aria-label="${s.sidebarOpen ? 'Collapse left sidebar' : 'Expand left sidebar'}" aria-pressed="${s.sidebarOpen ? 'true' : 'false'}">${icon('panelLeft')}</button>
     <div style="position:relative">
@@ -2071,7 +2078,7 @@ function patchTopBar(s) {
         <div class="header-menu-label">${codeMode ? 'Open threads' : 'Open chats'} (${openTabs.length})</div>
         ${openTabs.map((t) => `<div style="display:flex;align-items:center">
           <button type="button" class="header-menu-item" style="flex:1" data-action="select-tab" data-id="${t.sessionId}">
-            ${t.running ? '<span class="threads-row-dot running"></span>' : t.unread ? '<span class="threads-row-dot" style="background:var(--ok,#4ade80)"></span>' : (codeMode && t.hasBranch) ? icon('gitFork') : ''}
+            ${t.running ? '<span class="threads-row-dot running"></span>' : t.unread ? '<span class="threads-row-dot" style="background:var(--ok,#4ade80)"></span>' : ''}
             <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.title)}</span>
             ${t.active ? `<span class="header-menu-check">${icon('check')}</span>` : ''}
           </button>
@@ -2092,28 +2099,11 @@ function patchTopBar(s) {
       <button type="button" class="mode-pill${codeMode ? ' active' : ''}" data-action="set-code-chat" data-val="0">Code</button>
       <button type="button" class="mode-pill${!codeMode ? ' active' : ''}" data-action="set-code-chat" data-val="1">Chat</button>
     </div>
-    <div style="position:relative">
-      <button type="button" class="studio-session-pill" data-action="toggle-manage-menu" title="Session & engine actions">
-        <span>Actions</span>
-        ${icon('chevronDown')}
-      </button>
-      ${localPop.manageMenu ? `<div class="header-menu" data-pop-key="manageMenu" style="top:calc(100% + 6px);right:0;min-width:228px">
-        <button type="button" class="header-menu-item" data-action="fork-session">${icon('gitFork')} <span>${codeMode ? 'Fork thread' : 'Fork chat'}</span></button>
-        ${!codeMode ? `<button type="button" class="header-menu-item" data-action="export-chat">${icon('download')} <span>Export chat (.md)</span></button><button type="button" class="header-menu-item" data-action="copy-conversation">${icon('copy')} <span>Copy full conversation</span></button>` : ''}
-        <button type="button" class="header-menu-item" data-action="compact-context">${icon('sparkles')} <span>Compact context</span></button>
-        ${codeMode
-          ? `<button type="button" class="header-menu-item" data-action="run-review">${icon('fileDiff')} <span>Run code review</span></button>`
-          : `<button type="button" class="header-menu-item" data-action="clear-chat">${icon('trash2')} <span>Clear chat</span></button>`}
-        <div class="header-menu-sep"></div>
-        ${codeMode ? `<button type="button" class="header-menu-item" data-action="open-external-terminal">${icon('terminal')} <span>Open external shell</span></button>` : ''}
-        <button type="button" class="header-menu-item" data-action="restart-engine">${icon('refreshCw')} <span>Restart engine</span></button>
-      </div>` : ''}
-    </div>
     <button type="button" class="icon-button quiet${s.auxOpen ? ' is-active' : ''}" data-action="toggle-aux" title="${codeMode ? (s.auxOpen ? 'Collapse right sidebar (Ctrl+\\)' : 'Expand right sidebar (Ctrl+\\)') : (s.auxOpen ? 'Hide artifacts & preview' : 'Show artifacts & preview')}" aria-label="${s.auxOpen ? 'Collapse right sidebar' : 'Expand right sidebar'}" aria-pressed="${s.auxOpen ? 'true' : 'false'}">${icon('panelRight')}</button>`);
 
-  patchRegion('tb-win-slot', `<button type="button" class="window-control window-control-min" data-action="win-min" title="Minimize" aria-label="Minimize"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.6 6h6.8"/></svg></button>
-    <button type="button" class="window-control window-control-max" data-action="win-max" title="${s.isMaximized ? 'Restore' : 'Maximize'}" aria-label="${s.isMaximized ? 'Restore' : 'Maximize'}"><svg viewBox="0 0 12 12" fill="currentColor"><path d="M3.2 8.8V4.6l4.2 4.2H3.2zm5.6-5.6v4.2L4.6 3.2h4.2z"/></svg></button>
-    <button type="button" class="window-control window-control-close" data-action="win-close" title="Close" aria-label="Close"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.2 3.2l5.6 5.6M8.8 3.2L3.2 8.8"/></svg></button>`);
+  patchRegion('tb-win-slot', `<button type="button" class="window-control window-control-close" data-action="win-close" title="Close" aria-label="Close"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.2 3.2l5.6 5.6M8.8 3.2L3.2 8.8"/></svg></button>
+    <button type="button" class="window-control window-control-min" data-action="win-min" title="Minimize" aria-label="Minimize"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.6 6h6.8"/></svg></button>
+    <button type="button" class="window-control window-control-max" data-action="win-max" title="${s.isMaximized ? 'Restore' : 'Maximize'}" aria-label="${s.isMaximized ? 'Restore' : 'Maximize'}"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">${s.isMaximized ? '<path d="M3.2 8.8V4.6l4.2 4.2H3.2zm5.6-5.6v4.2L4.6 3.2h4.2z"/>' : '<path d="M6 2.6v6.8M2.6 6h6.8"/>'}</svg></button>`);
 }
 
 function renderRail(s) {
@@ -2299,7 +2289,7 @@ function patchSidebar(s) {
       </div>`;
     }
     return `<div class="sidebar-thread${sess.active ? ' active' : ''}${sess.unread ? ' unread' : ''}" role="button" tabindex="0" aria-label="${esc(sess.name)}" data-action="select-session" data-id="${sess.id}">
-      ${sess.running ? '<span class="threads-row-dot running"></span>' : (!hideFork && sess.hasBranch) ? `<span class="thread-fork-ico">${icon('gitFork')}</span>` : ''}
+      ${sess.running ? '<span class="threads-row-dot running"></span>' : ''}
       <span class="sidebar-thread-title">${esc(sess.name)}</span>
       <span class="sidebar-thread-actions">
         <button type="button" class="sidebar-mini-btn" data-action="begin-rename" data-id="${sess.id}" title="Rename">${icon('pencil')}</button>
@@ -2898,7 +2888,7 @@ function modelBrandIcon(val, label) {
         ${trimmedComposer ? `<button type="button" class="btn" style="min-height:28px;margin:0;padding:0 8px;font-size:var(--font-size-caption)" data-action="send-composer" title="Queue after active turn (Enter)">Queue</button>` : ''}
         <button type="button" class="stop" data-action="cancel-turn" title="Stop turn">${icon('square')}</button>
       </div>`
-    : `<button type="button" class="btn send-key${trimmedComposer ? ' ready' : ''}" data-action="send-composer" title="Send (Enter)">${icon('arrowUp')}</button>`);
+    : `<button type="button" class="btn send-key${trimmedComposer ? ' ready' : ''}" data-action="send-composer" title="Send (Enter)" style="font-size:20px;line-height:1"><span aria-hidden="true">&#10148;</span></button>`);
 }
 
 function patchHomeHero(s) {
@@ -2961,7 +2951,7 @@ function patchThreadRibbon(s) {
   }
   patchRegion('thread-ribbon-slot', `<div class="studio-thread-ribbon">
     ${openTabs.map((t) => `<div class="studio-tab-chip${t.active ? ' active' : ''}" data-action="select-tab" data-id="${t.sessionId}">
-      ${t.running ? '<span class="threads-row-dot running"></span>' : t.hasBranch ? icon('gitFork') : icon('messageSquare')}
+      ${t.running ? '<span class="threads-row-dot running"></span>' : icon('messageSquare')}
       <span style="min-width:0;overflow:hidden;text-overflow:ellipsis">${esc(t.title || 'Thread')}</span>
       <span class="studio-tab-close" role="button" tabindex="-1" data-action="close-tab" data-id="${t.sessionId}" title="Close thread">${icon('x')}</span>
     </div>`).join('')}
@@ -3471,7 +3461,6 @@ function render(s) {
       frameContent.innerHTML = `<div class="studio-panes">
         <section id="chat-pane-slot" class="chat-pane"></section>
         <aside id="right-explorer-el" class="explorer">
-          <div id="explorer-head-slot" class="explorer-head"></div>
           <div id="explorer-body" class="explorer-content"></div>
         </aside>
         <div class="pane-resize-handle"></div>
@@ -3532,7 +3521,7 @@ function render(s) {
       if (tabChanged && !switchedFromSettings && expBody) {
         playEnterMorph(expBody, tabDir);
         if (s.rightTab === 6) {
-          staggerReveal(expBody, '.new-tab-item', 22, 6);
+          staggerReveal(expBody, '.new-tab-card', 28, 4);
         }
       }
       if (pendingHomeComposerTop !== null && !isHome) {
@@ -3935,7 +3924,7 @@ document.addEventListener('mousedown', (e) => {
   const resizeHandle = e.target.closest('.pane-resize-handle');
   if (resizeHandle) {
     e.preventDefault();
-    const currentW = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--explorer-width'), 10) || 440;
+    const currentW = Math.min(788, Math.max(486, parseInt(getComputedStyle(document.documentElement).getPropertyValue('--explorer-width'), 10) || 486));
     explorerResize = { startX: e.clientX, startW: currentW };
     const shell = document.querySelector('.studio-shell');
     if (shell) shell.setAttribute('data-resizing', 'true');
@@ -3965,8 +3954,7 @@ document.addEventListener('mousedown', (e) => {
 document.addEventListener('mousemove', (e) => {
   if (!explorerResize) return;
   const delta = explorerResize.startX - e.clientX;
-  const maxW = Math.max(680, Math.floor(window.innerWidth * 0.65));
-  const next = Math.min(maxW, Math.max(280, explorerResize.startW + delta));
+  const next = Math.min(788, Math.max(486, explorerResize.startW + delta));
   document.documentElement.style.setProperty('--explorer-width', `${next}px`);
   if (currentState) syncNativeBrowserBounds(currentState);
   syncPaneResizeHandle();
@@ -4023,7 +4011,7 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  const insidePopover = Boolean(e.target.closest('.header-menu, .agent-menu, .effort-menu, .chat-effort-popover, .context-popover, .workspace-panel'));
+  const insidePopover = Boolean(e.target.closest('.header-menu, .agent-menu, .effort-menu, .chat-effort-popover, .context-popover, .workspace-panel, .new-tab-more-menu'));
   const btn = e.target.closest('[data-action]');
   if (btn) {
     try {
@@ -4033,7 +4021,7 @@ document.addEventListener('click', (e) => {
   }
   if (!btn) {
     if (!insidePopover) {
-      const anyOpen = Object.values(localPop).some(Boolean);
+      const anyOpen = Object.values(localPop).some(Boolean) || Boolean(localBrowser.newTabMenuOpen);
       if (anyOpen) {
         closeMenus();
         if (currentState) render(currentState);
@@ -4146,10 +4134,6 @@ document.addEventListener('click', (e) => {
       localPop = { ...localPop, threadMenu: !localPop.threadMenu, manageMenu: false, localMenu: false, bellMenu: false, accountMenu: false, contextMenu: false };
       render(currentState);
       break;
-    case 'toggle-manage-menu':
-      localPop = { ...localPop, manageMenu: !localPop.manageMenu, threadMenu: false, localMenu: false, bellMenu: false, accountMenu: false, contextMenu: false };
-      render(currentState);
-      break;
     case 'toggle-local-menu':
       localPop = { ...localPop, localMenu: !localPop.localMenu, threadMenu: false, manageMenu: false, effortMenu: false, contextMenu: false };
       render(currentState);
@@ -4182,6 +4166,10 @@ document.addEventListener('click', (e) => {
       break;
     case 'select-tab': closeMenus(); callRust('select_tab', [Number(btn.getAttribute('data-id'))]); break;
     case 'close-tab': closeMenus(); callRust('close_tab', [Number(btn.getAttribute('data-id'))]); break;
+    case 'toggle-new-tab-menu':
+      localBrowser.newTabMenuOpen = !localBrowser.newTabMenuOpen;
+      if (currentState) render(currentState);
+      break;
     case 'new-tab': closeMenus(); callRust('new_tab'); break;
     case 'new-session': setProp('settingsOpen', false); callRust('new_session'); break;
     case 'new-chat-project': setProp('settingsOpen', false); callRust('new_chat_in_project', [btn.getAttribute('data-path') || '']); break;
@@ -5089,6 +5077,24 @@ document.addEventListener('keydown', (e) => {
       if (currentState) render(currentState);
       return;
     }
+  } else if (el.id === 'new-tab-search-q' && e.key === 'Enter') {
+    e.preventDefault();
+    const raw = el.value.trim();
+    if (!raw) return;
+    const isUrl = /^https?:\/\//i.test(raw) || /^localhost(:\d+)?(\/|$)/i.test(raw) || /^[^\s]+\.[a-z]{2,}(\/|$)/i.test(raw);
+    const isChatMode = (currentState?.codeChatMode ?? 0) === 1;
+    el.value = '';
+    if (isUrl) {
+      callRust('switch_right_tab', [0]);
+      navigateLocalBrowser(raw);
+    } else if (isChatMode) {
+      callRust('switch_right_tab', [0]);
+      navigateLocalBrowser(`https://www.google.com/search?q=${encodeURIComponent(raw)}`);
+    } else {
+      callRust('file_filter_changed', [raw]);
+      callRust('switch_right_tab', [1]);
+    }
+    return;
   } else if (el.id === 'local-browser-url' && e.key === 'Enter') {
     e.preventDefault();
     navigateLocalBrowser(el.value);

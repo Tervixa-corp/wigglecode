@@ -1,7 +1,7 @@
 // Tervixa Wiggle — Morphing Vector & Caret Startup Splash + Seamless Workspace Dock
 // Ported cleanly to native ESM from agon-agent splash choreography without the demo window;
 // coordinates real Engine, Skills, MCP & Workspace preloading in the background, then
-// shrinks the [w]iggle lockup directly into the live topbar pill while blending the workspace in.
+// shrinks the [icon] wiggle lockup directly into the live topbar pill while blending the workspace in.
 
 import {
   BRACE_HALVES,
@@ -20,7 +20,10 @@ import {
   W_POLY,
   W_PTS,
   W_STROKE,
+  WORDMARK_VB_W,
   WORDMARK_W,
+  WORDMARK_LETTERS_W,
+  W_LETTER_X0,
   XH,
   morphPts,
   pathD,
@@ -201,11 +204,11 @@ const T = {
   shine: [2.82, 3.26],
   wiggle: [3.04, 3.7],
   glide: [3.54, 4.1],
-  letters: [3.9, 5.36],
-  tagline: 5.26,
-  byline: 5.76,
-  sweep: [6.3, 7.12],
-  hold: 7.15,
+  letters: [3.9, 5.62],
+  tagline: 5.52,
+  byline: 6.02,
+  sweep: [6.56, 7.38],
+  hold: 7.42,
 };
 const LEAD_IN_BOOT = 0.7;
 const LEAD_IN_REPLAY = 0.22;
@@ -223,7 +226,9 @@ const TILE_LEFT = 960 - LOCKUP_W / 2;
 const TILE_TOP = LOCK_Y - (TILE.size / 2) * K;
 const WRAP_DX = TILE_LEFT - TILE.x * K + (HERO.size * LOCK) / 2 - HERO.cx;
 const WRAP_DY = LOCK_Y - HERO.cy;
-const LETTERS = { left: TILE_LEFT, top: TILE_TOP, w: 730 * K, h: 240 * K };
+const LETTERS = { left: TILE_LEFT, top: TILE_TOP, w: WORDMARK_VB_W * K, h: 240 * K };
+const LETTERS_START_X = TILE_LEFT + W_LETTER_X0 * K;
+const LETTERS_WIDTH_PX = WORDMARK_LETTERS_W * K;
 
 const toHero = (p) => [HERO.cx + (p[0] - 128) * U, HERO.cy + (p[1] - 128) * U];
 const toLock = (p) => [LETTERS.left + p[0] * K, LETTERS.top + p[1] * K];
@@ -254,7 +259,8 @@ const typedCount = (t) => {
 // ------------------------------------------------------------------ wordmark pen plan
 const SEQ = (() => {
   const plan = [
-    ['i-stem', 0.11, 0, inOutQuad],
+    ['w', 0.24, 0, inOutQuad],
+    ['i-stem', 0.11, 0.03, inOutQuad],
     ['i-dot', 0.08, 0.03, linear],
     ['g1-bowl', 0.19, 0.03, inOutSine],
     ['g1-stem', 0.16, 0.03, inOutQuad],
@@ -468,7 +474,7 @@ function buildSplashDom(mount) {
         <svg
           class="ws-letters"
           data-r="letters"
-          viewBox="0 0 730 240"
+          viewBox="0 0 ${WORDMARK_VB_W} 240"
           style="left:${LETTERS.left.toFixed(2)}px;top:${LETTERS.top.toFixed(2)}px;width:${LETTERS.w.toFixed(2)}px;height:${LETTERS.h.toFixed(2)}px"
           aria-hidden="true"
         >
@@ -477,7 +483,7 @@ function buildSplashDom(mount) {
               <feGaussianBlur stdDeviation="5" />
             </filter>
           </defs>
-          <mask id="ws2-sweep" maskUnits="userSpaceOnUse" x="-60" y="-60" width="850" height="360">
+          <mask id="ws2-sweep" maskUnits="userSpaceOnUse" x="-60" y="-60" width="${WORDMARK_VB_W + 120}" height="360">
             <rect data-r="sweep-band" x="-250" y="-60" width="170" height="360" fill="#fff" transform="skewX(-22)" />
           </mask>
           <g data-r="letters-glow" filter="url(#ws2-lglow)">
@@ -744,7 +750,7 @@ function playSplash({ replay = false } = {}) {
   // Glide icon to lockup left
   tl.fromTo(wrap, { x: [0, WRAP_DX], y: [0, WRAP_DY], scale: [1, LOCK] }, T.glide[0], T.glide[1], inOutQuart);
 
-  // Monoline "iggle" stroke writing + specular sweep
+  // Monoline "wiggle" stroke writing + specular sweep
   tl.set(lettersGlow, { opacity: 0 }, 0);
   tl.to(lettersGlow, { opacity: 0.62 }, SEQ[0].t0, SEQ[0].t0 + 0.12, outCubic);
   tl.to(lettersGlow, { opacity: 0 }, SEQ_END, SEQ_END + 0.55, inOutQuad);
@@ -755,7 +761,7 @@ function playSplash({ replay = false } = {}) {
   tl.to(shineLetters, { opacity: 0 }, sw1 - 0.16, sw1, inQuad);
   tl.custom(sweepBand, (t) => {
     const p = inOutCubic(clamp01((t - sw0) / (sw1 - sw0)));
-    sweepBand.setAttribute('x', lerp(-250, 860, p).toFixed(1));
+    sweepBand.setAttribute('x', lerp(-250, WORDMARK_VB_W + 130, p).toFixed(1));
   });
 
   tl.set(dot, { scale: 0 }, 0);
@@ -803,11 +809,11 @@ function playSplash({ replay = false } = {}) {
       if (r.width > 8 && r.height > 4) tr = r;
     }
     if (!tr) {
-      tr = { left: 21, top: 11.5, width: 60.15, height: 19 };
+      tr = { left: 21, top: 11.5, width: 51.5, height: 19 };
     }
 
-    const scale = tr.width / (WORDMARK_W * K * s);
-    const dx = (tr.left - stageX0) / s - TILE_LEFT * scale;
+    const scale = tr.width / (LETTERS_WIDTH_PX * s);
+    const dx = (tr.left - stageX0) / s - LETTERS_START_X * scale;
     const dy = (tr.top - stageY0) / s - TILE_TOP * scale;
     dockTarget = { dx, dy, scale, isLight };
   };
@@ -916,12 +922,15 @@ function playSplash({ replay = false } = {}) {
     const bgFade = inOutCubic(clamp01((p - 0.10) / 0.76));
     backdrop.style.opacity = (1 - bgFade).toFixed(4);
 
-    // 3. Shrink and glide [w]iggle lockup cleanly onto the live topbar pill lockup
+    // 3. Shrink and glide [icon] wiggle lockup cleanly onto the live topbar pill lockup
     const flightP = inOutQuart(clamp01((p - 0.02) / 0.84));
     const dx = lerp(0, dockTarget.dx, flightP);
     const dy = lerp(0, dockTarget.dy, flightP);
     const sc = lerp(1, dockTarget.scale, flightP);
     lockup.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${sc.toFixed(5)})`;
+
+    const iconFade = inCubic(clamp01((p - 0.35) / 0.35));
+    wrap.style.opacity = (1 - iconFade).toFixed(4);
 
     if (dockTarget.isLight) {
       const cP = inOutCubic(clamp01((flightP - 0.50) / 0.50));
@@ -1031,8 +1040,8 @@ function playSplash({ replay = false } = {}) {
   if (replay) {
     raf = requestAnimationFrame(tick);
   } else {
-    // Wait until Chromium commits the #030304 black curtain, reveal the maximized native window,
-    // then start the 0.7s black lead-in so every splash frame plays on the visible full screen.
+    // Wait until Chromium commits the #121212 curtain, reveal the maximized native window,
+    // then start the 0.7s lead-in so every splash frame plays on the visible full screen.
     raf = requestAnimationFrame(() => {
       if (closed) return;
       try {

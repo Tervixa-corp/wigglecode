@@ -288,22 +288,46 @@ function renderSkillsTab(s) {
   </div>`;
 }
 
-function renderNewTab() {
-  const items = [
-    { id: 0, label: 'Local browser', sub: 'WebView2 & Google Search', ico: 'globe' },
-    { id: 1, label: 'Files', sub: 'Browse workspace tree', ico: 'folder' },
-    { id: 2, label: 'Terminal', sub: 'Interactive ConPTY shell', ico: 'terminal' },
-    { id: 3, label: 'Changes', sub: 'Git diff & stage review', ico: 'gitBranch' },
-    { id: 4, label: 'Usage', sub: 'Daily hours & quota', ico: 'barChart' },
-    { id: 5, label: 'Skills', sub: 'Commands & agent skills', ico: 'bookOpen' },
+function renderNewTab(s = {}, browserState = {}) {
+  const isChatMode = (s.codeChatMode ?? 0) === 1;
+  const menuOpen = Boolean(browserState && browserState.newTabMenuOpen);
+  const cards = [
+    { label: 'Side chat', ico: 'messageCirclePlus', action: 'new-tab' },
+    { label: 'Terminal', ico: 'squareTerminal', action: 'switch-right-tab', id: 2 },
+    { label: 'Files', ico: 'folders', action: 'switch-right-tab', id: 1 },
+    { label: 'Search Design', ico: 'solidSquare', action: 'toggle-cmdk', solid: true },
   ];
+  const moreItems = [
+    { label: isChatMode ? 'Web Preview' : 'Browser', ico: 'globe', id: 0 },
+    { label: 'Artifacts', ico: 'fileText', id: 7 },
+    { label: 'Changes', ico: 'fileDiff', id: 3 },
+    { label: 'Usage', ico: 'barChart', id: 4 },
+    { label: 'Skills', ico: 'bookOpen', id: 5 },
+  ].filter((item) => !isChatMode || ![3, 5].includes(item.id));
   return `<div class="new-tab-launcher">
-    <div class="new-tab-list">
-      ${items.map((it) => `<button type="button" class="new-tab-item" data-action="switch-right-tab" data-id="${it.id}">
-        <span class="new-tab-item-ico">${icon(it.ico)}</span>
-        <span class="new-tab-item-label">${esc(it.label)}</span>
-        <span class="new-tab-item-sub">${esc(it.sub)}</span>
-      </button>`).join('')}
+    <div class="new-tab-inner">
+      <div class="new-tab-search">
+        ${icon('search')}
+        <input id="new-tab-search-q" type="text" placeholder="Search files or enter a URL" spellcheck="false" autocomplete="off" />
+      </div>
+      <div class="new-tab-open-head">
+        <span class="new-tab-open-label">Open</span>
+        <div class="new-tab-more-wrap">
+          <button type="button" class="new-tab-ellipsis${menuOpen ? ' is-open' : ''}" data-action="toggle-new-tab-menu" title="More tools" aria-expanded="${menuOpen ? 'true' : 'false'}">${icon('moreHorizontal')}</button>
+          ${menuOpen ? `<div class="new-tab-more-menu" data-pop-key="newTabMenu">
+            ${moreItems.map((m) => `<button type="button" class="new-tab-more-item" data-action="switch-right-tab" data-id="${m.id}">
+              ${icon(m.ico)}
+              <span>${esc(m.label)}</span>
+            </button>`).join('')}
+          </div>` : ''}
+        </div>
+      </div>
+      <div class="new-tab-cards">
+        ${cards.map((c) => `<button type="button" class="new-tab-card${c.solid ? ' is-solid-ico' : ''}" data-action="${c.action}"${c.id !== undefined ? ` data-id="${c.id}"` : ''}>
+          <span class="new-tab-card-ico">${icon(c.ico)}</span>
+          <span class="new-tab-card-label">${esc(c.label)}</span>
+        </button>`).join('')}
+      </div>
     </div>
   </div>`;
 }
@@ -334,47 +358,7 @@ export function renderLocalBrowserHomeHtml(s) {
   const dtMcp = mcps.find((m) => m.name === 'chrome-devtools');
 
   return `<div class="local-browser-home">
-    <div class="control-card overview-card google-home-card">
-      <div class="overview-card-head">
-        <strong class="overview-card-title" style="font-size:15px;letter-spacing:-0.01em">Google Search</strong>
-        <span class="tab-badge">WebView2</span>
-      </div>
-      <div class="google-search-row">
-        <div class="local-browser-addr" style="height:34px;flex:1">
-          <input id="local-browser-google-q" type="text" placeholder="Search Google or type a question..." spellcheck="true" autocomplete="off" />
-        </div>
-        <button type="button" class="btn primary" style="min-height:34px;margin:0;padding:0 14px" data-action="browser-google-search">Search</button>
-      </div>
-      ${detected.length ? `<div style="display:flex;flex-direction:column;gap:6px;margin-top:4px">
-        <span style="font-size:11.5px;color:var(--faint)">Detected local servers &amp; previews</span>
-        <div class="local-browser-presets">
-          ${detected.map((p) => `<button type="button" class="btn" data-action="browser-open-url" data-url="${esc(p.url)}">${esc(p.label)}</button>`).join('')}
-        </div>
-      </div>` : ''}
-      <div style="display:flex;flex-direction:column;gap:6px;margin-top:4px">
-        <span style="font-size:11.5px;color:var(--faint)">Quick launch</span>
-        <div class="local-browser-presets">
-          ${presets.map((p) => `<button type="button" class="local-browser-site-pill" data-action="browser-open-url" data-url="${esc(p.url)}">${esc(p.label)}</button>`).join('')}
-        </div>
-      </div>
-    </div>
-
-    ${(s.codeChatMode ?? 0) === 1 ? '' : `<div class="control-card overview-card">
-      <div class="overview-card-head">
-        <strong class="overview-card-title">AI Browser Automation (MCP)</strong>
-        <span class="tab-badge" style="color:${pwMcp && pwMcp.enabled ? 'var(--ok)' : 'var(--faint)'}">${pwMcp ? (pwMcp.enabled ? 'Playwright ready' : 'Disabled') : 'Not set'}</span>
-      </div>
-      <div class="overview-card-meta">Built-in agent browser is ready: the AI opens pages, searches, clicks, types, presses keys, and scrolls right here while the animated Wiggle cursor shows every action (no setup needed). Playwright MCP or Chrome DevTools MCP optionally add external browser sessions. ${s.npxAvailable === false ? 'Install Node.js (npx) to enable local MCP servers.' : ''}</div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px">
-        <button type="button" class="btn" data-action="configure-ai-browser-mcp" data-kind="playwright">${pwMcp ? 'Reconfigure Playwright MCP' : 'Enable Playwright MCP'}</button>
-        <button type="button" class="btn" data-action="configure-ai-browser-mcp" data-kind="chrome-devtools">${dtMcp ? 'Reconfigure Chrome DevTools' : 'Add Chrome DevTools MCP'}</button>
-      </div>
-    </div>
-
-    <details class="local-browser-overview-drawer">
-      <summary>Workspace &amp; Engine Overview</summary>
-      ${renderOverview(s)}
-    </details>`}
+    ${''}
   </div>`;
 }
 
@@ -1164,6 +1148,6 @@ export function renderExplorerBody(s, recentToggleKey = '', browserState = {}) {
     case 4: return renderUsageTab(s);
     case 5: return renderSkillsTab(s);
     case 7: return renderArtifactsTab(s, browserState);
-    default: return renderNewTab();
+    default: return renderNewTab(s, browserState);
   }
 }

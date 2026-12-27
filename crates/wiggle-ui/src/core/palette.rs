@@ -87,7 +87,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
 ///   --shell-base: #1a1b1b, --workspace-surface: #121312,
 ///   --surface: #131514, --surface-2: #191b1a, --raised: #202320,
 ///   --border: #1f221f, --tab-track: #222622, --tab-active-surface: #2a2d2a,
-///   --selected: #262a25, --popover: #161816, --text: #ebecea,
+///   --selected: #262a25, --popover: #161816, --text: #dcdcdc,
 ///   --muted: #acafab, --faint: #919590, --brand-2: #6da34d, --brand-dim: #578c32.
 fn modern_dark() -> Palette {
     Palette {

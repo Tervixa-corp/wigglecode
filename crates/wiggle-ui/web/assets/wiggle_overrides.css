@@ -8,7 +8,7 @@
   --warning: var(--warn);
   --green: var(--ok, #4ade80);
   --success-text: #86efac;
-  --accent: #60a5fa;
+  --accent: #a1a1aa;
   --radius-lg: var(--r-lg, 12px);
   --radius-sm: var(--r-sm, 6px);
 }
@@ -1154,11 +1154,11 @@ html, body, #root {
   font-weight: 600;
 }
 .ext-rs { color: #f97316; background: rgb(249 115 22 / 14%); }
-.ext-ts, .ext-tsx { color: #60a5fa; background: rgb(96 165 250 / 14%); }
+.ext-ts, .ext-tsx { color: #a1a1aa; background: rgb(161 161 170 / 14%); }
 .ext-js, .ext-jsx { color: #facc15; background: rgb(250 204 21 / 14%); }
-.ext-css { color: #c084fc; background: rgb(192 132 252 / 14%); }
+.ext-css { color: #a1a1aa; background: rgb(161 161 170 / 14%); }
 .ext-json, .ext-toml { color: #34d399; background: rgb(52 211 153 / 14%); }
-.ext-md { color: #38bdf8; background: rgb(56 189 248 / 14%); }
+.ext-md { color: #a1a1aa; background: rgb(161 161 170 / 14%); }
 .ext-default { color: var(--muted); background: var(--raised); }
 
 /* Floating scroll-to-bottom button centered above composer */

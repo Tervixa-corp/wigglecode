@@ -2789,9 +2789,9 @@ function modelBrandIcon(val, label) {
   })();
   const chatEffortStops = [
     { value: 'minimal', label: 'Instant', color: 'var(--text)' },
-    { value: 'low', label: 'Balanced', color: '#7dd3fc' },
-    { value: 'high', label: 'High', color: '#c4b5fd' },
-    { value: 'max', label: 'Max', color: '#a78bfa' },
+    { value: 'low', label: 'Balanced', color: '#a1a1aa' },
+    { value: 'high', label: 'High', color: '#a1a1aa' },
+    { value: 'max', label: 'Max', color: '#a1a1aa' },
   ];
   const curEffortLow = String(s.effortLabel || 'Instant').toLowerCase();
   const activeStopIdx = Math.max(
@@ -3131,9 +3131,9 @@ function wireChatEffortSlider(popEl) {
 
   const stops = [
     { value: 'minimal', label: 'Instant', color: 'var(--text)' },
-    { value: 'low', label: 'Balanced', color: '#7dd3fc' },
-    { value: 'high', label: 'High', color: '#c4b5fd' },
-    { value: 'max', label: 'Max', color: '#a78bfa' },
+    { value: 'low', label: 'Balanced', color: '#a1a1aa' },
+    { value: 'high', label: 'High', color: '#a1a1aa' },
+    { value: 'max', label: 'Max', color: '#a1a1aa' },
   ];
   const fill = track.querySelector('.chat-effort-fill');
   const thumb = track.querySelector('.chat-effort-thumb');

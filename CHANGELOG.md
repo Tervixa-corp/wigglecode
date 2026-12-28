@@ -2,6 +2,15 @@
 
 All notable changes to **Wiggle** (by Tervixa Corporation) are documented in this file.
 
+## [1.6.1] - 2026-12-28
+
+Neutral accent refresh.
+
+### UI & Accents
+- Removed the old blue/indigo accent color used as outlines, borders, and accents across the app.
+- Replaced it with a neutral gray (#a1a1aa) in the chat effort slider, composer, and overrides.
+- Left blue colors in icons unchanged.
+
 ## [1.6.0] - 2026-12-27
 
 UI refresh and browser robustness release.

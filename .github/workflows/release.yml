@@ -97,10 +97,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            arch: arm64
-            oc_asset: opencode-darwin-arm64.zip
           - os: macos-15-intel
             target: x86_64-apple-darwin
             arch: x64
@@ -335,8 +331,6 @@ jobs:
           for f in \
             "Wiggle-${APP_VERSION}-Setup.exe" \
             "Wiggle-${APP_VERSION}-Windows-x64-Portable.zip" \
-            "Wiggle-${APP_VERSION}-macOS-arm64.dmg" \
-            "Wiggle-${APP_VERSION}-macOS-arm64.zip" \
             "Wiggle-${APP_VERSION}-macOS-x64.dmg" \
             "Wiggle-${APP_VERSION}-macOS-x64.zip" \
             "Wiggle-${APP_VERSION}-Linux-x64.tar.gz" \
@@ -427,8 +421,6 @@ jobs:
               "platforms": {
                   "windows-x86_64": entry(f"Wiggle-{ver}-Setup.exe"),
                   "windows-x86_64-portable": entry(f"Wiggle-{ver}-Windows-x64-Portable.zip"),
-                  "darwin-aarch64": entry(f"Wiggle-{ver}-macOS-arm64.dmg"),
-                  "darwin-aarch64-zip": entry(f"Wiggle-{ver}-macOS-arm64.zip"),
                   "darwin-x86_64": entry(f"Wiggle-{ver}-macOS-x64.dmg"),
                   "darwin-x86_64-zip": entry(f"Wiggle-{ver}-macOS-x64.zip"),
                   "linux-x86_64": entry(f"Wiggle-{ver}-Linux-x64.AppImage"),
